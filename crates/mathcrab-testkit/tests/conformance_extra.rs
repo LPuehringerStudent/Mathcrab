@@ -1345,8 +1345,10 @@ impl FreshFeatureStats {
                 self.observe_expr(expr);
             }
             Statement::GlobalDefine { .. }
+            | Statement::DefineElements { .. }
             | Statement::SymbolicEval { .. }
-            | Statement::SymbolicChain { .. } => {}
+            | Statement::SymbolicChain { .. }
+            | Statement::ShownDefinition { .. } => {}
         }
     }
 

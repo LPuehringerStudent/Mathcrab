@@ -29,7 +29,7 @@ fn dependency_index_recognizes_new_mathcad_temperature_units() {
 fn incremental_matches_full_for_new_numeric_comparison_and_range_semantics() {
     let specs = vec![
         spec(0, "m := mod(-1, 3)"),
-        spec(1, "fuzzy := 0.1 + 0.2 == 0.3"),
+        spec(1, "exact := 0.1 + 0.2 == 0.3"),
         spec(2, "desc := 5..0"),
         spec(3, "last := desc[5]"),
         spec(4, "temp := 20 ℃ + 5 K"),
@@ -55,7 +55,7 @@ fn incremental_matches_full_for_new_numeric_comparison_and_range_semantics() {
     );
     assert_eq!(
         engine.evaluation(1).unwrap().outcome_signature(&opts),
-        "ok|false|false|value:true"
+        "ok|false|false|value:false"
     );
     assert_eq!(
         engine.evaluation(3).unwrap().outcome_signature(&opts),

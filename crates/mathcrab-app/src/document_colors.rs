@@ -10,6 +10,7 @@
 //! always uses [`DocumentColors::EXPORT`], the light set, whatever theme the
 //! application runs in.
 
+use crate::control_layout::ControlInk;
 use crate::document_regions::DocumentRegionKind;
 use crate::include_sheets::IncludeStatus;
 
@@ -50,6 +51,12 @@ impl DocColor {
     }
 }
 
+impl From<[u8; 3]> for DocColor {
+    fn from([r, g, b]: [u8; 3]) -> Self {
+        Self::rgb(r, g, b)
+    }
+}
+
 /// Opacity of the lines between solve block bands relative to its border.
 const SOLVE_SEPARATOR_OPACITY: f32 = 0.35;
 
@@ -58,7 +65,7 @@ const SOLVE_SEPARATOR_OPACITY: f32 = 0.35;
 pub struct DocumentColors {
     /// Worksheet paper.
     pub page: DocColor,
-    /// Text, math and rules.
+    /// Text, math and rules. Pure black, which printers print without a raster.
     pub ink: DocColor,
     /// Evaluation results.
     pub result: DocColor,
@@ -84,18 +91,30 @@ pub struct DocumentColors {
     pub solve_panel: DocColor,
     /// Solve block border and band label ink.
     pub solve_border: DocColor,
-    /// Input control card fill.
-    pub control_surface: DocColor,
-    /// Input control card border.
+    /// Secondary text, such as the state of an include.
+    pub muted: DocColor,
+    /// Marks that ask for attention and the filled parts of input controls.
+    pub accent: DocColor,
+    /// Text in the accent colour, dark enough to read.
+    pub accent_text: DocColor,
+    /// Inside of tables and of the fields and marks of input controls.
+    pub paper: DocColor,
+    /// Outline of the fields and marks of input controls.
     pub control_border: DocColor,
+    /// Empty part of a slider's track.
+    pub control_track: DocColor,
+    /// Behind the text of a chosen row in a list box.
+    pub control_chosen: DocColor,
+    /// Surface of a button.
+    pub control_button: DocColor,
 }
 
 impl DocumentColors {
     /// Colours of the light theme.
     pub const LIGHT: Self = Self {
         page: DocColor::rgb(255, 254, 250),
-        ink: DocColor::rgb(20, 22, 26),
-        result: DocColor::rgb(20, 22, 26),
+        ink: DocColor::rgb(0, 0, 0),
+        result: DocColor::rgb(0, 0, 0),
         error: DocColor::rgb(180, 30, 30),
         unit: DocColor::rgb(0x00, 0x00, 0x8b),
         constant: DocColor::rgb(0x55, 0x6b, 0x2f),
@@ -107,15 +126,19 @@ impl DocumentColors {
         table_grid: DocColor::rgb(160, 168, 182),
         solve_panel: DocColor::rgb(253, 248, 242),
         solve_border: DocColor::rgb(166, 98, 52),
-        control_surface: DocColor::rgb(250, 249, 246),
+        muted: DocColor::rgb(96, 100, 110),
+        accent: DocColor::rgb(217, 86, 15),
+        accent_text: DocColor::rgb(176, 68, 8),
+        paper: DocColor::rgb(255, 255, 255),
         control_border: DocColor::rgb(150, 156, 168),
+        control_track: DocColor::rgb(214, 214, 214),
+        control_chosen: DocColor::rgb(252, 220, 198),
+        control_button: DocColor::rgb(240, 236, 230),
     };
 
     /// Colours of the dark theme: slightly dimmed paper, still dark on light.
     pub const DARK: Self = Self {
         page: DocColor::rgb(246, 244, 238),
-        ink: DocColor::rgb(24, 26, 30),
-        result: DocColor::rgb(24, 26, 30),
         error: DocColor::rgb(190, 40, 40),
         disabled: DocColor::rgba(90, 94, 102, 150),
         area_band: DocColor::rgb(232, 230, 224),
@@ -134,14 +157,25 @@ impl DocumentColors {
         if dark { Self::DARK } else { Self::LIGHT }
     }
 
+    /// Colour of one part of an input control.
+    pub const fn control(&self, ink: ControlInk) -> DocColor {
+        match ink {
+            ControlInk::Paper => self.paper,
+            ControlInk::Border => self.control_border,
+            ControlInk::Track => self.control_track,
+            ControlInk::Accent => self.accent,
+            ControlInk::Chosen => self.control_chosen,
+            ControlInk::Raised => self.control_button,
+        }
+    }
+
     /// Colours of one document block. `disabled` dims blocks that are excluded
     /// from calculation.
     pub fn block(&self, kind: &DocumentRegionKind, disabled: bool) -> BlockColors {
         let ink = if disabled { self.disabled } else { self.ink };
         match kind {
-            // A page break is only a marker on the canvas and is never exported.
-            DocumentRegionKind::Area { .. } | DocumentRegionKind::PageBreak => BlockColors {
-                fill: self.page,
+            DocumentRegionKind::Area { .. } => BlockColors {
+                fill: self.paper,
                 header_fill: self.area_band,
                 border: self.area_border,
                 separator: self.area_border,
@@ -157,7 +191,7 @@ impl DocumentColors {
                 detail_text: self.disabled,
             },
             DocumentRegionKind::Table { .. } => BlockColors {
-                fill: self.page,
+                fill: self.paper,
                 header_fill: self.table_header,
                 border: self.table_grid,
                 separator: self.table_grid,
@@ -177,37 +211,30 @@ impl DocumentColors {
                 detail_text: self.solve_border,
             },
             DocumentRegionKind::Include { status, .. } => {
-                let border = if status.is_error() {
-                    self.error
+                let (border, text, detail_text) = if status.is_error() {
+                    (self.error, self.error, self.error)
+                } else if status.is_outdated() {
+                    (self.accent, self.ink, self.accent_text)
                 } else if matches!(status, IncludeStatus::Disabled) {
-                    self.disabled
+                    (self.disabled, self.disabled, self.disabled)
                 } else {
-                    self.area_border
+                    (self.area_border, ink, self.muted)
                 };
                 BlockColors {
                     fill: self.area_band,
                     header_fill: self.area_band,
                     border,
                     separator: border,
-                    text: border,
-                    detail_text: if status.is_error() {
-                        self.error
-                    } else {
-                        self.ink
-                    },
+                    text,
+                    detail_text,
                 }
             }
+            // The parts of a control are coloured by `DocumentColors::control`.
             DocumentRegionKind::Control { error, .. } => BlockColors {
-                fill: self.control_surface,
-                header_fill: self.control_surface,
-                border: if error.is_some() {
-                    self.error
-                } else if disabled {
-                    self.disabled
-                } else {
-                    self.control_border
-                },
-                separator: self.control_border,
+                fill: self.paper,
+                header_fill: self.paper,
+                border: self.control_border,
+                separator: self.control_track,
                 text: if error.is_some() { self.error } else { ink },
                 detail_text: ink,
             },

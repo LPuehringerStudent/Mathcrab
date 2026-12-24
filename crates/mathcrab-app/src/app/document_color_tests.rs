@@ -12,7 +12,7 @@ use mathcrab_document::{
 };
 
 use super::*;
-use crate::controls::slider_control;
+use crate::controls::{new_control, slider_control};
 use crate::document_regions::{DocumentLayout, append_solve_block_child, insert_solve_block};
 use crate::include_sheets::IncludeStatus;
 
@@ -69,6 +69,20 @@ fn collect_shape(shape: &egui::Shape, painted: &mut Painted) {
         egui::Shape::Rect(rect) => {
             line(&rect.stroke);
             if let Some(color) = rgb_of(rect.fill) {
+                record(&mut painted.fills, color);
+            }
+        }
+        egui::Shape::Circle(circle) => {
+            line(&circle.stroke);
+            if let Some(color) = rgb_of(circle.fill) {
+                record(&mut painted.fills, color);
+            }
+        }
+        egui::Shape::Path(path) => {
+            if let egui::epaint::ColorMode::Solid(color) = path.stroke.color {
+                line(&Stroke::new(path.stroke.width, color));
+            }
+            if let Some(color) = rgb_of(path.fill) {
                 record(&mut painted.fills, color);
             }
         }
@@ -167,6 +181,10 @@ fn pdf_colors(pdf: &[u8]) -> Painted {
             "RG" | "SC" | "SCN" => state.1 = components(at),
             "f" | "f*" => record(&mut painted.fills, state.0),
             "S" | "s" => record(&mut painted.lines, state.1),
+            "B" | "B*" | "b" | "b*" => {
+                record(&mut painted.fills, state.0);
+                record(&mut painted.lines, state.1);
+            }
             "Tj" | "TJ" => record(&mut painted.text, state.0),
             _ => {}
         }
@@ -234,6 +252,16 @@ fn block_samples() -> (Vec<(&'static str, DocumentRegionDisplay)>, DocumentLayou
             rows: vec![vec![1.0, 2.5], vec![3.0, 4.0]],
         },
     };
+    let every_control = InputControlTool::ALL.iter().map(|&tool| {
+        let mut control = new_control(tool);
+        control.variable = "k".into();
+        control.label = "Gain".into();
+        let kind = DocumentRegionKind::Control {
+            control,
+            error: None,
+        };
+        (tool.label(), kind)
+    });
     let samples = [
         ("expanded area", area(false)),
         ("collapsed area", area(true)),
@@ -266,22 +294,24 @@ fn block_samples() -> (Vec<(&'static str, DocumentRegionDisplay)>, DocumentLayou
         ),
         ("control", control(None)),
         ("failed control", control(Some("invalid value".into()))),
-        ("page break", DocumentRegionKind::PageBreak),
-    ]
-    .map(|(name, kind)| {
-        let region = DocumentRegionDisplay {
-            id: solve_id,
-            page: 0,
-            pos: Position { x: 72.0, y: 72.0 },
-            bounds: crate::domain::Size {
-                width: 320.0,
-                height: 150.0,
-            },
-            kind,
-        };
-        (name, region)
-    });
-    (samples.into(), layout)
+    ];
+    let samples = samples
+        .into_iter()
+        .chain(every_control)
+        .map(|(name, kind)| {
+            let region = DocumentRegionDisplay {
+                id: solve_id,
+                page: 0,
+                pos: Position { x: 72.0, y: 72.0 },
+                bounds: crate::domain::Size {
+                    width: 320.0,
+                    height: 150.0,
+                },
+                kind,
+            };
+            (name, region)
+        });
+    (samples.collect(), layout)
 }
 
 fn canvas_block_colors(
@@ -304,6 +334,25 @@ fn canvas_block_colors(
     let mut view = ViewState::default();
     view.set_zoom(1.0);
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        if let DocumentRegionKind::Control { control, error } = &region.kind {
+            let place = control_block::ControlPlace {
+                id: region.id,
+                block: DocRect::new(
+                    region.pos.x,
+                    region.pos.y,
+                    region.bounds.width,
+                    region.bounds.height,
+                ),
+                view: &view,
+                canvas_min: Pos2::ZERO,
+                clip: egui::Rect::EVERYTHING,
+                enabled: true,
+            };
+            let palette = Palette::for_theme(dark);
+            let output = &mut Default::default();
+            control_block::show_control(ui, control, error.as_deref(), &place, palette, output);
+            return;
+        }
         paint_document_region(
             ui.painter(),
             region,
@@ -351,15 +400,11 @@ fn canvas_and_pdf_paint_every_block_in_the_same_colors() {
     for (name, region) in &samples {
         let mut screen = canvas_block_colors(region, &layout, false);
         let pdf = exported_block_colors(region);
-        match region.kind {
-            DocumentRegionKind::PageBreak => {
-                assert!(pdf.fills.is_empty() && pdf.lines.is_empty() && pdf.text.is_empty());
-                continue;
-            }
-            // The canvas adds live widgets on top of the card, the PDF prints
-            // the value as text.
-            DocumentRegionKind::Control { .. } => screen.text.clone_from(&pdf.text),
-            _ => {}
+        if matches!(region.kind, DocumentRegionKind::Include { .. }) {
+            // The round ends of icon lines are small dots on the canvas.
+            let fills = std::mem::take(&mut screen.fills);
+            let is_line = |fill: &Rgb| pdf.lines.iter().any(|line| same_color(*line, *fill));
+            screen.fills = fills.into_iter().filter(|fill| !is_line(fill)).collect();
         }
         for (what, screen, pdf) in [
             ("fills", &screen.fills, &pdf.fills),
@@ -372,7 +417,10 @@ fn canvas_and_pdf_paint_every_block_in_the_same_colors() {
                 "{name}: {what} only on screen, only in the PDF (screen {screen:?}, PDF {pdf:?})"
             );
         }
-        assert!(!pdf.lines.is_empty(), "{name}: nothing compared");
+        assert!(
+            !pdf.text.is_empty() || !pdf.lines.is_empty(),
+            "{name}: nothing compared"
+        );
     }
 }
 
@@ -389,12 +437,13 @@ fn exported_solve_block_is_orange_and_errors_are_red() {
     assert_eq!(solve.fills, [rgb(light.solve_panel)]);
     assert_eq!(solve.lines, [rgb(light.solve_border)]);
     assert_eq!(solve.text, [rgb(light.solve_border)]);
-    for name in ["failed solve block", "missing include", "failed control"] {
+    for name in ["failed solve block", "missing include"] {
         assert!(
             colors(name).lines.contains(&rgb(light.error)),
             "{name} needs a red border"
         );
     }
+    assert!(colors("failed control").text.contains(&rgb(light.error)));
 }
 
 /// A worksheet with every document colour outside blocks: plain ink, units,
@@ -421,10 +470,13 @@ fn colored_worksheet() -> Worksheet {
 }
 
 fn open_in_app(worksheet: &Worksheet, theme: ThemePreference) -> Harness<'static, MathcrabApp> {
+    // Tests run at the same time, so every call needs its own file.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut app = MathcrabApp::with_preferences_path(StartupOptions::default(), None);
     app.preferences.theme = theme;
     let path = std::env::temp_dir().join(format!(
-        "mathcrab-document-colors-{}-{theme}.mcrab",
+        "mathcrab-document-colors-{}-{number}.mcrab",
         std::process::id()
     ));
     let source = mathcrab_document::to_mcrab_string(worksheet).expect("serialize");

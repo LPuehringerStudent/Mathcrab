@@ -59,11 +59,12 @@ mod lexer;
 use std::fmt;
 use std::vec::IntoIter;
 
+use mathcrab_core::ast::operator_names;
 use mathcrab_core::program::{ConditionalBranch, ProgramStep};
 use mathcrab_core::{
     BinOp, CompareOp, Expr, IntegralAlgorithm, IterationBounds, LimitDirection, LogicalOp,
-    NumericEval, Statement, SymbolicKeyword, SymbolicSpec, is_affine_unit, is_reserved_name,
-    is_valid_identifier,
+    NameLabel, NumericEval, Statement, SymbolicKeyword, SymbolicSpec, is_affine_unit,
+    is_reserved_name, is_valid_identifier, unit_text,
 };
 
 use lexer::{Tok, lex, string_text};
@@ -1271,6 +1272,24 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let name = self.expect_ident("symbolic keyword")?;
+            // `coeff = c` on a line of its own sets a modifier of the keyword
+            // before it.
+            if is_symbolic_setting(&name)
+                && matches!(self.peek(), Some(Tok::Op('=' | '<' | '>')))
+                && let Some(keyword) = keywords.last_mut()
+            {
+                self.i -= 1;
+                let mut settings = vec![self.parse_symbolic_arg()?];
+                while self.eat_op(',') {
+                    settings.push(self.parse_symbolic_arg()?);
+                }
+                let keyword: &mut SymbolicKeyword = keyword;
+                keyword.arguments.append(&mut settings);
+                if self.eat_tok(&Tok::SymbolicArrow) || self.eat_op(';') {
+                    continue;
+                }
+                break;
+            }
             let mut arguments = Vec::new();
             if self.eat_op('(') {
                 if !self.eat_op(')') {
@@ -1387,9 +1406,10 @@ impl<'a> Parser<'a> {
         let n = *n;
         self.i += 1;
         if let Some(Tok::Ident(unit)) = self.peek()
+            && let (unit, None | Some(NameLabel::Unit)) = NameLabel::split(unit)
             && is_affine_unit(unit)
         {
-            let unit = (*unit).to_string();
+            let unit = unit.to_string();
             self.i += 1;
             return Ok(Expr::AffineQuantity { value: n, unit });
         }
@@ -1400,10 +1420,20 @@ impl<'a> Parser<'a> {
         if !self.eat_op('(') {
             return Ok(Expr::Ident(name.to_string()));
         }
-        if let Some(expr) = self.parse_special_call(name)? {
+        let builtin = match NameLabel::split(name) {
+            (base, Some(NameLabel::Function | NameLabel::Keyword)) => base,
+            _ => name,
+        };
+        if let Some(expr) = self.parse_special_call(builtin)? {
             return Ok(expr);
         }
         let args = self.parse_call_args()?;
+        // A word of the language, such as `if`, is never a definition.
+        let name = if NameLabel::of(name) == Some(NameLabel::Keyword) {
+            builtin
+        } else {
+            name
+        };
         Ok(Expr::Call {
             name: name.to_string(),
             args,
@@ -1480,7 +1510,8 @@ fn try_function_header(
     let Some((_, Tok::Ident(name))) = toks.first() else {
         return Ok(None);
     };
-    if !matches!(toks.get(1), Some((_, Tok::Op('(')))) {
+    // `matcol(M, j) := …` defines a column of `M`.
+    if *name == operator_names::MATRIX_COL || !matches!(toks.get(1), Some((_, Tok::Op('(')))) {
         return Ok(None);
     }
     let Some(close) = matching_paren(toks) else {
@@ -1543,6 +1574,14 @@ fn try_function_header(
         }
     }
     Ok(Some((name.to_string(), params, close + 2)))
+}
+
+/// Modifiers of symbolic keywords that are set to a value.
+fn is_symbolic_setting(name: &str) -> bool {
+    matches!(
+        name,
+        "coeff" | "domain" | "func" | "generated" | "nfact" | "ofact" | "power"
+    )
 }
 
 fn is_symbolic_function_keyword(name: &str) -> bool {
@@ -1612,6 +1651,10 @@ fn parse_tokens(src: &str) -> Result<Statement, ParseError> {
     }
 
     let expr = p.expr()?;
+    if expr.element_target().is_some() && p.eat_tok(&Tok::Define) {
+        let (target, expr) = (expr, p.expr()?);
+        return p.finish_statement(Statement::DefineElements { target, expr });
+    }
     if p.peek() != Some(&Tok::SymbolicArrow) {
         p.eat_op('=');
     }
@@ -1619,7 +1662,8 @@ fn parse_tokens(src: &str) -> Result<Statement, ParseError> {
 }
 
 impl Parser<'_> {
-    /// Parse the optional `→ keywords [= [unit]]` behind a statement.
+    /// Parse the optional `→ keywords [= [unit]]` behind a statement, or the
+    /// `= [unit]` behind a definition.
     fn finish_statement(&mut self, mut base: Statement) -> Result<Statement, ParseError> {
         let mut chain = None;
         if self.eat_tok(&Tok::SymbolicArrow) {
@@ -1648,6 +1692,22 @@ impl Parser<'_> {
                 hide_keywords,
             };
             chain = Some((symbolic, numeric));
+        }
+        // `a := 2 + 3 = mm` shows the value it defines.
+        let shows_value = chain.is_none()
+            && matches!(
+                base,
+                Statement::Define { .. }
+                    | Statement::GlobalDefine { .. }
+                    | Statement::DefineElements { .. }
+            )
+            && self.eat_op('=');
+        if shows_value {
+            let unit = self.peek().is_some().then(|| self.expr()).transpose()?;
+            if unit.as_ref().is_some_and(|unit| unit_text(unit).is_none()) {
+                return self.err("expected a unit behind the equals sign");
+            }
+            base = base.with_shown_value(NumericEval { unit });
         }
         if self.i != self.toks.len() {
             return self.err("unexpected input after expression");

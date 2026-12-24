@@ -195,7 +195,7 @@ fn matrix_range_and_function_shapes() {
     assert_eq!(matrix.cols, 2);
     assert!(Matrix::new(2, 2, vec![real(1.0)]).is_err());
     assert!(Matrix::new(0, 2, vec![]).is_err());
-    assert!(Value::vector(vec![Value::Undefined]).is_err());
+    assert!(Value::vector(vec![Value::Undefined]).is_ok());
     assert!(Value::vector(vec![real(1.0), Value::Bool(true)]).is_ok());
 
     let range = RangeValue::new(0.0, 2.0, 10.0, Dimension::DIMENSIONLESS, None).unwrap();
@@ -307,7 +307,7 @@ fn format_options_cover_all_value_kinds() {
         ),
         "error: division by zero"
     );
-    assert_eq!(format_value(&Value::Undefined, &default), "undefined");
+    assert_eq!(format_value(&Value::Undefined, &default), "NaN");
 
     let complex = Value::Number(Number::complex(3.0, 4.0).unwrap());
     let mut opts = default;

@@ -8,6 +8,275 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Design of experiments, under "Design of Experiments" in the functions (#219):
+  - designs: `fullfact`, `fractfact` (with `fractruns`, `fractresol` and
+    `fractalias`), `plackettburman`, `boxbehnken`, `boxwilson`, `taguchi`,
+    `mtaguchi`, and `block`, `foldover`, `randomize` and `doelabel` to change them
+  - results: `quickscreen`, `effects`, `anova` and `effectsgraph`
+  - regression with several factors: `polyfit`, `polyfitc`, `polyfitstat` and
+    `multidfit`
+  - simulation: `montecarlo` with `Normal`, `LogNormal`, `Uniform` and `Weibull`
+- `boxplot`, `boxplotgraph` and `pareto` (#219).
+- Built-in functions can be arguments and elements of arrays: `f(sin, 1)` or
+  `[Normal; Uniform]` (#219).
+- Spell check of text blocks in English (US and UK) and German, without a network
+  connection. Unknown words get a red wave, and the right-click menu has
+  suggestions, "Ignore in this worksheet" and "Add to dictionary". F7 goes to the
+  next mistake. "Spelling" on the Text tab switches the check on or off, sets the
+  language of the worksheet and lists your own words. Waves are never printed or
+  exported (#210).
+- "Excel data…" shows the cells of an Excel file. Select them with the mouse,
+  choose the sheet, and it inserts the finished `READEXCEL` (#211).
+- "Keep a copy" in the right-click menu of an included worksheet stores its
+  definitions in the worksheet, so that it also calculates without the file. The
+  block says when the file has changed, and its refresh button updates the
+  copy (#211).
+- `READEXCEL` accepts sheet numbers (`"[1]A1:B3"`), a value for empty cells, and
+  what to do with blank rows (#211).
+- Templates: "New from template…" and "Save as template…" in the File menu. A new
+  worksheet gets everything in the template (page setup, headers, styles,
+  settings and blocks) and never changes its file. One template can be used for
+  every new worksheet. Mathcad templates (`.mctx`) work as well (#209).
+- Tags: "Add tag…" in the right-click menu of a block, or "Tag" on the Text tab,
+  gives it a name that links in text can lead to. Two blocks cannot have the same
+  tag, and links follow a renamed one. Tags are saved, read from Mathcad
+  worksheets, and kept as link targets in PDF, HTML and RTF files (#208).
+- Links are followed with Ctrl+click or "Open link": to web pages, to a tagged
+  block (areas around it are expanded), and to other files or a tagged block in
+  another worksheet. The link dialog lists the tagged blocks. A message says when
+  a target is missing, and links do not start programs (#208).
+- Definitions of array elements over range variables: `v[k] := k^2`,
+  `M[i, j] := i + j`, single elements such as `M[4, 5] := 1`, and whole columns.
+  Elements left out are 0, and later elements may use the earlier ones, as in
+  `x[k + 1] := x[k]/2`. They are read from Mathcad worksheets as well (#259).
+- An evaluation with range variables, such as `k^2 =`, shows all its values, and
+  a vector in one row takes one index (#259).
+- XY and polar plots over range variables draw a point for each value, with a
+  line for each value of a second range variable (#259).
+- Fourier, wavelet and signal processing functions: transforms (`dft`, `dftr`,
+  `dht`, `dct`, `sintr`, `chirpz`, `stft` and their inverses), wavelets (`wave`,
+  `wave2d`, `wavescale`, `cpt`), cepstra, time-frequency distributions
+  (`timecorr`, `timefreq`), windows, noise, correlations and models (`covar`,
+  `lcorr`, `plcorr`, `burg`, `yulew`, `music`), `phase`, `phasecor`, `quantize`
+  and `walsh`. A new group "Digital Filters" has the design of filters
+  (`lowpass`, `remez`, `butter`, `cheby1`, `cheby2`, `bessel`, `iirlow` and
+  others), their use (`response`, `gain`, `grpdelay`, `fftfilt`, `filtfilt`) and
+  changes of the sampling rate (`multirate`, `resample`, `upsample`) (#218).
+- Function analysis in symbolic evaluation: `discontPoints` and `isContinuous`,
+  and `localMinima`, `localMaxima`, `localExtrema`, `globalMinima`,
+  `globalMaxima` and `globalExtrema`, on the whole range or on an interval. With
+  `fully` the points of a periodic function are families with `_n` (#216).
+- `solve` handles `3·sin(x) + 4·cos(x) = 2` and equations in which every term has
+  the same exponential, and `(√13)^3` is shortened to `13·√13`.
+- Curve fitting with confidence limits: `LeastSquaresFit`, `confidence`,
+  `rationalfit` and `rationalfitnp`, and splines that find their own knots:
+  `Spline2`, `Binterp` and `DWS` (#216).
+- Data analysis functions: outliers (`Grubbs`, `GrubbsClassic`, `ThreeSigma`,
+  `trim`), missing values (`markNaN`, `matchNaN`, `filterNaN`), `order`, `Rank`,
+  local extrema (`localmax`, `localmin`), principal components (`Nipals`,
+  `Nipals2`, `scores`, `loadings`, `PCAvariance`, `PCAeigenvals`), probability
+  plots (`qqplot`), and the tests `Ftest`, `kendltau`, `kendltau2`, `Spear` and
+  `contingtbl` (#216).
+- Interpolation with `polycoeff`, `polyint`, `polyiter`, `rationalint`,
+  `Thiele`, `Thielecoeff` and `Bicubic2D`, prediction with `predict`, and
+  smoothing with `expsmooth` and `VSmooth` (#216).
+- The Bessel, Airy, Hankel and Kelvin functions of complex numbers, any order,
+  and in their scaled versions (`J0.sc`, `Ai.sc` and so on), and the special
+  functions Mathcrab lacked: `Ei`, `li`, `Li`, `Si`, `Ci`, `Shi`, `Chi`,
+  `FresnelC`, `FresnelS`, `Zeta`, `Psi`, `dilog`, `polylog`, `LambertW`, the
+  elliptic integrals, `beta`, `fact2`, `fhyper`, `mhyper`, `hypergeom`,
+  `IsPrime`, `numer` and `denom` (#214).
+- Symbolic evaluation works with these functions: exact values
+  (`Γ(1/2)` is `√π`), derivatives, series, limits, `float`, integrals such as
+  `sin(x)/x`, `exp(-x^2)` and `1/ln(x)`, and equations such as `x·e^x = 5`, which
+  `solve` answers with `LambertW` (#214).
+- Names defined with `:=` stand for their values in symbolic evaluation, as in
+  Mathcad: after `x := 4`, `x^2 + 2 →` is 18. `explicit` keeps the names, or puts
+  the values of the listed ones in place without calculating:
+  `a·b → explicit, a, b` is `30.7·5.9`. A decimal number gives a decimal result,
+  and `factor` splits a number into its primes.
+- Arrays can hold other arrays: `n := [[1; 2]; 3]`, or `q[i] ← identity(i)` in a
+  program. New worksheets show the inner arrays in full; Results > Expand nested
+  arrays switches between that and their size, such as `[2×1]`.
+- `NaN` (or `undefined`) stands for a missing value. Calculations with it give
+  `NaN`, `IsNaN` finds it, and plots leave a gap.
+- `clear.sym` removes the symbolic value of a variable and keeps the number
+  (#214).
+- Symbolic keywords `cauchy` (principal value of an integral), `decomp` (names
+  the repeated parts of a long result) and `using` (names for the generated
+  variables of `solve, fully`); `combine` and `rewrite` know every function
+  family; `solve` takes `generated`, `coeffs` takes `degree`, `fourier` and
+  `invfourier` take `nfact` and `ofact`, and `assume` takes `even`, `odd`,
+  `integer`, `RealRange` and bounds on both sides (`0 < x < 5`). The Symbolics
+  menu lists each modifier under the keyword it belongs to and writes it behind
+  that keyword (#215).
+- `=` behind a definition shows its value: `F := m·a = 20 N`, with a unit of your
+  choice. Mathcad files keep it too.
+- A result shows an empty box for its unit while it is edited, and a click on the
+  result leads there. It takes units such as `kN·m` and `km/hr` as well. An
+  operator typed into the empty box continues the expression.
+- Functions Mathcad has and Mathcrab lacked: `genvals`, `genvecs`, `kronecker`,
+  `norm`, `convolve`, `crosscorr`, `deconvolve`, `fvc`, `fvadj`, `cnper`,
+  `crate`, `logspace`, `logpts`, `vec`, `ε`, the conversions between
+  rectangular, polar, cylindrical and spherical coordinates, `ln0`, `time`,
+  `format`, `SIUnitsOf`, `getVariables`, `hasVariables` and `clear` (#213).
+- `READFILE` and `WRITEFILE` for delimited, fixed-width and Excel files,
+  `READBIN` and `WRITEBIN` for binary files, and `READWAV`, `WRITEWAV` and
+  `GETWAVINFO` for sound files (#213).
+- `DMS`, `FIF` and `hhmmss` read angles, lengths and times in mixed units, and
+  as the unit of a result they write one: `L = 5' 3-1/2"` (#213).
+- Functions of numbers such as `sin`, `ln` and `mod` work on each element of a
+  vector, and functions that need a vector accept a matrix of one column (#213).
+- Text styles belong to the worksheet. The Styles menu shows every style in its
+  own look; the pencil changes one, together with all text that uses it, and
+  "New style…" makes one from the text at the cursor. Words formatted by hand
+  keep their look. Styles are read from Mathcad files, and there is a Subtitle
+  (#202).
+- The Page tab has a page color for the paper on screen, in PDF and in HTML, and
+  a switch for the darker lines of the grid. Both are saved in the worksheet and
+  read from Mathcad files (#207).
+- "Add line", "Remove line" and "Close gap" on the Page tab move everything below
+  the cursor. On the empty page Enter adds a line, and Del and Backspace remove
+  the empty line below or above, never so far that blocks overlap (#207).
+- Ctrl+P prints the worksheet (#207).
+- Calculation options on the Calculate tab: approximate equality, text positions
+  from ORIGIN, strict singularity and unit values in symbolic results. "Base
+  units only" on the Results tab writes `5 kg·m/s²` instead of `5 N` (#206).
+- A name that is defined although it already has a meaning, such as `m := 5`,
+  gets a wavy line, and pointing at it says what it replaces. "Redefinition
+  warnings" on the Calculate tab picks which names count (#206).
+- "Calculate all" (Ctrl+F5) calculates every block again, also those that are up
+  to date, for example after a data file has changed (#206).
+- Every block can be dragged with the mouse and moved with the arrow keys, also
+  solve blocks with everything inside and areas, which move up and down. New
+  solve blocks, areas and included worksheets land at the insertion mark. A
+  block put into an open area belongs to it. Near the end of a page a new block
+  moves up instead of onto the next page (#190).
+- All of Mathcad's differential equation solvers: `Adams` (variable order),
+  `AdamsBDF`, `BDF`, `Radau`, `Rkadapt`, `rkfixed`, `Bulstoer`, `Stiffb`,
+  `Stiffr`, `statespace`, `sbval`, `bvalfit`, `numol`, `relax`, `multigrid` and
+  the rest of the family. `Odesolve` and `Pdesolve` are written as equations in
+  a solve block, with derivatives, conditions and units as in a textbook
+  (#217).
+- Everything a solve block finds can be used below it: the unknowns, the name
+  in `a := Find(x)`, and the functions found by `Odesolve` and `Pdesolve`, also
+  in plots (#217).
+- Long calculations go on in the background. The worksheet stays usable,
+  results appear one after the other, and the status bar shows `Calculating…`
+  with a button that stops the calculation. What was stopped waits until it is
+  changed or needed, or until Calculate is pressed (#217).
+- Plots have all of Mathcad's trace types: line, column, bar, stem, step,
+  waterfall, error bars, box and effects. The line and the symbol of a trace
+  are chosen separately, columns, bars and boxes of several traces stand side
+  by side, and a vector of texts names the places on an axis. New are the
+  dash-dot-dot line, star and hollow symbols, the number of points of a trace,
+  hidden tick marks and tick values, the number notation of an axis, and a
+  Titles window that also opens with a double click on the plot. All of it is
+  read from `.mcdx` files (#205).
+- Drop-downs, list boxes and radio buttons choose a row of a table with one or
+  more value columns, each with a title and a unit. One column gives its value,
+  several give a vector such as area and inertia of the chosen beam, and an
+  empty value gives the text of the row. Cells copied from a spreadsheet can be
+  pasted into the table, with headings such as `A [cm^2]`. New are the list box
+  and a button that calculates again when it is clicked, also when automatic
+  calculation is off (#204).
+- Input controls read `name := [control]` and are set up on the worksheet. A new
+  slider, check box, drop-down, input field or radio group starts without a
+  name or sample data and opens its settings: name, label, unit, range and step,
+  values of a check box, and choices that can be added, removed and reordered.
+  Math follows while a slider is dragged; the field beside it takes exact values,
+  also with a unit such as `25 kN`. Settings that make no sense are refused with
+  the reason. `Hide left side` in the right-click menu leaves only the control,
+  and the PDF shows controls as on the screen (#203).
+- The Math tab sets the font, size, bold, italic, underline, color and
+  background of the selected math blocks, or of all math when none is selected.
+  A block keeps only what differs from the worksheet. Fractions, roots and
+  indices scale with the size, PDF matches the screen, and `.mcdx` import keeps
+  the formatting (#201).
+- A label on a name is part of the name. With `m := 5·kg`, an `m` labelled as a
+  unit is still the metre, and a constant `x` and a variable `x` can have
+  different values. Labels survive editing, saving, copying and reopening, and
+  `.mcdx` import keeps those that make a difference. The Label menu shows the
+  label of the name at the cursor (#201).
+- Text blocks can have a background color, on screen and in PDF, HTML and RTF
+  exports. Text, math and links without a color of their own stay readable on
+  dark backgrounds.
+- With nothing selected, the Text tab sets how text blocks added to the
+  worksheet from now on look (font, size, colors, bold, background). The
+  setting is saved with the worksheet; `.mcdx` import keeps it and the
+  backgrounds of text blocks. The tab says what its controls change.
+- Selected text blocks can be formatted as a whole, and plain text from old or
+  imported worksheets can be formatted at all.
+- The expressions and limits around a plot are real math: `sin(x)/x` is a
+  fraction while it is typed, and all shortcuts, templates and symbols of the
+  Math tab work there. The row of a tall expression grows and the plot makes
+  room for it; many expressions go side by side. The curve follows as soon as
+  the expression is complete and stays as it was until then (#199).
+- In a plot, `,` starts the next expression, the arrow keys walk from one to the
+  next, `Tab` goes through empty boxes and then to the next field, and
+  `Backspace` in an empty expression removes it (#199).
+- The caret can go behind the result of `→` with `Right`, `End` or a click.
+  `Backspace` there removes the arrow with its result, and so does `Delete` in
+  front of it; `=` works the same way. If keywords were typed, the first press
+  marks them red and the second removes them (#194).
+- Blocks are shown as selected while the selection rectangle is dragged over
+  them, not only after letting go. `Esc` gives the rectangle up and brings the
+  earlier selection back; `Ctrl` or `Shift` adds to it.
+- The shortcuts window (`F1`) is grouped, in two columns, and has a search field
+  that finds names, keys and groups. It is made from the same table that runs
+  the keys, and the hints and menus take their keys from it too (#187).
+- The status bar says in plain words whether everything is calculated, how many
+  errors there are and how many blocks the worksheet has, with those inside
+  areas and solve blocks. Clicking "Not calculated" calculates, clicking the
+  errors goes to the next one, and clicking the page number opens a field to go
+  to any page (#187).
+- Headers and footers are edited with a Ribbon tab of their own, with the same
+  text tools as the Text tab (#187).
+- `Ctrl+Enter` and New page on the Insert and Page tabs and in the right-click
+  menu add a page right after the current one, also between two pages, and
+  continue on its first square. Nothing moves on the current page (#196).
+- `Enter` and `Down` on the last row of a page continue on the next page in the
+  same column, adding a page after the last one. `Up` on the first row goes back
+  to the page above (#196).
+- Page setup shows the page with its squares while you choose. It has all paper
+  sizes of Mathcad (A1 to A5, Letter, Legal, Ledger), Narrow, Normal and Wide
+  margins, and exact margins in mm or inches. It opens with the pages of the
+  current worksheet and changes them as one undo step; a check box also keeps
+  the setup for new worksheets.
+- The page grid only has whole squares: 5 mm on metric paper, 0.2 in on US
+  paper, starting at the corner of the content area. New A4 pages get 32 × 49
+  squares with 25 mm side and 26 mm top and bottom margins, new Letter pages
+  32 × 45 squares with 1.05 in side margins; other margins are adjusted by less
+  than half a square. Blocks, the insertion mark and dragging use the same
+  squares, and opening an existing file moves nothing (#195).
+- Right-click menus for blocks, areas, the content being edited and the empty
+  page, also opened with the Menu key or Shift+F10. The page menu inserts at the
+  spot that was clicked. Symbolic results can hide their left side or their
+  keywords there; both are shown again while editing (#188).
+- An Edit menu beside File: cut, copy, paste, select all, duplicate, delete,
+  find and replace, each with its shortcut (#186).
+- Tabs that only appear when they apply: Plot while a plot is selected, Matrix
+  while the cursor is in a matrix, Area while an area is selected (#184, #186).
+- The matrix size picker is used by pointing, with the arrow keys or by typing
+  up to 50 rows and columns. The squares, a picture of the matrix, the two
+  fields and the button always show the same size. It starts over each time and
+  inserts on the first click (#184).
+- Zero, complex and scientific thresholds take exact typed values (#186).
+- The Functions panel has one searchable, alphabetical list with a line of
+  explanation per function. A click inserts the function (#185).
+- Previous and next page, with the page number, are in the status bar (#186).
+- Operators and Calculus are picture menus: large icons typeset by Mathcrab
+  itself, with the name and the keyboard shortcut below, five per row and in
+  alphabetical order. An icon is drawn from the same edit the tile performs, so
+  it always shows what will be inserted. Operators has a search field; Enter
+  inserts the first match (#182).
+- Addition, subtraction, multiplication, logic operators, `<` and `>` are in the
+  Operators menu. `Ctrl+D` inserts a partial derivative, `Ctrl+L` a limit and
+  `Ctrl+Shift+9` a complex conjugate while editing math. With a region selected,
+  `Ctrl+D` still duplicates it (#182).
+- `TOL`, `CTOL`, `ORIGIN` and the random seed take exact typed values such as
+  `1e-5`, with a stepper and a reset button. Invalid text is refused with a
+  reason and the old value stays (#182).
 - `Ctrl+.` and the Symbolics keywords work on definitions: `f(x) := x^2 →`,
   `a := (x+1)^2 → expand` and `x ≡ 2 + 3 →` show the symbolic result and define
   the name as that result for the regions below. The caret may be anywhere in
@@ -62,7 +331,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Space` after the first word of a new math region turns the region into text,
   so notes can be typed directly on the page. Undo brings the math region back.
 
+### Removed
+- The page break block. A new page does the same job. Older worksheets and
+  Mathcad files that contain one open without it, with the content in the same
+  place (#196).
+
 ### Changed
+- Blocks can no longer be in the page margins, only headers and footers. Moving,
+  resizing, pasting and inserting stop at the margin. Math that gets too wide
+  while typing moves to the left and then gets a smaller font, text wraps, and
+  images, tables and plots become smaller. A block that grows over the end of a
+  page goes on the next one.
+- A worksheet or template whose blocks reach into the margins opens with margins
+  that hold them. The left and right margins are always equal then, and the
+  content moves along by less than a grid square to stay on the lines. Top and
+  bottom are fitted separately.
+- `²`, `³` and the other superscript digits type a power in math, like `^2`. When
+  the digit is deleted, the empty exponent stays for another value.
+- Empty cells are `NaN` in `READEXCEL`, as in Mathcad, instead of 0 (#211).
+- `pspectrum` and `cspectrum` use the same scale, tapered window and sign of the
+  phase as Mathcad.
+- The keywords `fourier` and `invfourier` use the same sign and the same
+  variable `ω` as Mathcad: `exp(-2t)·Φ(t)` becomes `1/(2 - iω)` (#215).
+- `solve` keeps only the solutions that fit the assumptions, and solves systems
+  with more unknowns than equations (#215).
+- Comparisons are exact in new worksheets, as in Mathcad: `0.1 + 0.2 = 0.3` is
+  false unless "Approximate equality" is on. `search` and `substr` count from 0
+  unless "Text positions from ORIGIN" is on (#206).
+- The mouse wheel zooms a 3D plot only when it is selected, so scrolling through
+  a worksheet no longer stops at a plot and changes it. One undo takes back the
+  whole zoom (#205).
+- New XY plots have two bold lines through zero with an arrowhead at the
+  positive end of each, and no box. If zero is out of range, the axis is at the
+  edge. "Boxed" on the Plot tab still draws the frame (#198).
+- Automatic plot limits are ticks (`sin(x)` goes from -1 to 1), and values right
+  beside a pole no longer decide them: `1/x`, `tan(x)` and `sin(x)/x²` show their
+  shape (#198).
+- Plots have the color of the page and hide the page grid behind them (#198).
+- New plots, tables, images and input controls are put below what is already
+  there instead of on top of it, and on a new page if there is no room (#198).
+- The list of symbolic keywords is short, alphabetical and shows what each one
+  does. It narrows down while typing; the arrow keys and `Enter` or `Tab` choose,
+  `Esc` closes it, and one click elsewhere closes it and places the cursor
+  there (#187).
+- Display settings, About, the table editor, links and the question before
+  closing a tab share the look of the other dialogs (#187).
+- Calculating no longer covers the status bar with a message (#187).
+- The Ribbon is reorganised by task instead of following Mathcad Prime's nine
+  tabs: Insert, Math, Text, Results, Calculate and Page. Main commands are large
+  icons with a name, details are small labelled buttons, a choice between many
+  shows the current one, and every command is in one place (#183, #184, #185,
+  #186).
+- Symbols, units, programming, symbolics and functions use the same menus as
+  Operators and Calculus, in alphabetical order with the shortcut in grey
+  (#183).
+- The Functions panel no longer lists alternative spellings of operators such as
+  `op_matrow`. Worksheets that use them still work (#185).
+- Remove Last Keyword, Hide LHS and Hide Keywords are gone from the Symbolics
+  menu (#183).
+- A menu stays open when a text field in it is clicked, and the arrow keys and
+  Escape act on an open menu instead of the worksheet behind it (#183).
 - `Escape` in a math region first drops the selection; a second press leaves the
   region.
 - A letter typed after a number multiplies: both `3m` and `3 m` give `3 * m`.
@@ -84,10 +412,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - PDF exports use the same colours as the worksheet on screen. Solve blocks keep
   their orange tint and get a red border when they fail, and areas, input tables,
-  includes, controls, images and error messages no longer turn grey or black.
-  Exports always use the light colours, also when the app is in dark mode (#191).
+  includes, input controls, images and error messages no longer turn grey or
+  change their shade. Exports always use the light colours, also when the app is
+  in dark mode (#191).
+- Included worksheets look the same in a PDF as on screen, with their icon, and
+  their icons are easy to see in dark mode (#191).
 - Links in headers and footers are blue and underlined on the canvas, as in the
   PDF (#191).
+- Text in a result keeps its spaces and is no longer partly drawn as a unit
+  (`"(-) Avg"`) (#219).
+- Dragging the corner of an image no longer makes it grow much faster than the
+  pointer moves.
+- Tables no longer get 8 pt smaller when their resizing starts.
+- HTML files no longer show the position of plain text blocks as text.
+- A vector from a function and one written as `[1; 2]` can be added, subtracted,
+  multiplied and divided: `sort(v) - v` works, and `[1; 2]·[3; 4]` is the dot
+  product 11.
+- A vector written as a one-column matrix takes a single index: `v := [1; 2; 3]`,
+  `v[1]`.
+- `(-x)^2 →` lost its parentheses and gave `-x^2`, and `atan2` had its arguments
+  swapped in symbolic results (#215).
+- Integrals over a pole no longer give a finite value (#215).
+- The unit chosen for a result is part of the worksheet: it is saved, can be
+  undone, and is read from Mathcad files and written to HTML and RTF.
+- Units such as `m/s²` are shown as a fraction instead of `m·s⁻²`.
+- Text boxes in headers and footers keep the width they are dragged to, and the
+  text wraps inside. Shift with the left and right arrow keys changes the width
+  too. The grid there is half a square of the page, also on metric paper (#197).
+- Vectors and matrices with units follow the unit system of the worksheet, like
+  single results: `[1 m; 2 m]` is shown in feet with USCS (#206).
+- On GNOME the window has the title bar of other applications, in light and
+  dark. A double click maximises and restores it, and the buttons are the ones
+  set in GNOME (#189).
+- Empty blocks leave nothing on paper. The hint `type math…` is no longer in a
+  PDF or a print, and an equation that was emptied no longer comes back with
+  its old content in a saved, HTML or RTF file (#192).
+- A plot, table or text block keeps its size when it moves into or out of an
+  area, and the size is saved with the file (#190).
+- The result of a solve block is shown behind the solver instead of being cut
+  off (#190).
+- Plots in an exported PDF have the expressions and limits that are around them
+  on screen, and an error is no longer printed on top of the expression (#199).
+- Opening an expression of a plot and leaving it again no longer marks the
+  worksheet as changed.
+- Curves are never joined across a jump, however small it is (`floor(x)`), and
+  steep continuous curves are not cut (#198).
+- Only the new plot is selected after inserting it, no longer the block before
+  as well.
+- A symbolic expression that is entered again always shows the empty keyword box
+  above its arrow, not only the first time (#194).
+- The beginning of a symbolic keyword is no longer reported as an error while it
+  is typed (#194).
+- Errors for files that cannot be opened or saved name the file only once.
+- The right-click menu shows the shortcuts of Math (`Ctrl+Shift+M`), Text box
+  (`Ctrl+T`) and Table (`Ctrl+6`), and the tooltip of the new tab button names
+  the right one, `Ctrl+Shift+N` (#196).
+- An exported PDF always has the paper of the worksheet. A file without stored
+  margins used to be exported on the paper chosen for new worksheets.
 - `2(x+1)` and `(a+b)(c+d)` multiply instead of pulling the first factor into
   the new group.
 - Operators typed inside a name or number split it at the caret: `+` in `ab|cd`
@@ -333,7 +714,7 @@ software: verify results before relying on them for real engineering work.
 - Document and Calculation Ribbon workflows: multi-document tabs
   (`Ctrl+T`/`Ctrl+W`/`Ctrl+Tab`), headers and footers in the canvas and PDF export,
   Page and Draft views with page-boundary scratch gutter, collapsible areas, region
-  align/separate arrangement, input tables, images, page breaks and solve blocks,
+  align/separate arrangement, input tables, images and solve blocks,
   calculation settings (`ORIGIN`, `TOL`, `CTOL`, random seed, unit systems,
   auto-calculation), and first/previous/next/last error tracing.
 - Derived SI unit simplification (e.g. `m·kg·s^-2` → `N`) and inline display-unit

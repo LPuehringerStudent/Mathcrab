@@ -2,8 +2,12 @@
 
 use crate::error::PlotError;
 use crate::model::AxisScale;
+use crate::model::TickFormat;
 
 const EPS: f64 = 1.0e-12;
+
+/// Most digits after the decimal point of a tick value.
+pub const MAX_TICK_DECIMALS: u8 = 12;
 
 /// Compute a nice linear tick step (1, 2, or 5 times a power of ten).
 ///
@@ -276,6 +280,75 @@ pub fn format_tick_with_step(value: f64, step: f64) -> String {
     trim_trailing_zeros(&raw)
 }
 
+/// Format a tick value in the notation of its axis.
+pub fn format_tick_as(
+    value: f64,
+    step: Option<f64>,
+    format: TickFormat,
+    decimals: Option<u8>,
+) -> String {
+    let value = if value == 0.0 { 0.0 } else { value };
+    if !value.is_finite() {
+        return format_tick(value);
+    }
+    let decimals = decimals.map(|decimals| usize::from(decimals.min(MAX_TICK_DECIMALS)));
+    match (format, decimals) {
+        (TickFormat::Automatic, _) => match step {
+            Some(step) => format_tick_with_step(value, step),
+            None => format_tick(value),
+        },
+        (TickFormat::Decimal, Some(decimals)) => fixed(value, decimals),
+        (TickFormat::Decimal, None) => match step.filter(|step| step.is_finite() && *step > 0.0) {
+            Some(step) => trim_fixed(value, decimal_places_for_step(step)),
+            None => trim_fixed(value, 12),
+        },
+        (TickFormat::Scientific | TickFormat::Engineering, _) if value == 0.0 => {
+            fixed(0.0, decimals.unwrap_or(0))
+        }
+        (TickFormat::Scientific | TickFormat::Engineering, _) => {
+            let group = if format == TickFormat::Engineering {
+                3
+            } else {
+                1
+            };
+            let digits = decimals.unwrap_or(4);
+            let raw = format!("{value:.precision$e}", precision = digits + group - 1);
+            let Some((mantissa, exponent)) = raw.split_once('e') else {
+                return raw;
+            };
+            let (Ok(mantissa), Ok(exponent)) = (mantissa.parse::<f64>(), exponent.parse::<i32>())
+            else {
+                return raw;
+            };
+            let mut shown = exponent.div_euclid(group as i32) * group as i32;
+            let mut mantissa = mantissa * 10f64.powi(exponent - shown);
+            let scale = 10f64.powi(digits as i32);
+            if (mantissa * scale).round().abs() >= 10f64.powi(group as i32) * scale {
+                shown += group as i32;
+                mantissa /= 10f64.powi(group as i32);
+            }
+            let mantissa = match decimals {
+                Some(decimals) => fixed(mantissa, decimals),
+                None => trim_fixed(mantissa, digits),
+            };
+            with_power(&mantissa, shown)
+        }
+    }
+}
+
+fn fixed(value: f64, decimals: usize) -> String {
+    let raw = format!("{value:.decimals$}");
+    let is_zero = raw
+        .trim_start_matches('-')
+        .chars()
+        .all(|c| matches!(c, '0' | '.'));
+    if is_zero {
+        raw.trim_start_matches('-').to_string()
+    } else {
+        raw
+    }
+}
+
 /// Minimum number of decimal places needed to represent `step` without
 /// rounding it (for example `0.25` needs two, not one).
 fn decimal_places_for_step(step: f64) -> usize {
@@ -298,7 +371,35 @@ fn format_scientific(value: f64, digits: usize) -> String {
     };
     let mantissa = trim_trailing_zeros(mantissa);
     let exponent_value: i32 = exponent.parse().unwrap_or(0);
-    format!("{mantissa}e{exponent_value}")
+    match mantissa.as_str() {
+        "1" => format!("10{}", superscript(exponent_value)),
+        "-1" => format!("-10{}", superscript(exponent_value)),
+        _ => with_power(&mantissa, exponent_value),
+    }
+}
+
+fn with_power(mantissa: &str, exponent: i32) -> String {
+    if exponent == 0 {
+        return mantissa.to_string();
+    }
+    format!("{mantissa}·10{}", superscript(exponent))
+}
+
+fn superscript(exponent: i32) -> String {
+    let raised = |c| match c {
+        '-' => '⁻',
+        '1' => '¹',
+        '2' => '²',
+        '3' => '³',
+        '4' => '⁴',
+        '5' => '⁵',
+        '6' => '⁶',
+        '7' => '⁷',
+        '8' => '⁸',
+        '9' => '⁹',
+        _ => '⁰',
+    };
+    exponent.to_string().chars().map(raised).collect()
 }
 
 fn trim_fixed(value: f64, decimals: usize) -> String {

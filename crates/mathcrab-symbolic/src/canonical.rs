@@ -1029,11 +1029,15 @@ fn normalize_call(
     cancel: &dyn CancelFlag,
     depth: usize,
 ) -> Result<SymbolicExpr, SymbolicError> {
-    let SymbolicFunction::Builtin(builtin) = function else {
-        return Ok(SymbolicExpr::Call {
-            function: function.clone(),
-            args,
-        });
+    let builtin = match function {
+        SymbolicFunction::Builtin(builtin) => builtin,
+        SymbolicFunction::Named(name) => {
+            let value = crate::special::exact_value(name.as_str(), &args, (budget, cancel))?;
+            return Ok(value.unwrap_or_else(|| SymbolicExpr::Call {
+                function: function.clone(),
+                args,
+            }));
+        }
     };
     validate_call(function, &args)?;
     let has_quantity = args

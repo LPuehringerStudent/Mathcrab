@@ -170,6 +170,28 @@ impl DocumentHistory {
         self.enforce_limits();
     }
 
+    /// Record one step of a continuous action, such as turning the mouse wheel.
+    ///
+    /// A step that directly follows one with the same label on the same region
+    /// extends it, so the whole action is undone at once.
+    pub fn record_structural_step(&mut self, tx: StructuralTransaction) {
+        if let Some(HistoryEntry::Structural(last)) = self.undo.back_mut()
+            && self.redo.is_empty()
+            && last.label == tx.label
+            && last.after.selected_region == tx.before.selected_region
+            && last.after.worksheet == tx.before.worksheet
+        {
+            let old_weight = last.weight_bytes();
+            last.after = tx.after;
+            self.undo_bytes = self
+                .undo_bytes
+                .saturating_sub(old_weight)
+                .saturating_add(last.weight_bytes());
+            return;
+        }
+        self.record_structural(tx);
+    }
+
     /// Prevent the next recorded text edit from coalescing with previous ones.
     pub fn break_coalescing(&mut self) {
         self.coalesce_blocked = true;

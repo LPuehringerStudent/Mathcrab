@@ -611,8 +611,10 @@ impl SourceFeatures {
                     _ => {}
                 },
                 Statement::GlobalDefine { .. }
+                | Statement::DefineElements { .. }
                 | Statement::SymbolicEval { .. }
-                | Statement::SymbolicChain { .. } => {}
+                | Statement::SymbolicChain { .. }
+                | Statement::ShownDefinition { .. } => {}
             }
         }
     }

@@ -27,6 +27,7 @@
 //! target path is only written atomically after the complete PDF is built in
 //! memory, so failures never leave a truncated or corrupt file.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -36,25 +37,30 @@ use krilla::Document as PdfDocument;
 use krilla::action::{Action, LinkAction};
 use krilla::annotation::{Annotation, LinkAnnotation, Target};
 use krilla::color::rgb;
+use krilla::destination::{Destination, XyzDestination};
 use krilla::embed::{AssociationKind, EmbeddedFile, MimeType};
 use krilla::error::KrillaError;
 use krilla::geom::Transform as PdfTransform;
-use krilla::geom::{PathBuilder, Point as PdfPoint, Rect as PdfRect};
+use krilla::geom::{Path as PdfPath, PathBuilder, Point as PdfPoint, Rect as PdfRect};
 use krilla::image::Image as PdfImage;
 use krilla::metadata::{DateTime, Metadata};
 use krilla::num::NormalizedF32;
-use krilla::page::PageSettings;
+use krilla::page::{Page as PdfPage, PageSettings};
 use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
 use krilla::surface::Surface;
-use mathcrab_document::{HeaderFooterSet, Page, Worksheet};
+use mathcrab_core::NameLabel;
+use mathcrab_document::{ControlRegion, HeaderFooterSet, LinkTarget, Page, Worksheet};
 use mathcrab_plot::{
     Color as PlotColor, LineStyle as PlotLineStyle, PlotDrawOp, SymbolKind as PlotSymbolKind,
-    TextAnchor as PlotTextAnchor, measure_text as measure_plot_text,
+    SymbolShape, TextAnchor as PlotTextAnchor, measure_text as measure_plot_text,
 };
 use mathcrab_render::{
     Baseline, Height, LayoutOptions, LayoutStyle, Metrics, TextShaper, TextStyle, Width,
     layout_statement_with_options,
 };
+
+use crate::control_layout::{CONTROL_TEXT_SIZE, ControlInk, ControlShape, FIELD_PAD};
+use crate::domain::Size as DisplaySize;
 
 pub use mathcrab_document::export::{
     ExportContext, worksheet_to_html, worksheet_to_html_with_context, worksheet_to_rtf,
@@ -75,18 +81,21 @@ use crate::document_colors::{DocColor, DocumentColors};
 use crate::document_io::write_bytes_atomic;
 use crate::page_setup::{Margins, PageSetup};
 use crate::pdf_fonts::PdfFonts;
+use crate::plot_fields::PlotFieldBox;
 
 use crate::document_regions::{DocumentRegionDisplay, DocumentRegionKind};
 use crate::domain::{
-    EvalOutcome, MATH_FONT_SIZE, REGION_PADDING, RegionDisplay, RegionDisplayKind, TEXT_FONT_SIZE,
+    EvalOutcome, REGION_PADDING, RegionDisplay, RegionDisplayKind, TEXT_FONT_SIZE,
     TEXT_LINE_HEIGHT, math_lines_for,
 };
 use crate::formatting::{embedded_result_layout, formatted_result_layout, layout_equals_result};
+use crate::icons::{GRID, Icon, STROKE, Shape};
+use crate::math_look::MathLook;
 use crate::page_presentation::HeaderFooterCellContent;
 use crate::render_bridge::{DrawOp, Point, Rect, layout_to_draw_ops, math_layout_to_draw_ops};
 use crate::rich_text_editor::{
     EMBEDDED_MATH_PAD_X, EMBEDDED_MATH_RESULT_GAP, EmbeddedMathMetrics, RichTextLayoutOptions,
-    RichTextSegmentKind, layout_rich_text, parse_html_color,
+    RichTextSegmentKind, layout_rich_text, parse_html_color, readable_ink,
 };
 use crate::session::EditorSession;
 use crate::system_fonts::{FaceMetrics, SYNTHETIC_BOLD_EM, SYNTHETIC_ITALIC_SHEAR};
@@ -471,7 +480,7 @@ pub fn selected_page_count(
 const COLORS: DocumentColors = DocumentColors::EXPORT;
 
 /// Opacity of muted runs, matching Prime's 0.6-opacity matrix headings.
-const MUTED_OPACITY: f32 = 0.6;
+pub(crate) const MUTED_OPACITY: f32 = 0.6;
 
 fn pdf_color(color: DocColor) -> rgb::Color {
     rgb::Color::new(color.r, color.g, color.b)
@@ -661,6 +670,20 @@ fn draw_draw_op(
     op: &DrawOp,
     budget: &mut ExportBudget,
 ) -> Result<(), ExportError> {
+    draw_math_op(surface, fonts, op, None, None, budget)
+}
+
+/// Draw one operation completely in `ink`, or in its usual colors, with the
+/// font and emphasis of `look`.
+fn draw_math_op(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    op: &DrawOp,
+    look: Option<&MathLook>,
+    ink: Option<DocColor>,
+    budget: &mut ExportBudget,
+) -> Result<(), ExportError> {
+    let line_ink = ink.unwrap_or(COLORS.ink);
     match op {
         DrawOp::TextRun {
             origin,
@@ -669,12 +692,15 @@ fn draw_draw_op(
             font_size,
             italic,
             bold,
+            label,
             muted,
             rotation_deg,
             ..
         } => {
-            let color = if *muted {
-                COLORS.ink
+            let color = if ink.is_some() || *muted {
+                line_ink
+            } else if *label == Some(NameLabel::Constant) {
+                COLORS.constant
             } else if *italic && *bold {
                 COLORS.unit
             } else if matches!(text.as_str(), "π" | "∞" | "τ") {
@@ -682,6 +708,35 @@ fn draw_draw_op(
             } else {
                 COLORS.ink
             };
+            let own = TextStyle {
+                italic: *italic,
+                bold: *bold,
+            };
+            let style = look.map_or(own, |look| look.text_style(own));
+            let family = look.and_then(|look| look.run_family(text, style));
+            if let Some(family) = family
+                && rotation_deg.abs() <= 1.0e-6
+            {
+                return draw_styled_pdf_text(
+                    surface,
+                    fonts,
+                    StyledTextSpec {
+                        x: origin.x,
+                        baseline: *baseline,
+                        text,
+                        family: Some(family),
+                        font_size: *font_size,
+                        bold: style.bold,
+                        italic: style.italic,
+                        color: if *muted {
+                            color.faded(MUTED_OPACITY)
+                        } else {
+                            color
+                        },
+                    },
+                    budget,
+                );
+            }
             draw_text_run(
                 surface,
                 fonts,
@@ -690,8 +745,8 @@ fn draw_draw_op(
                     baseline: *baseline,
                     text,
                     font_size: *font_size,
-                    italic: *italic,
-                    bold: *bold,
+                    italic: style.italic,
+                    bold: style.bold,
                     muted: *muted,
                     rotation_deg: *rotation_deg,
                     math: true,
@@ -702,12 +757,12 @@ fn draw_draw_op(
         }
         DrawOp::Rule { rect } => {
             budget.record_op()?;
-            fill_rect(surface, *rect, COLORS.ink);
+            fill_rect(surface, *rect, line_ink);
             Ok(())
         }
         DrawOp::Line { from, to, width } => {
             budget.record_op()?;
-            draw_polyline(surface, &[*from, *to], false, *width, COLORS.ink);
+            draw_polyline(surface, &[*from, *to], false, *width, line_ink);
             Ok(())
         }
         DrawOp::Polyline {
@@ -716,7 +771,7 @@ fn draw_draw_op(
             width,
         } => {
             budget.record_op()?;
-            draw_polyline(surface, points, *closed, *width, COLORS.ink);
+            draw_polyline(surface, points, *closed, *width, line_ink);
             Ok(())
         }
     }
@@ -732,12 +787,10 @@ struct ExportLink {
     alt: String,
 }
 
-/// Text colour of a run: its own colour, else the shared link or ink colour.
-fn text_run_color(style: &mathcrab_document::TextRunStyle, is_link: bool) -> DocColor {
-    if let Some([r, g, b, a]) = style.color.as_deref().and_then(parse_html_color) {
-        return DocColor::rgba(r, g, b, a);
-    }
-    if is_link { COLORS.link } else { COLORS.ink }
+/// Colour of a text run: its own, or `otherwise`.
+fn text_run_color(style: &mathcrab_document::TextRunStyle, otherwise: DocColor) -> DocColor {
+    let own = style.color.as_deref().and_then(parse_html_color);
+    own.map_or(otherwise, |[r, g, b, a]| DocColor::rgba(r, g, b, a))
 }
 
 struct RichTextViewport<'a> {
@@ -745,6 +798,8 @@ struct RichTextViewport<'a> {
     outcomes: &'a std::collections::BTreeMap<u64, Option<EvalOutcome>>,
     wrap_width: f32,
     content_origin: Point,
+    /// The whole region, which the background fills.
+    block: Rect,
 }
 
 fn draw_rich_text_region(
@@ -755,6 +810,21 @@ fn draw_rich_text_region(
     links: &mut Vec<ExportLink>,
 ) -> Result<(), ExportError> {
     let content_origin = viewport.content_origin;
+    let background = viewport.document.background.as_deref();
+    if let Some([r, g, b, a]) = background.and_then(parse_html_color)
+        && a > 0
+    {
+        budget.record_op()?;
+        fill_rect(surface, viewport.block, DocColor::rgba(r, g, b, a));
+    }
+    let automatic = |background: Option<&str>, otherwise: DocColor| {
+        background
+            .and_then(readable_ink)
+            .map_or(otherwise, DocColor::from)
+    };
+    let block_ink = automatic(background, COLORS.ink);
+    // Math keeps its own colors unless they would vanish on a dark block.
+    let math_ink = (block_ink != COLORS.ink).then_some(block_ink);
     let mut embedded_results = std::collections::BTreeMap::new();
     for (id, outcome) in viewport.outcomes {
         if let Some(outcome) = outcome {
@@ -772,6 +842,8 @@ fn draw_rich_text_region(
             skip_caret_stops: true,
         },
     );
+    // On a dark block only the underline marks a link.
+    let link_color = math_ink.unwrap_or(COLORS.link);
     for line in &layout.lines {
         let baseline = content_origin.y + line.baseline;
         if let Some(marker) = &line.marker {
@@ -786,7 +858,7 @@ fn draw_rich_text_region(
                     font_size: TEXT_FONT_SIZE,
                     bold: true,
                     italic: false,
-                    color: COLORS.ink,
+                    color: block_ink,
                 },
                 budget,
             )?;
@@ -823,7 +895,14 @@ fn draw_rich_text_region(
                             DocColor::rgba(r, g, b, a),
                         );
                     }
-                    let color = text_run_color(style, url.is_some());
+                    let color = text_run_color(
+                        style,
+                        if url.is_some() {
+                            link_color
+                        } else {
+                            automatic(style.highlight.as_deref(), block_ink)
+                        },
+                    );
                     for (chunk_dx, chunk) in segment.justified_chunks() {
                         draw_styled_pdf_text(
                             surface,
@@ -873,9 +952,7 @@ fn draw_rich_text_region(
                             color,
                         );
                     }
-                    if let Some(url) = url
-                        && !url.starts_with('#')
-                    {
+                    if let Some(url) = url {
                         links.push(ExportLink {
                             x,
                             y: segment_baseline - segment.font_size * 0.9,
@@ -906,7 +983,7 @@ fn draw_rich_text_region(
                     };
                     let ops = layout_to_draw_ops(&layout_box, math_origin);
                     for op in &ops {
-                        draw_draw_op(surface, fonts, op, budget)?;
+                        draw_math_op(surface, fonts, op, None, math_ink, budget)?;
                     }
                     if let Some(result) = result_text {
                         let math_width = layout_box.width().0.max(0.0);
@@ -938,7 +1015,7 @@ fn draw_rich_text_region(
                                 y: baseline - combined.baseline().0,
                             };
                             for op in layout_to_draw_ops(&combined, origin) {
-                                draw_draw_op(surface, fonts, &op, budget)?;
+                                draw_math_op(surface, fonts, &op, None, math_ink, budget)?;
                             }
                         }
                     }
@@ -1139,101 +1216,104 @@ fn draw_plot_symbol(
     origin: Point,
     budget: &mut ExportBudget,
 ) -> Result<(), ExportError> {
-    let cx = center.x as f32 + origin.x;
-    let cy = center.y as f32 + origin.y;
-    let r = finite_or_zero(size as f32).max(0.5);
-    match symbol {
-        PlotSymbolKind::Cross | PlotSymbolKind::Plus => {
-            let (a, b) = if symbol == PlotSymbolKind::Cross {
-                ((-r, -r, r, r), (-r, r, r, -r))
-            } else {
-                ((0.0, -r, 0.0, r), (-r, 0.0, r, 0.0))
-            };
-            for (x1, y1, x2, y2) in [a, b] {
-                budget.record_op()?;
-                let mut builder = PathBuilder::new();
-                builder.move_to(cx + x1, cy + y1);
-                builder.line_to(cx + x2, cy + y2);
-                if let Some(path) = builder.finish() {
-                    surface.set_fill(None);
-                    surface.set_stroke(Some(Stroke {
-                        paint: plot_paint(color).into(),
-                        width: (r * 0.35).max(0.5),
-                        line_cap: LineCap::Round,
-                        line_join: LineJoin::Round,
-                        opacity: plot_opacity(color),
-                        ..Stroke::default()
-                    }));
-                    surface.draw_path(&path);
-                }
+    let center = mathcrab_plot::Point::new(
+        center.x + f64::from(origin.x),
+        center.y + f64::from(origin.y),
+    );
+    let size = if size.is_finite() { size.max(0.5) } else { 0.5 };
+    let at = |point: mathcrab_plot::Point| (point.x as f32, point.y as f32);
+    let (outlines, filled): (Vec<Vec<(f32, f32)>>, bool) =
+        match mathcrab_plot::symbol_shape(symbol, center, size) {
+            None => return Ok(()),
+            Some(SymbolShape::Circle {
+                center,
+                radius,
+                filled,
+            }) => {
+                let corners = (0..24).map(|index| {
+                    let angle = std::f64::consts::TAU * f64::from(index) / 24.0;
+                    at(mathcrab_plot::Point::new(
+                        center.x + radius * angle.cos(),
+                        center.y + radius * angle.sin(),
+                    ))
+                });
+                (vec![corners.collect()], filled)
             }
-            Ok(())
-        }
-        PlotSymbolKind::Circle => {
-            budget.record_op()?;
-            let points: Vec<(f32, f32)> = (0..16)
-                .map(|index| {
-                    let angle = std::f32::consts::TAU * index as f32 / 16.0;
-                    (cx + r * angle.cos(), cy + r * angle.sin())
-                })
-                .collect();
-            let mut builder = PathBuilder::new();
-            push_polygon_path(&mut builder, &points);
-            if let Some(path) = builder.finish() {
-                surface.set_fill(Some(plot_fill(color)));
-                surface.set_stroke(None);
-                surface.draw_path(&path);
+            Some(SymbolShape::Polygon { points, filled }) => {
+                (vec![points.into_iter().map(at).collect()], filled)
             }
-            Ok(())
+            Some(SymbolShape::Strokes(strokes)) => (
+                strokes
+                    .into_iter()
+                    .map(|ends| ends.map(at).to_vec())
+                    .collect(),
+                false,
+            ),
+        };
+    for outline in outlines {
+        budget.record_op()?;
+        let mut builder = PathBuilder::new();
+        if let [from, to] = outline.as_slice() {
+            builder.move_to(from.0, from.1);
+            builder.line_to(to.0, to.1);
+        } else {
+            push_polygon_path(&mut builder, &outline);
         }
-        PlotSymbolKind::Square => {
-            budget.record_op()?;
-            let mut builder = PathBuilder::new();
-            push_polygon_path(
-                &mut builder,
-                &[
-                    (cx - r, cy - r),
-                    (cx + r, cy - r),
-                    (cx + r, cy + r),
-                    (cx - r, cy + r),
-                ],
-            );
-            if let Some(path) = builder.finish() {
-                surface.set_fill(Some(plot_fill(color)));
-                surface.set_stroke(None);
-                surface.draw_path(&path);
-            }
-            Ok(())
+        let Some(path) = builder.finish() else {
+            continue;
+        };
+        if filled {
+            surface.set_fill(Some(plot_fill(color)));
+            surface.set_stroke(None);
+        } else {
+            surface.set_fill(None);
+            surface.set_stroke(Some(plot_stroke(
+                color,
+                mathcrab_plot::symbol_line_width(size),
+                PlotLineStyle::Solid,
+            )));
         }
-        PlotSymbolKind::Diamond => {
-            budget.record_op()?;
-            let mut builder = PathBuilder::new();
-            push_polygon_path(
-                &mut builder,
-                &[(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)],
-            );
-            if let Some(path) = builder.finish() {
-                surface.set_fill(Some(plot_fill(color)));
-                surface.set_stroke(None);
-                surface.draw_path(&path);
-            }
-            Ok(())
-        }
-        PlotSymbolKind::Triangle => {
-            budget.record_op()?;
-            let mut builder = PathBuilder::new();
-            push_polygon_path(
-                &mut builder,
-                &[(cx, cy - r), (cx + r, cy + r), (cx - r, cy + r)],
-            );
-            if let Some(path) = builder.finish() {
-                surface.set_fill(Some(plot_fill(color)));
-                surface.set_stroke(None);
-                surface.draw_path(&path);
-            }
-            Ok(())
-        }
+        surface.draw_path(&path);
     }
+    Ok(())
+}
+
+/// Expression of a plot field, without the box it is edited in.
+fn draw_plot_field(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    field: &PlotFieldBox,
+    origin: Point,
+    budget: &mut ExportBudget,
+) -> Result<(), ExportError> {
+    let Some(math) = &field.math else {
+        return Ok(());
+    };
+    if let Some(color) = field.swatch {
+        let y = f64::from(field.rect.y + field.rect.height * 0.5);
+        let x = f64::from(field.rect.x + 4.0);
+        let sample = PlotDrawOp::Polyline {
+            points: vec![
+                mathcrab_plot::Point::new(x, y),
+                mathcrab_plot::Point::new(x + 8.0, y),
+            ],
+            stroke: mathcrab_plot::Stroke {
+                color,
+                thickness: 1.8,
+                line_style: PlotLineStyle::Solid,
+            },
+        };
+        draw_plot_op(surface, fonts, &sample, origin, budget)?;
+    }
+    let start = field.math_origin();
+    let start = Point {
+        x: origin.x + start.x,
+        y: origin.y + start.y,
+    };
+    for op in layout_to_draw_ops(&math.layout, start) {
+        draw_draw_op(surface, fonts, &op, budget)?;
+    }
+    Ok(())
 }
 
 fn draw_plot_op(
@@ -1408,40 +1488,62 @@ fn draw_region(
             source,
             layout,
             outcome,
-            editing,
             result_embedded,
+            look,
             ..
         } => {
-            // An empty region being edited only shows the UI placeholder;
-            // keep that chrome out of exported documents.
-            if *editing && source.trim().is_empty() {
+            // An empty block only shows a hint, which is not part of the
+            // document.
+            if source.trim().is_empty() {
                 return Ok(());
             }
-            let style = LayoutStyle::new(MATH_FONT_SIZE);
+            let block = Rect::new(pos_x, pos_y, region.bounds.width, region.bounds.height);
+            if let Some([r, g, b, a]) = look.highlight().and_then(parse_html_color)
+                && a > 0
+            {
+                budget.record_op()?;
+                fill_rect(surface, block, DocColor::rgba(r, g, b, a));
+            }
+            let style = look.layout_style();
+            let shaper = look.shaper(&MathFontShaper);
+            let ink = look
+                .color()
+                .and_then(parse_html_color)
+                .map(|[r, g, b, _]| [r, g, b])
+                .or_else(|| {
+                    look.highlight()
+                        .and_then(readable_ink)
+                        .filter(|ink| *ink != [0; 3])
+                })
+                .map(DocColor::from);
+            if let Some(line) = look.underline(block) {
+                budget.record_op()?;
+                fill_rect(surface, line, ink.unwrap_or(COLORS.ink));
+            }
             let ops = math_layout_to_draw_ops(layout, &style, content_origin);
             for op in &ops {
-                draw_draw_op(surface, fonts, op, budget)?;
+                draw_math_op(surface, fonts, op, Some(look), ink, budget)?;
             }
             if let Some(outcome) = outcome
                 && !*result_embedded
             {
                 // Editing/parse diagnostic lines are UI overlays, so place the
                 // result as if the region were not being edited.
-                let lines = math_lines_for(layout, false, false, Some(outcome));
+                let lines = math_lines_for(layout, look.font_size(), false, false, Some(outcome));
                 if let (Some(origin), Some(baseline)) = (lines.result_origin, lines.result_baseline)
                 {
                     if outcome.placement() == crate::domain::ResultPlacement::Inline {
                         let raw = outcome.sheet_text();
                         let clean = raw.strip_prefix("= ").unwrap_or(&raw);
-                        let result_layout = formatted_result_layout(clean, &style, &MathFontShaper);
-                        let combined = layout_equals_result(result_layout, &style, &MathFontShaper);
+                        let result_layout = formatted_result_layout(clean, &style, &shaper);
+                        let combined = layout_equals_result(result_layout, &style, &shaper);
                         let result_baseline = content_origin.y + baseline;
                         let result_origin = Point {
                             x: content_origin.x + origin.x,
                             y: result_baseline - combined.baseline().0,
                         };
                         for op in layout_to_draw_ops(&combined, result_origin) {
-                            draw_draw_op(surface, fonts, &op, budget)?;
+                            draw_math_op(surface, fonts, &op, Some(look), ink, budget)?;
                         }
                     } else {
                         let display_text = outcome.sheet_text();
@@ -1517,6 +1619,12 @@ fn draw_region(
                     outcomes,
                     wrap_width,
                     content_origin,
+                    block: Rect::new(
+                        content_origin.x - REGION_PADDING,
+                        content_origin.y - REGION_PADDING,
+                        finite_or_zero(region.bounds.width),
+                        finite_or_zero(region.bounds.height),
+                    ),
                 },
                 budget,
                 links,
@@ -1526,13 +1634,16 @@ fn draw_region(
             for op in &render.scene.ops {
                 draw_plot_op(surface, fonts, op, content_origin, budget)?;
             }
+            for field in &render.fields {
+                draw_plot_field(surface, fonts, field, content_origin, budget)?;
+            }
             if let Some(error) = &render.error {
                 draw_text_run(
                     surface,
                     fonts,
                     TextRunSpec {
-                        x: content_origin.x + 6.0,
-                        baseline: content_origin.y + 16.0,
+                        x: content_origin.x + render.scene.plot_area.x as f32 + 8.0,
+                        baseline: content_origin.y + render.scene.plot_area.y as f32 + 23.0,
                         text: &format!("Plot error: {error}"),
                         font_size: 9.0,
                         italic: false,
@@ -1722,19 +1833,7 @@ fn export_pdf_from_regions_inner(
 
             surface.finish();
         }
-        for link in links {
-            if let Some(rect) =
-                PdfRect::from_xywh(link.x, link.y, link.width.max(0.1), link.height.max(0.1))
-            {
-                page_writer.add_annotation(Annotation::new_link(
-                    LinkAnnotation::new(
-                        rect,
-                        Target::Action(Action::Link(LinkAction::new(link.url))),
-                    ),
-                    Some(link.alt),
-                ));
-            }
-        }
+        add_links(&mut page_writer, links, &HashMap::new(), &HashMap::new());
         page_writer.finish();
     }
 
@@ -1756,6 +1855,11 @@ pub struct HeaderFooterExportContext {
     /// Worksheet margins to use for header/footer bands; falls back to the
     /// explicit page setup margins (or the one-inch default).
     pub page_margins: Option<Margins>,
+    /// Color of the paper, `None` to print on the plain page.
+    pub page_background: Option<[u8; 3]>,
+    /// For each tag, the ids of its block and of the blocks around it, from
+    /// the inside out. Links lead to the first one that is on a page.
+    pub link_targets: HashMap<String, Vec<u64>>,
 }
 
 impl HeaderFooterExportContext {
@@ -1771,6 +1875,58 @@ impl HeaderFooterExportContext {
             saved_date,
             image_base_dir,
             page_margins: None,
+            page_background: worksheet.page_presentation.background,
+            link_targets: link_targets(worksheet),
+        }
+    }
+}
+
+/// See [`HeaderFooterExportContext::link_targets`].
+pub(crate) fn link_targets(worksheet: &Worksheet) -> HashMap<String, Vec<u64>> {
+    let mut targets = HashMap::new();
+    for (tag, region) in worksheet.tagged_blocks() {
+        let mut ids = vec![region.id];
+        let mut areas = crate::document_regions::ancestor_areas(worksheet, region.id);
+        areas.reverse();
+        ids.extend(areas);
+        ids.extend(crate::document_regions::top_level_region_id(
+            worksheet, region.id,
+        ));
+        targets.entry(tag.to_owned()).or_insert(ids);
+    }
+    targets
+}
+
+/// Where a link in the PDF leads. `None` for a block that is not exported.
+fn pdf_link_target(
+    url: String,
+    targets: &HashMap<String, Vec<u64>>,
+    places: &HashMap<u64, (usize, PdfPoint)>,
+) -> Option<Target> {
+    let LinkTarget::Tag(tag) = LinkTarget::parse(&url) else {
+        return Some(Target::Action(Action::Link(LinkAction::new(url))));
+    };
+    let mut places = targets.get(&tag)?.iter().filter_map(|id| places.get(id));
+    let &(page, point) = places.next()?;
+    let destination = XyzDestination::new(page, point);
+    Some(Target::Destination(Destination::Xyz(destination)))
+}
+
+fn add_links(
+    page: &mut PdfPage<'_>,
+    links: Vec<ExportLink>,
+    targets: &HashMap<String, Vec<u64>>,
+    places: &HashMap<u64, (usize, PdfPoint)>,
+) {
+    for link in links {
+        let rect = PdfRect::from_xywh(link.x, link.y, link.width.max(0.1), link.height.max(0.1));
+        if let Some(rect) = rect
+            && let Some(target) = pdf_link_target(link.url, targets, places)
+        {
+            page.add_annotation(Annotation::new_link(
+                LinkAnnotation::new(rect, target),
+                Some(link.alt),
+            ));
         }
     }
 }
@@ -1871,6 +2027,74 @@ fn draw_pdf_image(
     true
 }
 
+/// Fill `rect` with round corners. The border lies inside, as on the canvas.
+fn draw_box(
+    surface: &mut Surface<'_>,
+    rect: Rect,
+    radius: f32,
+    fill: DocColor,
+    border: Option<(DocColor, f32)>,
+) {
+    let inset = border.map_or(0.0, |(_, width)| width / 2.0);
+    let inner = Rect::new(
+        rect.x + inset,
+        rect.y + inset,
+        (rect.width - 2.0 * inset).max(0.1),
+        (rect.height - 2.0 * inset).max(0.1),
+    );
+    if let Some(path) = rounded_rect(inner, (radius - inset).max(0.0)) {
+        surface.set_fill(Some(color_fill(fill)));
+        surface.set_stroke(border.map(|(color, width)| color_stroke(color, width)));
+        surface.draw_path(&path);
+    }
+}
+
+/// Draw an icon of the application around `center`.
+fn draw_icon(
+    surface: &mut Surface<'_>,
+    icon: Icon,
+    center: Point,
+    ink: DocColor,
+    accent: DocColor,
+) {
+    let at = |(x, y): (f32, f32)| Point {
+        x: center.x + x - GRID / 2.0,
+        y: center.y + y - GRID / 2.0,
+    };
+    for mark in icon.marks() {
+        let color = if mark.accent { accent } else { ink };
+        let points: Vec<Point> = mark.shape.outline().into_iter().map(at).collect();
+        let (closed, filled) = match mark.shape {
+            Shape::Line(_) | Shape::Arc(..) => (false, false),
+            Shape::Loop(_) | Shape::Circle(..) | Shape::Rect(..) => (true, false),
+            Shape::Fill(_) | Shape::Dot(..) => (true, true),
+        };
+        if filled {
+            draw_polygon(surface, &points, color);
+        } else {
+            draw_polyline(surface, &points, closed, STROKE, color);
+        }
+    }
+}
+
+/// Fill the polygon with these corners.
+fn draw_polygon(surface: &mut Surface<'_>, points: &[Point], color: DocColor) {
+    let mut path = PathBuilder::new();
+    for (index, point) in points.iter().enumerate() {
+        if index == 0 {
+            path.move_to(point.x, point.y);
+        } else {
+            path.line_to(point.x, point.y);
+        }
+    }
+    path.close();
+    if let Some(path) = path.finish() {
+        surface.set_fill(Some(color_fill(color)));
+        surface.set_stroke(None);
+        surface.draw_path(&path);
+    }
+}
+
 /// Side of the expand/collapse box in an area header, as on the canvas.
 const AREA_TOGGLE_SIZE_PT: f32 = 12.0;
 
@@ -1948,15 +2172,7 @@ fn draw_document_region(
                     colors.separator,
                 );
             }
-            let label = if *collapsed {
-                format!("Collapsible Area ({child_count} hidden, collapsed)")
-            } else {
-                format!("Collapsible Area ({child_count} region(s))")
-            };
-            let mut title = label;
-            if *locked {
-                title.push_str(" [Locked]");
-            }
+            let title = crate::document_regions::area_title(*child_count, *collapsed, *locked);
             draw_text_line(
                 surface,
                 fonts,
@@ -2088,8 +2304,8 @@ fn draw_document_region(
             // worksheet display regions at their own positions, so drawing the
             // collected section source text here as well would double-render
             // every guess, constraint and solver expression over the children.
-            fill_rect(surface, Rect::new(x, y, width, height), colors.fill);
-            stroke_rect(surface, Rect::new(x, y, width, height), 1.2, colors.border);
+            let block = Rect::new(x, y, width, height);
+            draw_box(surface, block, 3.0, colors.fill, Some((colors.border, 1.2)));
             let label_width = crate::document_regions::SOLVE_BLOCK_LABEL_WIDTH_PT
                 .min(width * 0.3)
                 .max(1.0);
@@ -2144,18 +2360,29 @@ fn draw_document_region(
                 band_y += band_height;
             }
         }
-        DocumentRegionKind::PageBreak => {}
         DocumentRegionKind::Include { path, status } => {
-            fill_rect(surface, Rect::new(x, y, width, height), colors.fill);
-            stroke_rect(surface, Rect::new(x, y, width, height), 0.8, colors.border);
+            let block = Rect::new(x, y, width, height);
+            draw_box(surface, block, 4.0, colors.fill, Some((colors.border, 1.0)));
+            draw_icon(
+                surface,
+                Icon::Include,
+                Point {
+                    x: x + 15.0,
+                    y: y + height / 2.0,
+                },
+                COLORS.muted,
+                COLORS.accent_text,
+            );
+            // The baseline of text whose middle is at `middle`, as on the canvas.
+            let baseline = |middle: f32, size: f32| y + middle + size * 0.35;
             draw_text_line(
                 surface,
                 fonts,
                 budget,
-                x + 4.0,
-                y + 12.0,
-                &format!("Included worksheet: {path}"),
-                8.5,
+                x + 30.0,
+                baseline(13.0, 9.5),
+                path,
+                9.5,
                 false,
                 colors.text,
             )?;
@@ -2163,40 +2390,193 @@ fn draw_document_region(
                 surface,
                 fonts,
                 budget,
-                x + 4.0,
-                y + height - 5.5,
-                &status.summary(),
-                7.5,
+                x + 30.0,
+                baseline(height - 11.0, 8.0),
+                &fit_text(&status.summary(), 8.0, width - 34.0),
+                8.0,
                 false,
                 colors.detail_text,
             )?;
         }
         DocumentRegionKind::Control { control, error } => {
-            fill_rect(surface, Rect::new(x, y, width, height), colors.fill);
-            stroke_rect(surface, Rect::new(x, y, width, height), 1.0, colors.border);
-            let text = match error {
-                Some(error) => format!("{}: {error}", control.label),
-                None => format!(
-                    "{} ({}): {}",
-                    control.label,
-                    control.variable,
-                    control.value_readout()
-                ),
-            };
+            draw_control(
+                surface,
+                fonts,
+                budget,
+                control,
+                region.bounds,
+                Point { x, y },
+            )?;
+            if let Some(error) = error {
+                draw_text_line(
+                    surface,
+                    fonts,
+                    budget,
+                    x + 4.0,
+                    y + height - 2.0,
+                    error,
+                    8.0,
+                    false,
+                    colors.text,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Draw an input control as it looks on the worksheet. A missing name leaves
+/// no trace on paper.
+fn draw_control(
+    surface: &mut Surface<'_>,
+    fonts: &PdfFonts,
+    budget: &mut ExportBudget,
+    control: &ControlRegion,
+    size: DisplaySize,
+    origin: Point,
+) -> Result<(), ExportError> {
+    let layout = crate::control_layout::layout_control(control, Some(size));
+    let at = |point: Point| Point {
+        x: origin.x + point.x,
+        y: origin.y + point.y,
+    };
+    let named = !control.variable.is_empty();
+    for math in layout.name.iter().filter(|_| named).chain(&layout.unit) {
+        for op in layout_to_draw_ops(&math.layout, at(math.origin)) {
+            draw_draw_op(surface, fonts, &op, budget)?;
+        }
+    }
+    for part in &layout.parts {
+        for shape in part.shapes() {
+            budget.record_op()?;
+            draw_control_shape(surface, &shape, origin);
+        }
+        for (text, rect) in part.texts() {
+            let left = at(Point {
+                x: rect.x + FIELD_PAD,
+                y: rect.y + rect.height / 2.0 + CONTROL_TEXT_SIZE * 0.35,
+            });
+            let room = rect.width - 2.0 * FIELD_PAD;
+            let text = fit_text(text, CONTROL_TEXT_SIZE, room);
             draw_text_line(
                 surface,
                 fonts,
                 budget,
-                x + 4.0,
-                y + (height * 0.5 + 3.0).min(height - 2.0),
+                left.x,
+                left.y,
                 &text,
-                8.5,
+                CONTROL_TEXT_SIZE,
                 false,
-                colors.text,
+                COLORS.ink,
             )?;
         }
     }
+    for text in &layout.texts {
+        let left = at(Point {
+            x: text.rect.x,
+            y: text.rect.y + text.rect.height / 2.0 + text.size * 0.35,
+        });
+        let spec = TextRunSpec {
+            x: left.x,
+            baseline: left.y,
+            text: &text.text,
+            font_size: text.size,
+            italic: false,
+            bold: false,
+            muted: text.muted,
+            rotation_deg: 0.0,
+            math: false,
+            color: COLORS.ink,
+        };
+        draw_text_run(surface, fonts, spec, budget)?;
+    }
     Ok(())
+}
+
+/// `text`, shortened with an ellipsis until it is at most `room` wide.
+fn fit_text(text: &str, size: f32, room: f32) -> String {
+    let width = |text: &str| crate::system_fonts::measure_default_text_width(text, size);
+    if width(text) <= room {
+        return text.to_string();
+    }
+    let mut shorter = text.to_string();
+    while shorter.pop().is_some() && width(&shorter) + width("…") > room {}
+    shorter + "…"
+}
+
+fn draw_control_shape(surface: &mut Surface<'_>, shape: &ControlShape, origin: Point) {
+    let line = |ink: ControlInk, width: f32| color_stroke(COLORS.control(ink), width);
+    let fill = |ink: ControlInk| color_fill(COLORS.control(ink));
+    match shape {
+        ControlShape::Line { points, width, ink } => {
+            let points: Vec<Point> = (points.iter())
+                .map(|point| Point {
+                    x: origin.x + point.x,
+                    y: origin.y + point.y,
+                })
+                .collect();
+            draw_polyline(surface, &points, false, *width, COLORS.control(*ink));
+        }
+        ControlShape::Box {
+            rect,
+            radius,
+            fill: inside,
+            line: outline,
+        } => {
+            let rect = Rect::new(
+                origin.x + rect.x,
+                origin.y + rect.y,
+                rect.width,
+                rect.height,
+            );
+            if let Some(path) = rounded_rect(rect, *radius) {
+                surface.set_fill(Some(fill(*inside)));
+                surface.set_stroke(outline.map(|ink| line(ink, 0.8)));
+                surface.draw_path(&path);
+            }
+        }
+        ControlShape::Circle {
+            center,
+            radius,
+            fill: inside,
+            line: outline,
+        } => {
+            let rect = Rect::new(
+                origin.x + center.x - radius,
+                origin.y + center.y - radius,
+                2.0 * radius,
+                2.0 * radius,
+            );
+            if let Some(path) = rounded_rect(rect, *radius) {
+                surface.set_fill(Some(fill(*inside)));
+                surface.set_stroke(outline.map(|(ink, width)| line(ink, width)));
+                surface.draw_path(&path);
+            }
+        }
+    }
+}
+
+/// Outline of `rect` with corners of `radius`; a circle when it is half the
+/// side of a square.
+fn rounded_rect(rect: Rect, radius: f32) -> Option<PdfPath> {
+    // How far the control points of a quarter circle are from its corner.
+    const CORNER: f32 = 1.0 - 0.552_285;
+    let r = radius.min(rect.width / 2.0).min(rect.height / 2.0).max(0.0);
+    let c = r * CORNER;
+    let (left, top) = (rect.x, rect.y);
+    let (right, bottom) = (rect.x + rect.width, rect.y + rect.height);
+    let mut path = PathBuilder::new();
+    path.move_to(left + r, top);
+    path.line_to(right - r, top);
+    path.cubic_to(right - c, top, right, top + c, right, top + r);
+    path.line_to(right, bottom - r);
+    path.cubic_to(right, bottom - c, right - c, bottom, right - r, bottom);
+    path.line_to(left + r, bottom);
+    path.cubic_to(left + c, bottom, left, bottom - c, left, bottom - r);
+    path.line_to(left, top + r);
+    path.cubic_to(left, top + c, left + c, top, left + r, top);
+    path.close();
+    path.finish()
 }
 
 fn format_table_number(value: f64) -> String {
@@ -2363,7 +2743,14 @@ fn draw_page_header_footer(
                                         DocColor::rgba(r, g, b, a),
                                     );
                                 }
-                                let color = text_run_color(style, url.is_some());
+                                let color = text_run_color(
+                                    style,
+                                    if url.is_some() {
+                                        COLORS.link
+                                    } else {
+                                        COLORS.ink
+                                    },
+                                );
                                 for (chunk_dx, chunk) in segment.justified_chunks() {
                                     draw_styled_pdf_text(
                                         surface,
@@ -2552,9 +2939,7 @@ pub fn export_pdf_with_presentation(
                     add_text(error.len())?;
                 }
             }
-            DocumentRegionKind::Area { .. }
-            | DocumentRegionKind::Image { .. }
-            | DocumentRegionKind::PageBreak => {}
+            DocumentRegionKind::Area { .. } | DocumentRegionKind::Image { .. } => {}
         }
     }
     let sanitized_setup = setup.map(PageSetup::sanitized);
@@ -2640,6 +3025,20 @@ pub fn export_pdf_with_presentation(
         Region(&'a RegionDisplay),
         Document(&'a DocumentRegionDisplay),
     }
+    let blocks = regions
+        .iter()
+        .map(|region| (region.id, region.page, region.pos));
+    let containers = document_regions
+        .iter()
+        .map(|region| (region.id, region.page, region.pos));
+    let places = blocks
+        .chain(containers)
+        .filter_map(|(id, page, pos)| {
+            let page = page_indices.iter().position(|&index| index == page)?;
+            let point = PdfPoint::from_xy(finite_or_zero(pos.x), finite_or_zero(pos.y));
+            Some((id, (page, point)))
+        })
+        .collect();
     let mut budget = ExportBudget::default();
     for page_index in page_indices {
         let (width, height) = match setup_dimensions {
@@ -2655,6 +3054,13 @@ pub fn export_pdf_with_presentation(
         let mut links = Vec::new();
         {
             let mut surface = page_writer.surface();
+            // The print is black, so a dark page stays blank paper.
+            if let Some([r, g, b]) = context.page_background.filter(|&[r, g, b]| {
+                readable_ink(&format!("#{r:02x}{g:02x}{b:02x}")) == Some([0; 3])
+            }) {
+                let paper = Rect::new(0.0, 0.0, width, height);
+                fill_rect(&mut surface, paper, DocColor::rgb(r, g, b));
+            }
             draw_page_header_footer(
                 &mut surface,
                 &fonts,
@@ -2683,8 +3089,7 @@ pub fn export_pdf_with_presentation(
             {
                 let z = match region.kind {
                     DocumentRegionKind::Area { .. } => 0,
-                    DocumentRegionKind::PageBreak => 1,
-                    _ => 2,
+                    _ => 1,
                 };
                 items.push((
                     z,
@@ -2726,19 +3131,7 @@ pub fn export_pdf_with_presentation(
             }
             surface.finish();
         }
-        for link in links {
-            if let Some(rect) =
-                PdfRect::from_xywh(link.x, link.y, link.width.max(0.1), link.height.max(0.1))
-            {
-                page_writer.add_annotation(Annotation::new_link(
-                    LinkAnnotation::new(
-                        rect,
-                        Target::Action(Action::Link(LinkAction::new(link.url))),
-                    ),
-                    Some(link.alt),
-                ));
-            }
-        }
+        add_links(&mut page_writer, links, &context.link_targets, &places);
         page_writer.finish();
     }
     let bytes = document.finish()?;

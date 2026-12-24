@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::page_setup::{PageOrientation, PageSetup, PageSize};
+use crate::redefinition::RedefinitionWarnings;
 use crate::view_model::{DEFAULT_ZOOM, MAX_ZOOM, MIN_ZOOM};
 
 /// File name used for preferences under the OS config directory.
@@ -87,6 +88,12 @@ pub struct Preferences {
     pub reduce_motion: bool,
     /// Whether the worksheet page shows its layout grid.
     pub show_grid: bool,
+    /// Which definitions of a name that already had a meaning are marked.
+    pub redefinition_warnings: RedefinitionWarnings,
+    /// Template of new worksheets, `None` for plain ones.
+    pub default_template: Option<PathBuf>,
+    /// Language of the spell check for worksheets that do not name one.
+    pub language: crate::spelling::Language,
 }
 
 impl Default for Preferences {
@@ -99,6 +106,9 @@ impl Default for Preferences {
             page_setup: PageSetup::default(),
             reduce_motion: false,
             show_grid: true,
+            redefinition_warnings: RedefinitionWarnings::default(),
+            default_template: None,
+            language: crate::spelling::Language::default(),
         }
     }
 }
@@ -211,6 +221,9 @@ pub fn parse_preferences(text: &str) -> Preferences {
             }
             "autosave" => prefs.autosave = parse_bool(value, prefs.autosave),
             "reduce_motion" => prefs.reduce_motion = parse_bool(value, prefs.reduce_motion),
+            "redefinition_warnings" => {
+                prefs.redefinition_warnings = RedefinitionWarnings::from_text(value);
+            }
             "show_grid" => prefs.show_grid = parse_bool(value, prefs.show_grid),
             "page_size" => {
                 if let Some(size) = PageSize::parse(value) {
@@ -236,6 +249,16 @@ pub fn parse_preferences(text: &str) -> Preferences {
             "margin_left" => {
                 prefs.page_setup.margins.left = parse_margin(value, prefs.page_setup.margins.left);
             }
+            "language" => {
+                if let Some(language) = crate::spelling::Language::for_tag(value.trim()) {
+                    prefs.language = language;
+                }
+            }
+            "default_template" => {
+                prefs.default_template = Some(unescape_value(value))
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from);
+            }
             "recent" => {
                 let decoded = unescape_value(value);
                 if !decoded.is_empty() && prefs.recent_files.len() < MAX_RECENT_FILES {
@@ -259,11 +282,13 @@ pub fn serialize_preferences(prefs: &Preferences) -> String {
     let setup = prefs.page_setup.sanitized();
     let margins = setup.margins;
     let mut out = format!(
-        "theme={}\nzoom={zoom}\nautosave={}\nreduce_motion={}\nshow_grid={}\npage_size={}\norientation={}\nmargin_top={}\nmargin_right={}\nmargin_bottom={}\nmargin_left={}\n",
+        "theme={}\nzoom={zoom}\nautosave={}\nreduce_motion={}\nshow_grid={}\nlanguage={}\nredefinition_warnings={}\npage_size={}\norientation={}\nmargin_top={}\nmargin_right={}\nmargin_bottom={}\nmargin_left={}\n",
         prefs.theme.as_str(),
         prefs.autosave,
         prefs.reduce_motion,
         prefs.show_grid,
+        prefs.language.tag(),
+        prefs.redefinition_warnings.to_text(),
         setup.size.as_str(),
         setup.orientation.as_str(),
         margins.top,
@@ -271,6 +296,11 @@ pub fn serialize_preferences(prefs: &Preferences) -> String {
         margins.bottom,
         margins.left
     );
+    if let Some(template) = &prefs.default_template {
+        out.push_str("default_template=");
+        out.push_str(&escape_value(&template.to_string_lossy()));
+        out.push('\n');
+    }
     for recent in prefs.recent_files.iter().take(MAX_RECENT_FILES) {
         out.push_str("recent=");
         out.push_str(&escape_value(&recent.to_string_lossy()));
@@ -341,6 +371,9 @@ mod tests {
             },
             reduce_motion: true,
             show_grid: false,
+            redefinition_warnings: RedefinitionWarnings::NONE,
+            default_template: Some(PathBuf::from("/tmp/Lab report.mcrabt")),
+            language: crate::spelling::Language::German,
         };
         save_preferences(&path, &prefs).unwrap();
         assert_eq!(load_preferences(&path), prefs);

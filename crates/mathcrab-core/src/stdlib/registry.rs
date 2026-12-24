@@ -3,6 +3,7 @@
 //! WP-42's Functions browser can consume [`all_function_docs`] directly
 //! instead of maintaining a second table of names and signatures.
 
+use std::borrow::Cow;
 use std::fmt;
 
 /// Broad Mathcad Prime function category used for grouping in browsers.
@@ -50,12 +51,18 @@ pub enum FunctionCategory {
     Operator,
     /// Descriptive and graphical statistics.
     Statistics,
+    /// Outliers, missing values, ranks, extrema, and principal components.
+    DataAnalysis,
     /// Probability distributions and random-number generation.
     Probability,
     /// Interpolation, regression, curve fitting, and smoothing.
     Fitting,
+    /// Design matrices, screening of factors, and Monte Carlo simulation.
+    DesignOfExperiments,
     /// Fourier transforms, signal windows, and spectral analysis.
     Signal,
+    /// Design and use of digital filters, and changes of the sampling rate.
+    Filters,
     /// Root-finding and solver entry points.
     Solving,
     /// Ordinary and partial differential equation solvers.
@@ -88,9 +95,12 @@ impl FunctionCategory {
         Self::Type,
         Self::Operator,
         Self::Statistics,
+        Self::DataAnalysis,
         Self::Probability,
         Self::Fitting,
+        Self::DesignOfExperiments,
         Self::Signal,
+        Self::Filters,
         Self::Solving,
         Self::DifferentialEquations,
         Self::FileAccess,
@@ -120,9 +130,12 @@ impl FunctionCategory {
             Self::Type => "Type",
             Self::Operator => "Operator",
             Self::Statistics => "Statistics",
+            Self::DataAnalysis => "Data Analysis",
             Self::Probability => "Probability",
             Self::Fitting => "Curve Fitting",
+            Self::DesignOfExperiments => "Design of Experiments",
             Self::Signal => "Signal Processing",
+            Self::Filters => "Digital Filters",
             Self::Solving => "Solving",
             Self::DifferentialEquations => "Differential Equations",
             Self::FileAccess => "File Access",
@@ -150,6 +163,23 @@ pub struct FunctionDoc {
 }
 
 impl FunctionDoc {
+    /// Whether this is only another spelling of an operator, such as
+    /// `op_matrow`. Worksheets may use it, but lists for people leave it out.
+    pub fn is_operator_alias(&self) -> bool {
+        self.summary.ends_with(" alias.")
+    }
+
+    /// Number of arguments that can't be left out.
+    pub(crate) fn required_arguments(&self) -> usize {
+        let list = self.signature.split_once('(').map_or("", |(_, rest)| rest);
+        let list = list.rsplit_once(')').map_or(list, |(list, _)| list);
+        let required = |argument: &&str| {
+            let argument = argument.trim();
+            !argument.is_empty() && !argument.contains(['[', ']', '.', '…'])
+        };
+        list.split(',').filter(required).count()
+    }
+
     const fn new(
         name: &'static str,
         category: FunctionCategory,
@@ -170,8 +200,19 @@ pub fn all_function_docs() -> &'static [FunctionDoc] {
     FUNCTION_DOCS
 }
 
+/// Name of a function whose subscript may be written with `_` instead of a dot:
+/// `J0_sc` is `J0.sc`, and `clear_sym` is `clear.sym`.
+pub fn scaled_name(name: &str) -> Cow<'_, str> {
+    match name.rsplit_once('_') {
+        Some((base, suffix @ ("sc" | "sym"))) => Cow::Owned(format!("{base}.{suffix}")),
+        _ => Cow::Borrowed(name),
+    }
+}
+
 /// Look up one built-in function by name (ASCII case-insensitive).
 pub fn function_doc(name: &str) -> Option<&'static FunctionDoc> {
+    let name = scaled_name(name);
+    let name = name.as_ref();
     FUNCTION_DOCS
         .iter()
         .find(|doc| doc.name == name)
@@ -183,9 +224,10 @@ pub fn function_doc(name: &str) -> Option<&'static FunctionDoc> {
 }
 
 use FunctionCategory::{
-    Arithmetic, Array, Bessel, Calculus, Complex, DifferentialEquations, Exponential, FileAccess,
-    Finance, Fitting, Hyperbolic, Logarithm, Logic, Lookup, Matrix, Operator, Piecewise,
-    Probability, Rounding, Signal, Solving, Special, Statistics, String, Trig, Type, Vector,
+    Arithmetic, Array, Bessel, Calculus, Complex, DataAnalysis, DesignOfExperiments,
+    DifferentialEquations, Exponential, FileAccess, Filters, Finance, Fitting, Hyperbolic,
+    Logarithm, Logic, Lookup, Matrix, Operator, Piecewise, Probability, Rounding, Signal, Solving,
+    Special, Statistics, String, Trig, Type, Vector,
 };
 
 const FUNCTION_DOCS: &[FunctionDoc] = &[
@@ -212,6 +254,48 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         Trig,
         "atan2(x, y)",
         "Four-quadrant angle of point (x, y) in (-pi, pi].",
+    ),
+    FunctionDoc::new(
+        "pol2xy",
+        Trig,
+        "pol2xy(r, θ)",
+        "Rectangular coordinates of a polar point.",
+    ),
+    FunctionDoc::new(
+        "xy2pol",
+        Trig,
+        "xy2pol(x, y)",
+        "Polar coordinates of a rectangular point.",
+    ),
+    FunctionDoc::new(
+        "cyl2xyz",
+        Trig,
+        "cyl2xyz(r, θ, z)",
+        "Rectangular coordinates of a cylindrical point.",
+    ),
+    FunctionDoc::new(
+        "xyz2cyl",
+        Trig,
+        "xyz2cyl(x, y, z)",
+        "Cylindrical coordinates of a rectangular point.",
+    ),
+    FunctionDoc::new(
+        "sph2xyz",
+        Trig,
+        "sph2xyz(r, θ, φ)",
+        "Rectangular coordinates of a spherical point, φ from the z axis.",
+    ),
+    FunctionDoc::new(
+        "xyz2sph",
+        Trig,
+        "xyz2sph(x, y, z)",
+        "Spherical coordinates of a rectangular point.",
+    ),
+    FunctionDoc::new(
+        "DMS",
+        Trig,
+        "DMS(d, [m], [s])",
+        "Angle from degrees, minutes and seconds. Also a unit for results.",
     ),
     FunctionDoc::new(
         "angle",
@@ -418,6 +502,12 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
     // Logarithmic and exponential
     FunctionDoc::new("ln", Logarithm, "ln(x)", "Natural logarithm."),
     FunctionDoc::new(
+        "ln0",
+        Logarithm,
+        "ln0(z)",
+        "Natural logarithm that is -10^307 at zero.",
+    ),
+    FunctionDoc::new(
         "log",
         Logarithm,
         "log(x, [base])",
@@ -434,6 +524,54 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         "Real or principal cube root.",
     ),
     // Calculus
+    FunctionDoc::new(
+        "discontPoints",
+        Calculus,
+        "discontPoints(F, x, [a, b])",
+        "Points where F is not continuous, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "globalExtrema",
+        Calculus,
+        "globalExtrema(F, x, [a, b])",
+        "Lowest and highest values of F with their points, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "globalMaxima",
+        Calculus,
+        "globalMaxima(F, x, [a, b])",
+        "Highest value of F with its points, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "globalMinima",
+        Calculus,
+        "globalMinima(F, x, [a, b])",
+        "Lowest value of F with its points, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "isContinuous",
+        Calculus,
+        "isContinuous(F, x, [a, b])",
+        "1 if F has no point where it is not continuous, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "localExtrema",
+        Calculus,
+        "localExtrema(F, x, [a, b])",
+        "Local minima and maxima of F with their points, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "localMaxima",
+        Calculus,
+        "localMaxima(F, x, [a, b])",
+        "Local maxima of F with their points, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "localMinima",
+        Calculus,
+        "localMinima(F, x, [a, b])",
+        "Local minima of F with their points, for symbolic evaluation.",
+    ),
     FunctionDoc::new(
         "deriv",
         Calculus,
@@ -538,7 +676,12 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         "lnγ(z)",
         "Natural logarithm of the gamma function.",
     ),
-    FunctionDoc::new("Psi", Special, "Psi(x)", "Digamma function psi(x)."),
+    FunctionDoc::new(
+        "Psi",
+        Special,
+        "Psi([n], x)",
+        "Digamma function, or its derivative of order n.",
+    ),
     FunctionDoc::new(
         "ibeta",
         Special,
@@ -576,6 +719,127 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         Special,
         "Jac(n, a, b, x)",
         "Jacobi polynomial P_n^(a,b)(x).",
+    ),
+    FunctionDoc::new(
+        "fhyper",
+        Special,
+        "fhyper(a, b, c, x)",
+        "Gauss hypergeometric function 2F1 for x between -1 and 1.",
+    ),
+    FunctionDoc::new(
+        "mhyper",
+        Special,
+        "mhyper(a, b, x)",
+        "Confluent hypergeometric function M(a, b, x).",
+    ),
+    FunctionDoc::new(
+        "hypergeom",
+        Special,
+        "hypergeom(n, d, x)",
+        "Hypergeometric function with the parameter lists n and d.",
+    ),
+    FunctionDoc::new(
+        "beta",
+        Special,
+        "beta(x, y)",
+        "Beta function Γ(x)·Γ(y)/Γ(x + y).",
+    ),
+    FunctionDoc::new("Zeta", Special, "Zeta(s)", "Riemann zeta function."),
+    FunctionDoc::new(
+        "polylog",
+        Special,
+        "polylog(n, x)",
+        "Polylogarithm of integer order n.",
+    ),
+    FunctionDoc::new(
+        "dilog",
+        Special,
+        "dilog(x)",
+        "Dilogarithm polylog(2, 1 - x).",
+    ),
+    FunctionDoc::new(
+        "LambertW",
+        Special,
+        "LambertW([n], x)",
+        "Solution w of w·exp(w) = x, on branch n.",
+    ),
+    FunctionDoc::new(
+        "Ei",
+        Special,
+        "Ei([n], x)",
+        "Exponential integral, or its generalisation of order n.",
+    ),
+    FunctionDoc::new(
+        "li",
+        Special,
+        "li(x)",
+        "Logarithmic integral, the integral of 1/ln(t) from 0 to x.",
+    ),
+    FunctionDoc::new(
+        "Li",
+        Special,
+        "Li(x)",
+        "Offset logarithmic integral li(x) - li(2).",
+    ),
+    FunctionDoc::new("Si", Special, "Si(x)", "Sine integral."),
+    FunctionDoc::new("Ci", Special, "Ci(x)", "Cosine integral."),
+    FunctionDoc::new("Shi", Special, "Shi(x)", "Hyperbolic sine integral."),
+    FunctionDoc::new("Chi", Special, "Chi(x)", "Hyperbolic cosine integral."),
+    FunctionDoc::new(
+        "FresnelC",
+        Special,
+        "FresnelC(x)",
+        "Fresnel integral of cos(π·t²/2) from 0 to x.",
+    ),
+    FunctionDoc::new(
+        "FresnelS",
+        Special,
+        "FresnelS(x)",
+        "Fresnel integral of sin(π·t²/2) from 0 to x.",
+    ),
+    FunctionDoc::new(
+        "ellipticK",
+        Special,
+        "ellipticK(m)",
+        "Complete elliptic integral of the first kind.",
+    ),
+    FunctionDoc::new(
+        "ellipticF",
+        Special,
+        "ellipticF(z, m)",
+        "Elliptic integral of the first kind from 0 to z.",
+    ),
+    FunctionDoc::new(
+        "ellipticE",
+        Special,
+        "ellipticE([z], m)",
+        "Elliptic integral of the second kind, complete without z.",
+    ),
+    FunctionDoc::new(
+        "ellipticPi",
+        Special,
+        "ellipticPi([z], n, m)",
+        "Elliptic integral of the third kind, complete without z.",
+    ),
+    FunctionDoc::new(
+        "fact2",
+        Special,
+        "fact2(n)",
+        "Double factorial n·(n - 2)·(n - 4)·…",
+    ),
+    FunctionDoc::new(
+        "IsPrime",
+        Special,
+        "IsPrime(n)",
+        "1 when n is a prime number, otherwise 0.",
+    ),
+    FunctionDoc::new("numer", Special, "numer(x)", "Numerator of a fraction."),
+    FunctionDoc::new("denom", Special, "denom(x)", "Denominator of a fraction."),
+    FunctionDoc::new(
+        "Δ",
+        Special,
+        "Δ([n], x)",
+        "Dirac impulse, or its derivative of order n.",
     ),
     // Bessel and Airy
     FunctionDoc::new(
@@ -688,6 +952,138 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         "DBi(z)",
         "Derivative of the Airy function Bi.",
     ),
+    FunctionDoc::new(
+        "J0.sc",
+        Bessel,
+        "J0.sc(z)",
+        "Bessel function J0 times exp(-|Im(z)|).",
+    ),
+    FunctionDoc::new(
+        "J1.sc",
+        Bessel,
+        "J1.sc(z)",
+        "Bessel function J1 times exp(-|Im(z)|).",
+    ),
+    FunctionDoc::new(
+        "Jn.sc",
+        Bessel,
+        "Jn.sc(m, z)",
+        "Bessel function Jn times exp(-|Im(z)|).",
+    ),
+    FunctionDoc::new(
+        "Y0.sc",
+        Bessel,
+        "Y0.sc(z)",
+        "Bessel function Y0 times exp(-|Im(z)|).",
+    ),
+    FunctionDoc::new(
+        "Y1.sc",
+        Bessel,
+        "Y1.sc(z)",
+        "Bessel function Y1 times exp(-|Im(z)|).",
+    ),
+    FunctionDoc::new(
+        "Yn.sc",
+        Bessel,
+        "Yn.sc(m, z)",
+        "Bessel function Yn times exp(-|Im(z)|).",
+    ),
+    FunctionDoc::new(
+        "I0.sc",
+        Bessel,
+        "I0.sc(z)",
+        "Modified Bessel function I0 times exp(-|Re(z)|).",
+    ),
+    FunctionDoc::new(
+        "I1.sc",
+        Bessel,
+        "I1.sc(z)",
+        "Modified Bessel function I1 times exp(-|Re(z)|).",
+    ),
+    FunctionDoc::new(
+        "In.sc",
+        Bessel,
+        "In.sc(m, z)",
+        "Modified Bessel function In times exp(-|Re(z)|).",
+    ),
+    FunctionDoc::new(
+        "K0.sc",
+        Bessel,
+        "K0.sc(z)",
+        "Modified Bessel function K0 times exp(z).",
+    ),
+    FunctionDoc::new(
+        "K1.sc",
+        Bessel,
+        "K1.sc(z)",
+        "Modified Bessel function K1 times exp(z).",
+    ),
+    FunctionDoc::new(
+        "Kn.sc",
+        Bessel,
+        "Kn.sc(m, z)",
+        "Modified Bessel function Kn times exp(z).",
+    ),
+    FunctionDoc::new(
+        "H1",
+        Bessel,
+        "H1(m, z)",
+        "First Hankel function of order m, Jn + i·Yn.",
+    ),
+    FunctionDoc::new(
+        "H1.sc",
+        Bessel,
+        "H1.sc(m, z)",
+        "Hankel function H1 times exp(-i·z).",
+    ),
+    FunctionDoc::new(
+        "H2",
+        Bessel,
+        "H2(m, z)",
+        "Second Hankel function of order m, Jn - i·Yn.",
+    ),
+    FunctionDoc::new(
+        "H2.sc",
+        Bessel,
+        "H2.sc(m, z)",
+        "Hankel function H2 times exp(i·z).",
+    ),
+    FunctionDoc::new(
+        "Ai.sc",
+        Bessel,
+        "Ai.sc(z)",
+        "Airy function Ai times exp(2/3·z^(3/2)).",
+    ),
+    FunctionDoc::new(
+        "DAi.sc",
+        Bessel,
+        "DAi.sc(z)",
+        "Airy function DAi times exp(2/3·z^(3/2)).",
+    ),
+    FunctionDoc::new(
+        "Bi.sc",
+        Bessel,
+        "Bi.sc(z)",
+        "Airy function Bi times exp(-|Re(2/3·z^(3/2))|).",
+    ),
+    FunctionDoc::new(
+        "DBi.sc",
+        Bessel,
+        "DBi.sc(z)",
+        "Airy function DBi times exp(-|Re(2/3·z^(3/2))|).",
+    ),
+    FunctionDoc::new(
+        "ber",
+        Bessel,
+        "ber(m, x)",
+        "Kelvin function ber of order m.",
+    ),
+    FunctionDoc::new(
+        "bei",
+        Bessel,
+        "bei(m, x)",
+        "Kelvin function bei of order m.",
+    ),
     // Strings
     FunctionDoc::new(
         "strlen",
@@ -718,6 +1114,12 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         String,
         "num2str(x)",
         "Convert a scalar to a string.",
+    ),
+    FunctionDoc::new(
+        "format",
+        String,
+        "format(S, x, y, ...)",
+        "Text of S with the values at {0}, {1} and so on.",
     ),
     FunctionDoc::new(
         "str2num",
@@ -828,8 +1230,80 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         "cumprn(rate, nper, pv, start, end, [type])",
         "Cumulative principal paid between periods.",
     ),
+    FunctionDoc::new(
+        "fvc",
+        Finance,
+        "fvc(rate, v)",
+        "Future value of the cash flows in v, one at the end of each period.",
+    ),
+    FunctionDoc::new(
+        "fvadj",
+        Finance,
+        "fvadj(prin, v)",
+        "Future value of a principal at the changing interest rates in v.",
+    ),
+    FunctionDoc::new(
+        "cnper",
+        Finance,
+        "cnper(rate, pv, fv)",
+        "Periods an investment needs to grow from pv to fv.",
+    ),
+    FunctionDoc::new(
+        "crate",
+        Finance,
+        "crate(nper, pv, fv)",
+        "Interest rate at which pv grows to fv in nper periods.",
+    ),
     // Type predicates
     FunctionDoc::new("IsNaN", Type, "IsNaN(x)", "True when x is NaN."),
+    FunctionDoc::new(
+        "clear",
+        Type,
+        "clear(x, y, ...)",
+        "Takes the definitions from variables, numerically and symbolically.",
+    ),
+    FunctionDoc::new(
+        "clear.sym",
+        Type,
+        "clear.sym(x, y, ...)",
+        "Makes variables unknown to symbolic evaluation and keeps their values.",
+    ),
+    FunctionDoc::new(
+        "getVariables",
+        Type,
+        "getVariables(F)",
+        "Vector of the variables in F, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "hasVariables",
+        Type,
+        "hasVariables(F, [v1], [v2], ...)",
+        "1 if F has all given variables, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "SIUnitsOf",
+        Type,
+        "SIUnitsOf(x)",
+        "The SI units of x, or 1.",
+    ),
+    FunctionDoc::new(
+        "time",
+        Type,
+        "time(z)",
+        "Seconds since 1970, z has no effect.",
+    ),
+    FunctionDoc::new(
+        "FIF",
+        Type,
+        "FIF(text)",
+        "Length from feet, inches and a fraction. Also a unit for results.",
+    ),
+    FunctionDoc::new(
+        "hhmmss",
+        Type,
+        "hhmmss(text)",
+        "Time from hours, minutes and seconds. Also a unit for results.",
+    ),
     FunctionDoc::new(
         "IsScalar",
         Type,
@@ -868,6 +1342,12 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         Arithmetic,
         "mod(x, y)",
         "Remainder with the sign of the dividend.",
+    ),
+    FunctionDoc::new(
+        "ε",
+        Arithmetic,
+        "ε(i, j, k)",
+        "1 or -1 for an even or odd permutation of the indices, otherwise 0.",
     ),
     FunctionDoc::new(
         "modulo",
@@ -1010,6 +1490,24 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
     ),
     FunctionDoc::new("diag", Matrix, "diag(v)", "Diagonal matrix from a vector."),
     FunctionDoc::new(
+        "vec",
+        Array,
+        "vec(x, [y], [z])",
+        "Vector of its arguments, or of the values of a range.",
+    ),
+    FunctionDoc::new(
+        "logspace",
+        Array,
+        "logspace(min, max, npts)",
+        "npts values from min to max with a constant ratio.",
+    ),
+    FunctionDoc::new(
+        "logpts",
+        Array,
+        "logpts(minexp, dec, dnpts)",
+        "dnpts evenly spaced values in each of dec decades from 10^minexp.",
+    ),
+    FunctionDoc::new(
         "submatrix",
         Matrix,
         "submatrix(M, ir, jr, ic, jc)",
@@ -1080,6 +1578,25 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         "eigenvec(M, lambda)",
         "Eigenvector for an eigenvalue.",
     ),
+    FunctionDoc::new(
+        "genvals",
+        Matrix,
+        "genvals(M, N)",
+        "Generalized eigenvalues x with M v = x N v.",
+    ),
+    FunctionDoc::new(
+        "genvecs",
+        Matrix,
+        "genvecs(M, N, [L])",
+        "Generalized eigenvectors as columns, the left ones with \"L\".",
+    ),
+    FunctionDoc::new(
+        "kronecker",
+        Matrix,
+        "kronecker(M, N)",
+        "Kronecker product of two matrices.",
+    ),
+    FunctionDoc::new("norm", Vector, "norm(v)", "Length of a vector."),
     FunctionDoc::new("matrow", Matrix, "matrow(M, i)", "Extract a matrix row."),
     FunctionDoc::new("row", Matrix, "row(M, i)", "Extract a matrix row."),
     FunctionDoc::new("matcol", Matrix, "matcol(M, j)", "Extract a matrix column."),
@@ -1931,6 +2448,427 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         "medsmooth(v, [n], [m])",
         "Median smoothing filter.",
     ),
+    // Data analysis, association tests and interpolation
+    FunctionDoc::new(
+        "Grubbs",
+        DataAnalysis,
+        "Grubbs(v, a)",
+        "Suspected outliers for the confidence level a: a row with the index, the Grubbs statistic and its distance from the critical value for each.",
+    ),
+    FunctionDoc::new(
+        "GrubbsClassic",
+        DataAnalysis,
+        "GrubbsClassic(v, a)",
+        "The point farthest from the mean: index, Grubbs statistic and its distance from the critical value.",
+    ),
+    FunctionDoc::new(
+        "ThreeSigma",
+        DataAnalysis,
+        "ThreeSigma(v)",
+        "Index and distance of the points more than three standard deviations from the mean, or of the farthest point.",
+    ),
+    FunctionDoc::new(
+        "trim",
+        DataAnalysis,
+        "trim(v, vindex)",
+        "The array without the rows at the indices in vindex.",
+    ),
+    FunctionDoc::new(
+        "markNaN",
+        DataAnalysis,
+        "markNaN(data, vindex)",
+        "The array with NaN at the indices in vindex.",
+    ),
+    FunctionDoc::new(
+        "matchNaN",
+        DataAnalysis,
+        "matchNaN(M)",
+        "Indices of the missing values (NaN).",
+    ),
+    FunctionDoc::new(
+        "filterNaN",
+        DataAnalysis,
+        "filterNaN(M)",
+        "The array without the rows that have a missing value (NaN).",
+    ),
+    FunctionDoc::new(
+        "order",
+        DataAnalysis,
+        "order(v)",
+        "Place of each element in the sorted vector, counted from ORIGIN.",
+    ),
+    FunctionDoc::new(
+        "Rank",
+        DataAnalysis,
+        "Rank(v)",
+        "Rank of each element from 1; equal elements get the mean of their ranks. rank(M) is the rank of a matrix.",
+    ),
+    FunctionDoc::new(
+        "localmax",
+        DataAnalysis,
+        "localmax([x, y], M, [w])",
+        "Local maxima: x, y and height of points higher than all neighbors at most w points away.",
+    ),
+    FunctionDoc::new(
+        "localmin",
+        DataAnalysis,
+        "localmin([x, y], M, [w])",
+        "Local minima: x, y and height of points lower than all neighbors at most w points away.",
+    ),
+    FunctionDoc::new(
+        "Nipals",
+        DataAnalysis,
+        "Nipals(Data, numPC, maxiter, [\"scale\"], [acc])",
+        "Principal component analysis of the columns of Data. Read the result with scores, loadings, PCAvariance and PCAeigenvals.",
+    ),
+    FunctionDoc::new(
+        "Nipals2",
+        DataAnalysis,
+        "Nipals2(nipals, numAddPC)",
+        "Adds numAddPC principal components to a result of Nipals.",
+    ),
+    FunctionDoc::new(
+        "scores",
+        DataAnalysis,
+        "scores(nipals)",
+        "Scores of a principal component analysis, one column for each component.",
+    ),
+    FunctionDoc::new(
+        "loadings",
+        DataAnalysis,
+        "loadings(nipals)",
+        "Loadings of a principal component analysis, one column for each component.",
+    ),
+    FunctionDoc::new(
+        "PCAvariance",
+        DataAnalysis,
+        "PCAvariance(nipals)",
+        "Share of the variance explained by the first components together, from 0 to 1.",
+    ),
+    FunctionDoc::new(
+        "PCAeigenvals",
+        DataAnalysis,
+        "PCAeigenvals(nipals)",
+        "Eigenvalues of a principal component analysis.",
+    ),
+    FunctionDoc::new(
+        "qqplot",
+        DataAnalysis,
+        "qqplot(v1, [v2])",
+        "Points of a probability plot of v1 against the normal distribution, \"weibull\" or the sample v2.",
+    ),
+    FunctionDoc::new(
+        "Ftest",
+        Statistics,
+        "Ftest(v1, v2)",
+        "F statistic for equal variances of two samples, and its probability.",
+    ),
+    FunctionDoc::new(
+        "kendltau",
+        Statistics,
+        "kendltau(v1, v2)",
+        "Kendall's tau of two vectors, its standard deviations from 0, and the probability.",
+    ),
+    FunctionDoc::new(
+        "kendltau2",
+        Statistics,
+        "kendltau2(M)",
+        "Kendall's tau of a contingency table, its standard deviations from 0, and the probability.",
+    ),
+    FunctionDoc::new(
+        "Spear",
+        Statistics,
+        "Spear(v1, v2)",
+        "Spearman rank correlation: squared rank differences, their standard deviations from the expected value and probability, the correlation and its probability.",
+    ),
+    FunctionDoc::new(
+        "contingtbl",
+        Statistics,
+        "contingtbl(M)",
+        "Contingency table: chi-squared, degrees of freedom, probability, Cramér's V and the contingency coefficient.",
+    ),
+    FunctionDoc::new(
+        "polycoeff",
+        Fitting,
+        "polycoeff(vx, vy)",
+        "Coefficients of the polynomial through all points, constant first.",
+    ),
+    FunctionDoc::new(
+        "polyint",
+        Fitting,
+        "polyint(vx, vy, x)",
+        "Value at x of the polynomial through all points, and an error estimate.",
+    ),
+    FunctionDoc::new(
+        "polyiter",
+        Fitting,
+        "polyiter(vx, vy, x, N, e)",
+        "Interpolates with polynomials up to order N until the change is below e: 1 if it was reached, the order, and the value.",
+    ),
+    FunctionDoc::new(
+        "rationalint",
+        Fitting,
+        "rationalint(vx, vy, x)",
+        "Value at x of a rational function through all points, and an error estimate.",
+    ),
+    FunctionDoc::new(
+        "Thielecoeff",
+        Fitting,
+        "Thielecoeff(vx, vy)",
+        "Coefficients of the continued fraction through all points, for Thiele.",
+    ),
+    FunctionDoc::new(
+        "Thiele",
+        Fitting,
+        "Thiele(vx, coeff, x)",
+        "Value at x of the continued fraction with the coefficients from Thielecoeff.",
+    ),
+    FunctionDoc::new(
+        "Bicubic2D",
+        Fitting,
+        "Bicubic2D(vx, vy, Z, p, q)",
+        "Cubic spline interpolation in the table Z at x = p and y = q; vx belongs to the rows, vy to the columns.",
+    ),
+    FunctionDoc::new(
+        "predict",
+        Fitting,
+        "predict(v, m, n)",
+        "The next n values after v, each predicted from the m values before it.",
+    ),
+    FunctionDoc::new(
+        "expsmooth",
+        Fitting,
+        "expsmooth(v, a)",
+        "Exponential smoothing with the weight a from 0 to 1.",
+    ),
+    FunctionDoc::new(
+        "VSmooth",
+        Fitting,
+        "VSmooth(v, w)",
+        "Running medians for each window width in w, repeated until nothing changes by more than TOL.",
+    ),
+    FunctionDoc::new(
+        "fullfact",
+        DesignOfExperiments,
+        "fullfact(n, [L])",
+        "Design with every combination of the levels of n factors. L is the number of levels, or a vector with one for each factor; without it there are two, -1 and 1.",
+    ),
+    FunctionDoc::new(
+        "fractfact",
+        DesignOfExperiments,
+        "fractfact(n, r)",
+        "Two-level design for n factors with 2^(n-r) runs. A string such as \"A, B, C, D=ABC\" in place of both names the products to use.",
+    ),
+    FunctionDoc::new(
+        "fractruns",
+        DesignOfExperiments,
+        "fractruns(\"gen\")",
+        "Number of runs of the fractional design with these generators.",
+    ),
+    FunctionDoc::new(
+        "fractresol",
+        DesignOfExperiments,
+        "fractresol(\"gen\")",
+        "Resolution of the fractional design with these generators: the shortest product of factors that never changes. 0 if there is none.",
+    ),
+    FunctionDoc::new(
+        "fractalias",
+        DesignOfExperiments,
+        "fractalias(\"gen\", \"fac\", [order])",
+        "Effects that a fractional design can't tell apart from the listed ones, or only those of so many factors.",
+    ),
+    FunctionDoc::new(
+        "plackettburman",
+        DesignOfExperiments,
+        "plackettburman(n)",
+        "Screening design with n runs for n-1 factors with two levels. n is a multiple of 4 from 8 to 48.",
+    ),
+    FunctionDoc::new(
+        "boxbehnken",
+        DesignOfExperiments,
+        "boxbehnken(n)",
+        "Design with three levels for 3 to 7 factors, without corners.",
+    ),
+    FunctionDoc::new(
+        "boxwilson",
+        DesignOfExperiments,
+        "boxwilson(n, [nc, α])",
+        "Central composite design for 2 to 9 factors with nc center points and star points at a distance of α.",
+    ),
+    FunctionDoc::new(
+        "taguchi",
+        DesignOfExperiments,
+        "taguchi(n, l)",
+        "Taguchi's orthogonal design for n factors with l levels.",
+    ),
+    FunctionDoc::new(
+        "mtaguchi",
+        DesignOfExperiments,
+        "mtaguchi(n1, l1, n2, l2)",
+        "Taguchi's orthogonal design for n1 factors with l1 levels and n2 factors with l2 levels.",
+    ),
+    FunctionDoc::new(
+        "block",
+        DesignOfExperiments,
+        "block(A, b)",
+        "Splits the two-level design A into b blocks. A string such as \"ABC, CDE\" names the products that are the same in a block.",
+    ),
+    FunctionDoc::new(
+        "foldover",
+        DesignOfExperiments,
+        "foldover(A, [\"fac\"])",
+        "Repeats a fractional design with the levels of all or of the listed factors reversed, as a second block.",
+    ),
+    FunctionDoc::new(
+        "randomize",
+        DesignOfExperiments,
+        "randomize(A)",
+        "Mixes the runs of the design A within its blocks.",
+    ),
+    FunctionDoc::new(
+        "doelabel",
+        DesignOfExperiments,
+        "doelabel(A, Vals)",
+        "Design A with names and levels from Vals, which has a row for each factor: its name, then the levels from low to high.",
+    ),
+    FunctionDoc::new(
+        "quickscreen",
+        DesignOfExperiments,
+        "quickscreen(A, Y, [effects])",
+        "Average result at the low and high level of each factor of the two-level design A. Effects are a string such as \"A, B, AB\", or the largest number of factors in an interaction.",
+    ),
+    FunctionDoc::new(
+        "effects",
+        DesignOfExperiments,
+        "effects(A, Y, [effects])",
+        "How far each level of the factors, or of their interactions, moves the result Y away from its average.",
+    ),
+    FunctionDoc::new(
+        "anova",
+        DesignOfExperiments,
+        "anova(A, Y, [effects])",
+        "Analysis of variance for the design A with at least two results for each run in Y.",
+    ),
+    FunctionDoc::new(
+        "effectsgraph",
+        DesignOfExperiments,
+        "effectsgraph(Q)",
+        "Names and averages from quickscreen as needed for a plot of effects.",
+    ),
+    FunctionDoc::new(
+        "polyfit",
+        DesignOfExperiments,
+        "polyfit(X, Y, terms)",
+        "Function that fits a polynomial to the results Y for the settings X, one column for each factor. Terms are the order, a string such as \"A, B, AB, AA\", or a matrix with the powers.",
+    ),
+    FunctionDoc::new(
+        "polyfitc",
+        DesignOfExperiments,
+        "polyfitc(X, Y, terms, [conf])",
+        "Coefficients of the polynomial of polyfit with their standard errors, confidence intervals, inflation of variance, and t test.",
+    ),
+    FunctionDoc::new(
+        "polyfitstat",
+        DesignOfExperiments,
+        "polyfitstat(X, Y, terms, [conf])",
+        "Statistics of the polynomial of polyfit: how well it fits, coefficients, analysis of variance, and diagnostics of each run.",
+    ),
+    FunctionDoc::new(
+        "multidfit",
+        DesignOfExperiments,
+        "multidfit(X, Y, guess, F)",
+        "Parameters b for which the function F(x, b) of a vector of settings fits the results Y best.",
+    ),
+    FunctionDoc::new(
+        "montecarlo",
+        DesignOfExperiments,
+        "montecarlo(F, n, Vals, [Limits], [Dist])",
+        "Results of F for n random samples of its arguments. Vals has a row for each: its name, value and standard deviation. Dist is a vector of distributions such as Normal.",
+    ),
+    FunctionDoc::new(
+        "Normal",
+        DesignOfExperiments,
+        "Normal(n)",
+        "Vector of n samples of the normal distribution with average 0 and deviation 1.",
+    ),
+    FunctionDoc::new(
+        "LogNormal",
+        DesignOfExperiments,
+        "LogNormal(n)",
+        "Vector of n samples of the log-normal distribution of Normal(n).",
+    ),
+    FunctionDoc::new(
+        "Uniform",
+        DesignOfExperiments,
+        "Uniform(n)",
+        "Vector of n samples between -6 and 6, all equally likely.",
+    ),
+    FunctionDoc::new(
+        "Weibull",
+        DesignOfExperiments,
+        "Weibull(n)",
+        "Vector of n samples of the Weibull distribution with shape 1.",
+    ),
+    FunctionDoc::new(
+        "boxplot",
+        Statistics,
+        "boxplot(Data)",
+        "For each column: lower quartile, median, upper quartile, both ends of the whiskers, and outliers beyond 1.5 times the distance of the quartiles.",
+    ),
+    FunctionDoc::new(
+        "boxplotgraph",
+        Statistics,
+        "boxplotgraph(Data)",
+        "Names and values from boxplot as needed for a box plot.",
+    ),
+    FunctionDoc::new(
+        "pareto",
+        Statistics,
+        "pareto(Data)",
+        "Rows of names and values from the largest to the smallest value, with the running total in percent.",
+    ),
+    FunctionDoc::new(
+        "LeastSquaresFit",
+        Fitting,
+        "LeastSquaresFit(vx, vy, F, guess, conf, [Stdy], [LBUB], [Acc])",
+        "Fits the function F(x, b) to data: a row with the value and the ends of its confidence interval for each parameter. Bounds have two columns.",
+    ),
+    FunctionDoc::new(
+        "confidence",
+        Fitting,
+        "confidence(vx, vy, F, b, conf)",
+        "Half the width of the confidence interval of each parameter b of F(x, b), beside the t quantile.",
+    ),
+    FunctionDoc::new(
+        "rationalfit",
+        Fitting,
+        "rationalfit(vx, vy, conf, m, n, [Stdy], [LBUB], [Acc])",
+        "Fits a rational function with orders m and n: a row with the coefficient and the ends of its confidence interval for each term, numerator first.",
+    ),
+    FunctionDoc::new(
+        "rationalfitnp",
+        Fitting,
+        "rationalfitnp(vx, vy, conf, m, n, [Stdy], [LBUB], [Acc])",
+        "Like rationalfit, without poles between the data points.",
+    ),
+    FunctionDoc::new(
+        "Spline2",
+        Fitting,
+        "Spline2(vx, vy, n, [vw], [u], [level])",
+        "Least-squares spline of degree n that finds the number and places of its knots, for Binterp. vw holds standard deviations of vy, u your own knots.",
+    ),
+    FunctionDoc::new(
+        "Binterp",
+        Fitting,
+        "Binterp(x, b)",
+        "Value and first three derivatives at x of a spline from Spline2.",
+    ),
+    FunctionDoc::new(
+        "DWS",
+        Fitting,
+        "DWS(b)",
+        "Durbin-Watson statistic of a spline from Spline2; around 2 for a good fit.",
+    ),
     FunctionDoc::new(
         "supsmooth",
         Fitting,
@@ -1944,6 +2882,341 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         "Localized quadratic regression descriptor for interp.",
     ),
     // Fourier and signal processing
+    FunctionDoc::new(
+        "dft",
+        Signal,
+        "dft(A)",
+        "Discrete Fourier transform of a vector or, in two dimensions, a matrix (negative exponent, no scale).",
+    ),
+    FunctionDoc::new(
+        "idft",
+        Signal,
+        "idft(A)",
+        "Inverse of dft (positive exponent, 1/N).",
+    ),
+    FunctionDoc::new(
+        "dftr",
+        Signal,
+        "dftr(A)",
+        "First half of the discrete Fourier transform of real data with an even number of rows.",
+    ),
+    FunctionDoc::new(
+        "idftr",
+        Signal,
+        "idftr(A)",
+        "Real data from the first half of its spectrum, the inverse of dftr.",
+    ),
+    FunctionDoc::new(
+        "dht",
+        Signal,
+        "dht(A)",
+        "Hartley transform of each column (1/N).",
+    ),
+    FunctionDoc::new("idht", Signal, "idht(A)", "Inverse of dht."),
+    FunctionDoc::new(
+        "dct",
+        Signal,
+        "dct(A)",
+        "Discrete cosine transform of a vector or, in two dimensions, a matrix.",
+    ),
+    FunctionDoc::new("idct", Signal, "idct(A)", "Inverse of dct."),
+    FunctionDoc::new(
+        "sintr",
+        Signal,
+        "sintr(A)",
+        "Discrete sine transform of each column. The first row does not count, because its sine is 0.",
+    ),
+    FunctionDoc::new("isintr", Signal, "isintr(A)", "Inverse of sintr."),
+    FunctionDoc::new(
+        "chirpz",
+        Signal,
+        "chirpz(v, lo, hi, d)",
+        "Spectrum of v at the frequencies from lo up to, but not including, hi in steps of d. Frequencies are fractions of the sampling rate.",
+    ),
+    FunctionDoc::new(
+        "wave",
+        Signal,
+        "wave(v)",
+        "Wavelet transform with the four-coefficient filter by Daubechies. The length of v must be a power of 2.",
+    ),
+    FunctionDoc::new("iwave", Signal, "iwave(v)", "Inverse of wave."),
+    FunctionDoc::new(
+        "wave2d",
+        Signal,
+        "wave2d(M, n)",
+        "Two-dimensional wavelet transform of M over n levels. Rows and columns must be divisible by 2^n.",
+    ),
+    FunctionDoc::new("iwave2d", Signal, "iwave2d(M, n)", "Inverse of wave2d."),
+    FunctionDoc::new(
+        "wavescale",
+        Signal,
+        "wavescale(M, n, Min, Max)",
+        "Scales each part of a wavelet transform of n levels to values from Min to Max, so that it can be shown as an image.",
+    ),
+    FunctionDoc::new(
+        "cpt",
+        Signal,
+        "cpt(A, n)",
+        "Cosine packet transform of A: a nested vector with the levels 0 to n. Rows and columns must be divisible by 2^(n+1).",
+    ),
+    FunctionDoc::new(
+        "cepstrum",
+        Signal,
+        "cepstrum(v)",
+        "Real cepstrum: inverse Fourier transform of the logarithm of the magnitude of the spectrum.",
+    ),
+    FunctionDoc::new(
+        "ccepstrum",
+        Signal,
+        "ccepstrum(A)",
+        "Complex cepstrum of each column, which keeps the phase. The sign of the signal and its delay by whole samples are left out.",
+    ),
+    FunctionDoc::new(
+        "music",
+        Signal,
+        "music(E, n)",
+        "Spectrum by the MUSIC method from the eigenvectors in the columns of E, the last n of which belong to the noise.",
+    ),
+    FunctionDoc::new(
+        "stft",
+        Signal,
+        "stft(v, [n], [s], [w])",
+        "Short-time Fourier transform: n frequencies (64) in rows, one column every s samples (n/2), under the window w (1 to 7, or a vector).",
+    ),
+    FunctionDoc::new(
+        "timecorr",
+        Signal,
+        "timecorr(v, t, l, s, [d])",
+        "Autocorrelation that depends on time: l lags in rows, one column every s samples. t is \"wigner\", \"cone\", \"bornjordan\", \"marghill\" or \"choiwill\" with the damping d. timecorr(v, \"custom\", s, r) uses the kernel r.",
+    ),
+    FunctionDoc::new(
+        "timefreq",
+        Signal,
+        "timefreq(v, t, f, s, [d])",
+        "Energy of a signal over time and frequency: f frequencies in rows, one column every s samples. The types t are the same as for timecorr.",
+    ),
+    FunctionDoc::new(
+        "covar",
+        Signal,
+        "covar(vx, vy)",
+        "Products of two signals without their means, added up for each lag: first the lags from 0 up, then the negative ones.",
+    ),
+    FunctionDoc::new(
+        "lcorr",
+        Signal,
+        "lcorr(vx, vy)",
+        "Correlation of vx with vy delayed by 0, 1, 2, … samples, between -1 and 1.",
+    ),
+    FunctionDoc::new(
+        "plcorr",
+        Signal,
+        "plcorr(v)",
+        "Partial autocorrelation of v at each lag.",
+    ),
+    FunctionDoc::new(
+        "burg",
+        Signal,
+        "burg(v, n)",
+        "Coefficients of an autoregressive model of order n by the method of Burg.",
+    ),
+    FunctionDoc::new(
+        "yulew",
+        Signal,
+        "yulew(v, n)",
+        "Coefficients of an autoregressive model of order n by the method of Yule and Walker.",
+    ),
+    FunctionDoc::new(
+        "phase",
+        Signal,
+        "phase(z)",
+        "Angle of each complex number in radians, above -π and up to π.",
+    ),
+    FunctionDoc::new(
+        "phasecor",
+        Signal,
+        "phasecor(A)",
+        "Phases without the jumps of a full turn, in each column.",
+    ),
+    FunctionDoc::new(
+        "quantize",
+        Signal,
+        "quantize(A, n)",
+        "Rounds each value to the nearest of n evenly spaced levels from the smallest to the largest value.",
+    ),
+    FunctionDoc::new(
+        "walsh",
+        Signal,
+        "walsh(n, k)",
+        "Walsh function k with 2^n samples of 1 and -1.",
+    ),
+    FunctionDoc::new(
+        "cheby",
+        Signal,
+        "cheby(n, r)",
+        "Window of odd length n by Dolph and Chebyshev, with side lobes r decibels below the main one.",
+    ),
+    FunctionDoc::new(
+        "costaper",
+        Signal,
+        "costaper(n, p)",
+        "Window of length n that rises and falls like a cosine over the share p of its length.",
+    ),
+    FunctionDoc::new(
+        "nuttall",
+        Signal,
+        "nuttall(n)",
+        "Nuttall window of length n.",
+    ),
+    FunctionDoc::new(
+        "taprect",
+        Signal,
+        "taprect(n)",
+        "Rectangular window of length n with short tapered ends.",
+    ),
+    FunctionDoc::new(
+        "gaussn",
+        Signal,
+        "gaussn(n)",
+        "n samples of white noise with a normal distribution (mean 0, standard deviation 1).",
+    ),
+    FunctionDoc::new(
+        "onefn",
+        Signal,
+        "onefn(n)",
+        "n samples of noise whose power falls like 1/f with the frequency.",
+    ),
+    FunctionDoc::new(
+        "whiten",
+        Signal,
+        "whiten(n)",
+        "n samples of white noise with a uniform distribution between -0.5 and 0.5.",
+    ),
+    FunctionDoc::new(
+        "lowpass",
+        Filters,
+        "lowpass(f, n, [w])",
+        "Coefficients of a lowpass filter of length n with the edge f, a fraction of the sampling rate between 0 and 0.5. w is the window: 1 rectangular, 2 tapered rectangular, 3 triangular, 4 Hanning, 5 Hamming, 6 Blackman, 7 Nuttall.",
+    ),
+    FunctionDoc::new(
+        "highpass",
+        Filters,
+        "highpass(f, n, [w])",
+        "Coefficients of a highpass filter of length n with the edge f under the window w (see lowpass).",
+    ),
+    FunctionDoc::new(
+        "bandpass",
+        Filters,
+        "bandpass(flow, fhigh, n, [w])",
+        "Coefficients of a bandpass filter of length n between two edges under the window w (see lowpass).",
+    ),
+    FunctionDoc::new(
+        "bandstop",
+        Filters,
+        "bandstop(flow, fhigh, n, [w])",
+        "Coefficients of a bandstop filter of length n between two edges under the window w (see lowpass).",
+    ),
+    FunctionDoc::new(
+        "remez",
+        Filters,
+        "remez(vg, vr, vw, n)",
+        "Filter of length n whose largest error is as small as possible. vr is the wanted response at the frequencies vg and vw the weight of each error.",
+    ),
+    FunctionDoc::new(
+        "butter",
+        Filters,
+        "butter(n)",
+        "Analog Butterworth lowpass filter of order n, as input for iirlow, iirhigh, iirpass and iirstop.",
+    ),
+    FunctionDoc::new(
+        "bessel",
+        Filters,
+        "bessel(n, s)",
+        "Analog Bessel lowpass filter of order n with the time scale s, as input for iirlow and the others.",
+    ),
+    FunctionDoc::new(
+        "cheby1",
+        Filters,
+        "cheby1(n, r)",
+        "Analog Chebyshev lowpass filter of order n with the ripple r in the passband, as input for iirlow and the others.",
+    ),
+    FunctionDoc::new(
+        "cheby2",
+        Filters,
+        "cheby2(n, s, a)",
+        "Analog Chebyshev lowpass filter of order n with ripple in the stopband, which starts at s and is a times weaker, as input for iirlow and the others.",
+    ),
+    FunctionDoc::new(
+        "iirlow",
+        Filters,
+        "iirlow(A, f)",
+        "Digital lowpass filter with the edge f from an analog filter A.",
+    ),
+    FunctionDoc::new(
+        "iirhigh",
+        Filters,
+        "iirhigh(A, f)",
+        "Digital highpass filter with the edge f from an analog filter A.",
+    ),
+    FunctionDoc::new(
+        "iirpass",
+        Filters,
+        "iirpass(A, flow, fhigh)",
+        "Digital bandpass filter between two edges from an analog filter A.",
+    ),
+    FunctionDoc::new(
+        "iirstop",
+        Filters,
+        "iirstop(A, flow, fhigh)",
+        "Digital bandstop filter between two edges from an analog filter A.",
+    ),
+    FunctionDoc::new(
+        "gain",
+        Filters,
+        "gain(C, f)",
+        "Complex gain of the filter C at the frequency f, a fraction of the sampling rate, or at each frequency of a vector.",
+    ),
+    FunctionDoc::new(
+        "grpdelay",
+        Filters,
+        "grpdelay(C, n)",
+        "Group delay of the filter C in samples at 2n frequencies from 0 up to the sampling rate.",
+    ),
+    FunctionDoc::new(
+        "response",
+        Filters,
+        "response(A, C, n)",
+        "First n samples of what the filter C makes of each column of A.",
+    ),
+    FunctionDoc::new(
+        "fftfilt",
+        Filters,
+        "fftfilt(A, C, [n])",
+        "Each column of A through the filter C, with all samples until the filter has settled. n is a length of the transforms and does not change the result.",
+    ),
+    FunctionDoc::new(
+        "filtfilt",
+        Filters,
+        "filtfilt(A, C)",
+        "Each column of A through the filter C forwards and then backwards, which leaves no delay.",
+    ),
+    FunctionDoc::new(
+        "multirate",
+        Filters,
+        "multirate(A, n, m, [f])",
+        "Each column of A at n/m times its sampling rate, through the lowpass filter f. Without f, a filter of length 32 is used.",
+    ),
+    FunctionDoc::new(
+        "resample",
+        Filters,
+        "resample(A, m, n)",
+        "Every m-th sample of upsample(A, n), which gives n/m times the sampling rate.",
+    ),
+    FunctionDoc::new(
+        "upsample",
+        Filters,
+        "upsample(A, n)",
+        "Each column of A as a periodic signal at n times as many places, rounded up to an even number.",
+    ),
     FunctionDoc::new(
         "fft",
         Signal,
@@ -2036,6 +3309,24 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         "Linear convolution of two vectors or two matrices.",
     ),
     FunctionDoc::new(
+        "convolve",
+        Signal,
+        "convolve(S, K, [BC], [OV])",
+        "Convolution of a signal or image with a kernel, for a boundary and overlap.",
+    ),
+    FunctionDoc::new(
+        "crosscorr",
+        Signal,
+        "crosscorr(S, K, [BC], [OV])",
+        "Correlation of a signal or image with a kernel, for a boundary and overlap.",
+    ),
+    FunctionDoc::new(
+        "deconvolve",
+        Signal,
+        "deconvolve(vz, vx)",
+        "The vector whose convolution with vx is vz.",
+    ),
+    FunctionDoc::new(
         "deconvol",
         Signal,
         "deconvol(vz, vx)",
@@ -2122,52 +3413,112 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
     ),
     // Differential equations
     FunctionDoc::new(
-        "rkfixed",
+        "Adams",
         DifferentialEquations,
-        "rkfixed(y, x1, x2, n, f)",
-        "Fixed-step fourth-order Runge-Kutta ODE integrator.",
+        "Adams(y, x1, x2, npoints, D, [tol])",
+        "Solve y' = D(x, y) with Adams methods; best for smooth equations. Returns a matrix with x in the first column.",
     ),
     FunctionDoc::new(
-        "rkadapt",
+        "AdamsBDF",
         DifferentialEquations,
-        "rkadapt(y, x1, x2, n, f)",
-        "Adaptive Runge-Kutta ODE integrator.",
+        "AdamsBDF(y, x1, x2, npoints, D, [J], [tol])",
+        "Solve y' = D(x, y), changing between Adams and BDF methods as the equations become stiff.",
     ),
     FunctionDoc::new(
-        "adams",
+        "BDF",
         DifferentialEquations,
-        "adams(y, x1, x2, n, f)",
-        "Adams multi-step ODE integrator.",
+        "BDF(y, x1, x2, npoints, D, [J], [tol])",
+        "Solve a stiff system y' = D(x, y) with backward differentiation formulas.",
     ),
     FunctionDoc::new(
-        "radau",
+        "Bulstoer",
         DifferentialEquations,
-        "radau(y, x1, x2, n, f)",
-        "Radau implicit ODE integrator for stiff systems.",
+        "Bulstoer(y, x1, x2, npoints, D)",
+        "Solve y' = D(x, y) with the Bulirsch-Stoer method; best for smooth solutions.",
     ),
     FunctionDoc::new(
-        "stiffb",
+        "bvalfit",
         DifferentialEquations,
-        "stiffb(y, x1, x2, n, f)",
-        "Stiff-system boundary value ODE solver.",
+        "bvalfit(v1, v2, x1, x2, xf, D, load1, load2, score)",
+        "Find the unknown initial values of a boundary value problem by shooting from both ends to xf.",
     ),
     FunctionDoc::new(
-        "sbval",
+        "Jacob",
         DifferentialEquations,
-        "sbval(v, x1, x2, shoot, load)",
-        "Boundary value ODE shooting solver.",
+        "Jacob(F(x), x, [k])",
+        "Jacobian matrix of the vector function F at x, with k columns.",
     ),
     FunctionDoc::new(
-        "odesolve",
+        "multigrid",
         DifferentialEquations,
-        "odesolve(y, x1, x2, [n,] f)",
-        "ODE solve-block integrator returning an interpolating function.",
+        "multigrid(M, ncycle)",
+        "Solve Poisson's equation on a square whose edges are zero.",
     ),
     FunctionDoc::new(
         "numol",
         DifferentialEquations,
-        "numol(M, n, m, x1, x2, t1, t2, pde)",
-        "Method-of-lines partial differential equation solver.",
+        "numol(x_endpts, xpts, t_endpts, tpts, num_pde, num_pae, pde_func, pinit, bc_func)",
+        "Solve partial differential equations in x and t with the method of lines.",
+    ),
+    FunctionDoc::new(
+        "Odesolve",
+        DifferentialEquations,
+        "Odesolve(y(x), b, [intvls])",
+        "Solve the differential equations and conditions of a solve block up to x = b. Returns the solution as a function.",
+    ),
+    FunctionDoc::new(
+        "Pdesolve",
+        DifferentialEquations,
+        "Pdesolve(u, x, xrange, t, trange, [xpts], [tpts])",
+        "Solve the partial differential equations and conditions of a solve block. Returns the solution as a function u(x, t).",
+    ),
+    FunctionDoc::new(
+        "Radau",
+        DifferentialEquations,
+        "Radau(y, x1, x2, npoints, D, [J], [M], [tol])",
+        "Solve a stiff system y' = D(x, y), or M*y' = D(x, y), with an implicit Runge-Kutta method.",
+    ),
+    FunctionDoc::new(
+        "relax",
+        DifferentialEquations,
+        "relax(A, B, C, D, E, F, U, rjac)",
+        "Solve Poisson's equation on a square by relaxation, starting from U.",
+    ),
+    FunctionDoc::new(
+        "rkfixed",
+        DifferentialEquations,
+        "rkfixed(y, x1, x2, npoints, D)",
+        "Solve y' = D(x, y) with the fourth-order Runge-Kutta method and equal steps.",
+    ),
+    FunctionDoc::new(
+        "Rkadapt",
+        DifferentialEquations,
+        "Rkadapt(y, x1, x2, npoints, D)",
+        "Solve y' = D(x, y) with a Runge-Kutta method that adapts its steps.",
+    ),
+    FunctionDoc::new(
+        "sbval",
+        DifferentialEquations,
+        "sbval(v, x1, x2, D, load, score)",
+        "Find the unknown initial values of a boundary value problem by shooting from x1 to x2.",
+    ),
+    FunctionDoc::new(
+        "statespace",
+        DifferentialEquations,
+        "statespace(init, t1, t2, npoints, A, [B], [u])",
+        "Solve the linear system x' = A(t)*x + B(t)*u(t).",
+    ),
+    FunctionDoc::new(
+        "Stiffb",
+        DifferentialEquations,
+        "Stiffb(y, x1, x2, npoints, D, AJ)",
+        "Solve a stiff system with the Bulirsch-Stoer method. AJ returns the derivatives of D by x and by y.",
+    ),
+    FunctionDoc::new(
+        "Stiffr",
+        DifferentialEquations,
+        "Stiffr(y, x1, x2, npoints, D, AJ)",
+        "Solve a stiff system with the Rosenbrock method. AJ returns the derivatives of D by x and by y.",
     ),
     // File access
     FunctionDoc::new(
@@ -2215,8 +3566,50 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
     FunctionDoc::new(
         "READEXCEL",
         FileAccess,
-        "READEXCEL(file, [sheet_or_range])",
-        "Read a worksheet or A1 range from an .xlsx workbook as a matrix.",
+        "READEXCEL(file, [range], [emptyfill], [blankrows])",
+        "Read a sheet or range such as \"Sheet1!A1:C10\" of an .xlsx file as a matrix. Empty cells are NaN or emptyfill; blankrows is \"read\", \"skip\" or \"stop\".",
+    ),
+    FunctionDoc::new(
+        "READFILE",
+        FileAccess,
+        "READFILE(file, [type], [rows], [cols], [emptyfill], [decsymbol])",
+        "Read a \"delimited\", \"fixed\" or \"excel\" file as a matrix.",
+    ),
+    FunctionDoc::new(
+        "WRITEFILE",
+        FileAccess,
+        "WRITEFILE(file, M)",
+        "Write a matrix to a text file or an .xlsx workbook.",
+    ),
+    FunctionDoc::new(
+        "READBIN",
+        FileAccess,
+        "READBIN(file, type, [endian], [cols], [skip], [maxrows])",
+        "Read numbers of one type from a binary file.",
+    ),
+    FunctionDoc::new(
+        "WRITEBIN",
+        FileAccess,
+        "WRITEBIN(file, type, endian, M)",
+        "Write a matrix to a binary file.",
+    ),
+    FunctionDoc::new(
+        "GETWAVINFO",
+        FileAccess,
+        "GETWAVINFO(file)",
+        "Channels, sample rate, bits and bytes per second of a WAV file.",
+    ),
+    FunctionDoc::new(
+        "READWAV",
+        FileAccess,
+        "READWAV(file)",
+        "Samples of a WAV file, one channel per column.",
+    ),
+    FunctionDoc::new(
+        "WRITEWAV",
+        FileAccess,
+        "WRITEWAV(file, s, b, M)",
+        "Write samples to a WAV file of rate s and b bits.",
     ),
     FunctionDoc::new(
         "WRITEEXCEL",

@@ -140,7 +140,7 @@ fn page_setup_preferences_drive_blank_added_pages_and_pdf_export() {
     assert_eq!(app.document().worksheet.pages[0], setup.page());
 
     let mut harness = build_harness(app);
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     let button = harness.get_by_label("Page setup…");
     assert_eq!(
@@ -155,7 +155,7 @@ fn page_setup_preferences_drive_blank_added_pages_and_pdf_export() {
             .contains("A4 landscape")
     );
 
-    harness.get_by_label("Add page").click();
+    harness.get_by_label("New page").click();
     harness.run();
     assert_eq!(harness.state().page_count(), 2);
     assert_eq!(
@@ -193,8 +193,20 @@ fn page_setup_preferences_drive_blank_added_pages_and_pdf_export() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Type a value into one of the fields of the Page setup window.
+fn type_margin(harness: &mut Harness<'_, MathcrabApp>, name: &str, value: &str) {
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::TextInput, name)
+        .click();
+    harness.run();
+    harness.event(egui::Event::Text(value.to_owned()));
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+}
+
 #[test]
-fn page_setup_dialog_applies_to_export_without_mutating_existing_pages_and_is_undoable() {
+fn page_setup_window_changes_the_worksheet_and_its_pdf_and_is_undoable() {
     let dir = temp_dir("page-setup-dialog");
     let source = dir.join("sheet.mcrab");
     fs::copy(fixture_path(), &source).unwrap();
@@ -220,11 +232,7 @@ fn page_setup_dialog_applies_to_export_without_mutating_existing_pages_and_is_un
     );
     harness.run();
     assert!(harness.query_by_label("Page setup").is_some());
-    assert!(
-        harness
-            .query_by_label_contains("Preview: Letter portrait")
-            .is_some()
-    );
+    assert!(harness.query_by_label_contains("Letter portrait").is_some());
 
     let a4 = harness.get_by_label("A4");
     assert_eq!(
@@ -235,14 +243,7 @@ fn page_setup_dialog_applies_to_export_without_mutating_existing_pages_and_is_un
     harness.run();
     harness.get_by_label("Landscape").click();
     harness.run();
-    let top_slider =
-        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Top margin (pt)");
-    assert_eq!(
-        top_slider.accesskit_node().role(),
-        egui::accesskit::Role::Slider
-    );
-    top_slider.set_value_accesskit(48.0);
-    harness.run();
+    type_margin(&mut harness, "Top margin", "18");
     assert!(
         harness.state().page_setup_dialog_open(),
         "dialog stays open until applied"
@@ -254,16 +255,22 @@ fn page_setup_dialog_applies_to_export_without_mutating_existing_pages_and_is_un
         harness.query_by_label("A4").is_none(),
         "dialog closes after Apply"
     );
-    let saved = load_preferences(&prefs_path);
-    assert_eq!(saved.page_setup.size, PageSize::A4);
-    assert_eq!(saved.page_setup.orientation, PageOrientation::Landscape);
-    assert_eq!(saved.page_setup.margins.top, 48.0);
-    assert_eq!(saved.page_setup.margins.left, 72.0);
-
-    // Existing source document pages are untouched and remain clean.
-    let original_pages = harness.state().document().worksheet.pages.clone();
-    assert_eq!(original_pages, vec![mathcrab_document::Page::default(); 2]);
-    assert!(!harness.state().document().dirty);
+    // The file was changed as one undo step; the own default was not.
+    assert_eq!(
+        load_preferences(&prefs_path).page_setup,
+        PageSetup::default()
+    );
+    let worksheet = harness.state().document().worksheet.clone();
+    let setup = PageSetup {
+        size: PageSize::A4,
+        orientation: PageOrientation::Landscape,
+        ..PageSetup::default()
+    };
+    assert_eq!(worksheet.pages, vec![setup.page(); 2]);
+    let millimetre = 72.0 / 25.4;
+    let top = worksheet.page_margins.unwrap().top;
+    assert!((top - 18.0 * millimetre).abs() < 2.5 * millimetre, "{top}");
+    assert!(harness.state().document().dirty);
     let exported = harness
         .state_mut()
         .export_pdf_bytes(PageSelection::AllPages)
@@ -271,25 +278,39 @@ fn page_setup_dialog_applies_to_export_without_mutating_existing_pages_and_is_un
     let boxes = media_boxes(&exported);
     assert_eq!(boxes.len(), 2);
     assert_a4_landscape_boxes(&boxes);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    let worksheet = &harness.state().document().worksheet;
+    assert_eq!(worksheet.pages, vec![mathcrab_document::Page::default(); 2]);
+    let margins = worksheet.page_margins.unwrap();
+    assert_eq!((margins.top, margins.bottom), (72.0, 72.0));
+    assert!((margins.left - 68.4).abs() < 0.01, "{margins:?}");
+    assert_eq!(margins.left, margins.right);
 
-    // Explicit application to document pages mutates them as one undo step.
-    harness.get_by_label("Document").click();
+    // The PDF follows the worksheet, not the default for new ones.
+    assert!(!harness.state_mut().update_page_setup(setup, false));
+    let exported = harness
+        .state_mut()
+        .export_pdf_bytes(PageSelection::AllPages)
+        .unwrap();
+    assert_eq!(media_boxes(&exported)[0], (612.0, 792.0));
+
+    // "Use for new worksheets too" also stores it as the default.
+    harness.get_by_label("Page").click();
     harness.run();
     harness.get_by_label("Page setup…").click();
     harness.run();
-    harness.get_by_label("Apply to document pages").click();
+    harness.get_by_label("Legal").click();
     harness.run();
-    assert!(harness.state().document().dirty);
+    harness.get_by_label("Use for new worksheets too").click();
+    harness.run();
+    harness.get_by_label("Apply").click();
+    harness.run();
+    let saved = load_preferences(&prefs_path);
+    assert_eq!(saved.page_setup.size, PageSize::Legal);
     assert_eq!(
         harness.state().document().worksheet.pages,
         vec![saved.page_setup.page(); 2]
-    );
-    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
-    harness.run();
-    assert_eq!(
-        harness.state().document().worksheet.pages,
-        original_pages,
-        "undo restores the previous page geometry"
     );
 
     // Esc cancels a dialog without applying changes.
@@ -328,11 +349,11 @@ fn display_dialog_theme_and_reduce_motion_apply_and_persist() {
         egui::style::ScrollAnimation::none()
     );
 
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     harness.get_by_label("Display…").click();
     harness.run();
-    assert!(harness.query_by_label("Display preferences").is_some());
+    assert!(harness.query_by_label("Display settings").is_some());
     let light = harness.get_by_label("Light");
     assert_eq!(
         light.accesskit_node().role(),
@@ -367,7 +388,7 @@ fn display_dialog_theme_and_reduce_motion_apply_and_persist() {
     // Ctrl/Cmd+, opens display preferences; Esc cancels without applying.
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Comma);
     harness.run();
-    assert!(harness.query_by_label("Display preferences").is_some());
+    assert!(harness.query_by_label("Display settings").is_some());
     harness.get_by_label("Dark").click();
     harness.run();
     harness.key_press(egui::Key::Escape);
@@ -437,13 +458,16 @@ fn accessibility_roles_descriptions_focus_order_and_region_keyboard_navigation()
         let node = harness.get_by_label("Math region");
         let description = node.accesskit_node().description().unwrap_or_default();
         assert!(
-            description.contains("Ctrl/Cmd+Shift+M"),
-            "Math region description missing Ctrl/Cmd+Shift+M: {description}"
+            description.contains("Ctrl+Shift+M"),
+            "Math region description missing Ctrl+Shift+M: {description}"
         );
     }
     harness.get_by_label("File").click();
     harness.run();
-    for (label, description_fragment) in [("Save", "Ctrl/Cmd+S"), ("Export PDF…", "vector PDF")] {
+    for (label, description_fragment) in [
+        ("Save", "Save the worksheet"),
+        ("Export PDF…", "vector PDF"),
+    ] {
         let node = harness.get_by_label(label);
         let description = node.accesskit_node().description().unwrap_or_default();
         assert!(
@@ -451,12 +475,12 @@ fn accessibility_roles_descriptions_focus_order_and_region_keyboard_navigation()
             "{label} description missing {description_fragment}: {description}"
         );
     }
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     for (label, description_fragment) in [
         ("Page setup…", "Page size"),
         ("Display…", "reduce-motion"),
-        ("Add page", "page setup"),
+        ("New page", "after the current one"),
     ] {
         let node = harness.get_by_label(label);
         let description = node.accesskit_node().description().unwrap_or_default();
@@ -474,22 +498,13 @@ fn accessibility_roles_descriptions_focus_order_and_region_keyboard_navigation()
     assert!(harness.get_by_label("File").is_focused());
     harness.key_press(egui::Key::Tab);
     harness.run();
-    assert!(harness.get_by_label("Math").is_focused());
-    for label in [
-        "Input/Output",
-        "Functions",
-        "Matrices/Tables",
-        "Plots",
-        "Math Formatting",
-        "Text Formatting",
-        "Calculation",
-        "Document",
-    ] {
+    assert!(harness.get_by_label("Edit").is_focused());
+    for label in ["Insert", "Math", "Text", "Results", "Calculate", "Page"] {
         harness.key_press(egui::Key::Tab);
         harness.run();
         assert!(
             harness.get_by_label(label).is_focused(),
-            "expected focus on Ribbon tab {label} in Mathcad Prime 12 order"
+            "expected focus on Ribbon tab {label}"
         );
     }
 
@@ -595,7 +610,7 @@ fn system_theme_preference_follows_os_theme_changes() {
     assert_eq!(harness.ctx.theme(), egui::Theme::Dark);
 
     // Display dialog can switch back to System and persists it.
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     harness.get_by_label("Display…").click();
     harness.run();
@@ -698,11 +713,11 @@ fn keyboard_only_walkthrough_creates_edits_moves_resizes_pages_saves_and_exports
     assert_eq!(harness.state().sheet().regions.len(), 1);
 
     // Add a page through the focused Document-tab toolbar button.
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
-    harness.get_by_label("Add page").focus();
+    harness.get_by_label("New page").focus();
     harness.run();
-    assert!(harness.get_by_label("Add page").is_focused());
+    assert!(harness.get_by_label("New page").is_focused());
     harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(harness.state().page_count(), 2);
@@ -800,23 +815,15 @@ fn status_errors_recovery_shortcuts_dialog_are_accessible() {
     // F1 opens the discoverable shortcuts dialog, Esc closes it.
     harness.key_press(egui::Key::F1);
     harness.run();
+    assert!(harness.query_by_label("Keyboard shortcuts").is_some());
     assert!(
         harness
-            .query_by_label_contains("Keyboard shortcuts")
-            .is_some()
-    );
-    assert!(
-        harness
-            .query_by_label_contains("Ctrl/Cmd+Shift+P page setup")
+            .query_by_label_contains("Page setup: Ctrl+Shift+P")
             .is_some()
     );
     harness.key_press(egui::Key::Escape);
     harness.run();
-    assert!(
-        harness
-            .query_by_label_contains("Keyboard shortcuts")
-            .is_none()
-    );
+    assert!(harness.query_by_label("Keyboard shortcuts").is_none());
 
     // Recovery banner buttons and status live region are exposed.
     let recovery = dir.join("recovery");
@@ -856,15 +863,17 @@ fn status_errors_recovery_shortcuts_dialog_are_accessible() {
             .contains("Delete")
     );
     restore.click();
-    harness.run();
+    // Two frames, long before the next autosave writes a new snapshot.
+    harness.step();
+    harness.step();
     assert!(harness.state().pending_recovery().is_empty());
     assert!(!Path::new(&snapshot.snapshot_path).exists());
     assert!(harness.state().document().dirty);
-    let summary = harness.get_by_label_contains("region(s)");
-    assert_eq!(
-        summary.accesskit_node().live(),
-        egui::accesskit::Live::Polite
-    );
+    harness.run();
+    let mut summary = harness.query_all_by_label_contains("block");
+    let polite = egui::accesskit::Live::Polite;
+    assert!(summary.any(|node| node.accesskit_node().live() == polite));
+    drop(summary);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1,4 +1,4 @@
-//! WP-41 acceptance tests: multi-document tabs, Document/Calculation ribbon
+//! WP-41 acceptance tests: multi-document tabs, Document/Calculate tab
 //! behavior, collapsible areas, Draft View, headers/footers, image/table/solve
 //! block regions, multi-select arrangement, worksheet settings, error tracing
 //! and presentation PDF export.
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use mathcrab_app::app::MathcrabApp;
-use mathcrab_app::calculation::UnitSystemSetting;
+use mathcrab_app::calculation::{CalculationOption, UnitSystemSetting};
 use mathcrab_app::document_regions;
 use mathcrab_app::domain::{EvalOutcome, RegionDisplayKind};
 use mathcrab_app::error_tracing::ErrorNavigation;
@@ -255,7 +255,7 @@ fn headless_tab_shortcuts_and_close_confirmation_work() {
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::W);
     harness.run();
     assert!(harness.state().close_tab_dialog_open());
-    harness.get_by_label("Don't Save").click();
+    harness.get_by_label("Don't save").click();
     harness.run();
     assert!(!harness.state().close_tab_dialog_open());
     assert_eq!(harness.state().tab_count(), 1);
@@ -469,8 +469,6 @@ fn document_regions_evaluate_tables_solve_blocks_and_export_presentation_pdf() {
         })),
     )
     .unwrap();
-    let break_id =
-        document_regions::insert_page_break(&mut ws, 0, Position { x: 72.0, y: 620.0 }).unwrap();
 
     let path = write_worksheet(&dir, "beam.mcrab", &ws);
     let mut app = app_with_path(&path);
@@ -507,11 +505,10 @@ fn document_regions_evaluate_tables_solve_blocks_and_export_presentation_pdf() {
     );
     assert!(label.contains("Solve block"), "{label}");
 
-    // Document region displays include area, image, table, solve block, page break.
+    // Document region displays include area, image, table, solve block.
     assert!(app.sheet().document_region(area).is_some());
     assert!(app.sheet().document_region(image_id).is_some());
     assert!(app.sheet().document_region(table_id).is_some());
-    assert!(app.sheet().document_region(break_id).is_some());
 
     // Presentation PDF export includes images and resolved headers/footers.
     let pdf = app.export_pdf_bytes(PageSelection::AllPages).unwrap();
@@ -652,11 +649,12 @@ fn alignment_and_separation_arrange_multi_selected_regions() {
     let c = ws.add(Position { x: 60.0, y: 100.0 }, RegionKind::Text("c".into()));
     let path = write_worksheet(&dir, "arrange.mcrab", &ws);
     let mut app = app_with_path(&path);
+    let leftmost = app.document().worksheet.region(b).unwrap().pos.x;
     assert!(app.select_regions([a, b, c]));
     let report = app.align_selected(AlignmentEdge::Left);
     assert!(report.changed());
     for id in [a, b, c] {
-        assert_eq!(app.document().worksheet.region(id).unwrap().pos.x, 10.0);
+        assert_eq!(app.document().worksheet.region(id).unwrap().pos.x, leftmost);
     }
     assert!(app.select_regions([a, b, c]));
     let report = app.align_selected(AlignmentEdge::Top);
@@ -817,8 +815,8 @@ fn origin_disable_region_auto_calculation_and_unit_systems_drive_live_eval() {
     assert!(app.set_tol(0.0001));
     assert!(app.set_ctol(0.00001));
     assert!(app.set_random_seed(42));
-    assert!(app.set_strict_singularity(true));
-    assert!(app.set_units_constants_in_symbolics(true));
+    assert!(app.set_calculation_option(CalculationOption::StrictSingularity, true));
+    assert!(app.set_calculation_option(CalculationOption::SymbolicUnits, true));
     let calc = app.document().worksheet.calculation;
     assert!((calc.tol - 0.0001).abs() < 1e-12);
     assert!((calc.ctol - 0.00001).abs() < 1e-12);
@@ -953,23 +951,26 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
     let path = write_worksheet(&dir, "ribbon.mcrab", &ws);
     let mut harness = build_harness(app_with_path(&path));
 
-    // Document ribbon tab exposes all region/view/header/footer/arrange controls.
-    harness.get_by_label("Document").click();
+    // The Insert tab offers the blocks, the Page tab paper, view and arrangement.
+    for label in [
+        "Collapsible area",
+        "New page",
+        "Image…",
+        "Input table",
+        "Solve block",
+    ] {
+        assert!(harness.query_by_label(label).is_some(), "missing {label}");
+    }
+    harness.get_by_label("Page").click();
     harness.run();
     for label in [
-        "Page View",
-        "Draft View",
-        "Standard",
-        "Fine",
-        "Page Frame",
+        "Page view",
+        "Draft view",
+        "Fine grid",
+        "Page frame",
         "Header",
         "Footer",
-        "Collapsible Area",
-        "Page Break",
-        "Image…",
-        "Input Table",
-        "Solve Block",
-        "Show Border",
+        "Show border",
         "Align Left",
         "Align Right",
         "Align Top",
@@ -979,21 +980,23 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
     ] {
         assert!(
             harness.query_by_label(label).is_some(),
-            "Document ribbon missing control {label}"
+            "Page tab missing control {label}"
         );
     }
-    harness.get_by_label("Draft View").click();
+    harness.get_by_label("Draft view").click();
     harness.run();
     assert_eq!(harness.state().page_view_mode(), PageViewMode::Draft);
-    harness.get_by_label("Fine").click();
+    harness.get_by_label("Fine grid").click();
     harness.run();
     assert_eq!(harness.state().grid_size(), GridSize::Fine);
-    let page_frame = harness.get_by_label("Page Frame");
+    let page_frame = harness.get_by_label("Page frame");
     assert_eq!(
         page_frame.accesskit_node().role(),
         egui::accesskit::Role::CheckBox
     );
-    harness.get_by_label("Collapsible Area").click();
+    harness.get_by_label("Insert").click();
+    harness.run();
+    harness.get_by_label("Collapsible area").click();
     harness.run();
     assert!(
         harness
@@ -1006,7 +1009,7 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
                 mathcrab_app::document_regions::DocumentRegionKind::Area { .. }
             ))
     );
-    harness.get_by_label("Solve Block").click();
+    harness.get_by_label("Solve block").click();
     harness.run();
     assert!(
         harness
@@ -1021,12 +1024,14 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
     );
 
     // The header is edited in place; its toolbar inserts dynamic fields.
+    harness.get_by_label("Page").click();
+    harness.run();
     harness.get_by_label("Header").click();
     harness.run();
     assert!(harness.state().header_footer_editor_open());
-    harness.get_by_label("Page #").click();
+    harness.get_by_label("Page number").click();
     harness.run();
-    harness.get_by_label("Close (Esc)").click();
+    harness.get_by_label("Close header and footer").click();
     harness.run();
     assert!(!harness.state().header_footer_editor_open());
     assert!(
@@ -1040,26 +1045,29 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
             .any(|item| item.content == HeaderFooterContent::Field(HeaderFooterField::PageNumber))
     );
 
-    // Calculation ribbon tab exposes settings + error tracing and wires them.
-    harness.get_by_label("Calculation").click();
+    // Calculate tab tab exposes settings + error tracing and wires them.
+    harness.get_by_label("Calculate").click();
     harness.run();
     for label in [
-        "Calculate Now (F5)",
-        "Auto Calculation",
-        "Disable Region",
-        "Stop All Calculations",
+        "Auto calculation",
+        "Disable region",
+        "Stop all calculations",
         "ORIGIN",
         "TOL",
         "CTOL",
-        "Random Seed",
-        "Strict Singularity",
-        "Units/Constants in Symbolics",
-        "Unit System",
+        "Random seed",
+        "Strict singularity",
+        "Unit values in symbolics",
+        "Approximate equality",
+        "Text positions from ORIGIN",
+        "Redefinition warnings",
+        "Calculate everything again",
+        "Unit system group",
         "SI",
         "USCS",
         "CGS",
         "Custom",
-        "Error Tracing",
+        "1 error group",
         "First Error",
         "Previous Error",
         "Next Error",
@@ -1067,13 +1075,13 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
     ] {
         assert!(
             harness.query_by_label(label).is_some(),
-            "Calculation ribbon missing control {label}"
+            "Calculate tab missing control {label}"
         );
     }
     harness.get_by_label("USCS").click();
     harness.run();
     assert_eq!(harness.state().unit_system(), UnitSystemSetting::Us);
-    harness.get_by_label("Auto Calculation").click();
+    harness.get_by_label("Auto calculation").click();
     harness.run();
     assert!(
         !harness
@@ -1083,7 +1091,7 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
             .calculation
             .auto_recalculate
     );
-    harness.get_by_label("Auto Calculation").click();
+    harness.get_by_label("Auto calculation").click();
     harness.run();
     assert!(
         harness
@@ -1109,8 +1117,8 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
     harness.run();
     assert_eq!(harness.state().view_model().selected_region, Some(1));
 
-    // Click ORIGIN=1 button and verify the setting is applied.
-    harness.get_by_label("1").click();
+    // Step ORIGIN from 0 to 1 and verify the setting is applied.
+    harness.get_by_label("Increase ORIGIN").click();
     harness.run();
     assert_eq!(harness.state().document().worksheet.calculation.origin, 1);
     let _ = fs::remove_dir_all(dir);

@@ -541,6 +541,9 @@ fn pasted_expressions_keep_their_structure() {
             (&[Type("ab"), Paste("c")], "abc"),
             (&[Type("x:3 "), Paste("a+b")], "x := a + b"),
             (&[Type("a+\""), Paste("p/q r")], "a + \"p/q r\""),
+            (&[Paste("9.81*m*s⁻²")], "9.81 * m * s^-2"),
+            (&[Type("x²+y³")], "x^2 + y^3"),
+            (&[Type("x²"), Press(Key::Backspace), Type("4")], "x^4"),
             // Fragments that do not parse are still typed.
             (&[Type("a"), Paste("*2")], "a * 2"),
         ],

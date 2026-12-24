@@ -458,10 +458,10 @@ fn linear_and_polynomial_systems() {
 #[test]
 fn solve_unsupported_budget_and_cancellation() {
     for input in [
-        "solve(exp(x) + x == 0, x)",
+        "solve(exp(x) + x^2 == 0, x)",
         "solve(sin(x) == x, x)",
         "solve(f(x) == 0, x)",
-        "solve(sin(x) + cos(x) == 0, x)",
+        "solve(sin(x) + cos(x) == x, x)",
     ] {
         let result = solve_equation_value(input, SolveModifier::Default);
         assert!(

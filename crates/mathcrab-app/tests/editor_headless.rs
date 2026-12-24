@@ -213,7 +213,7 @@ fn pointer_clicks_map_through_fraction_layout_to_source_spans() {
     };
 
     let num_point = egui::pos2(
-        region_rect.min.x + region_rect.width() * 0.25,
+        region_rect.min.x + region_rect.width() * 0.15,
         region_rect.min.y + region_rect.height() * 0.25,
     );
     click_at(&mut harness, num_point);
@@ -230,7 +230,7 @@ fn pointer_clicks_map_through_fraction_layout_to_source_spans() {
     );
 
     let den_point = egui::pos2(
-        region_rect.min.x + region_rect.width() * 0.25,
+        region_rect.min.x + region_rect.width() * 0.15,
         region_rect.min.y + region_rect.height() * 0.78,
     );
     click_at(&mut harness, den_point);
@@ -342,9 +342,11 @@ fn ime_preedit_commit_template_clipboard_and_text_regions_are_safe() {
     assert_eq!(harness.state().editor().active_source(), Some("(x^2)"));
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     harness.run();
+    harness.get_by_label("Math").click();
+    harness.run();
     harness.get_by_label("Operators").click();
     harness.run();
-    harness.get_by_label_contains("Square Root").click();
+    harness.get_by_label("Square root").click();
     harness.run();
     assert_eq!(
         harness.state().editor().active_source(),

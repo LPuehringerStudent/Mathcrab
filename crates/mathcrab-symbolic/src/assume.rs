@@ -6,9 +6,14 @@ use std::fmt;
 
 use mathcrab_units::Dimension;
 
+use crate::assume::range::{Range, bound_value};
 use crate::error::{DomainError, SymbolicBudget, SymbolicError};
 use crate::exact::ExactRational;
 use crate::expr::{BuiltinFunction, Constant, Symbol, SymbolicExpr, SymbolicFunction};
+
+mod range;
+
+pub use range::Relation;
 
 /// Algebraic domain assumptions; defaults to the complex numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -132,6 +137,34 @@ impl fmt::Display for Sign {
     }
 }
 
+/// Whether an integer is even or odd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Parity {
+    /// A multiple of two.
+    Even,
+    /// One more than a multiple of two.
+    Odd,
+}
+
+impl Parity {
+    /// Parity of a known integer.
+    pub const fn of(value: i128) -> Self {
+        if value % 2 == 0 {
+            Self::Even
+        } else {
+            Self::Odd
+        }
+    }
+
+    /// Canonical text name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Even => "even",
+            Self::Odd => "odd",
+        }
+    }
+}
+
 /// Assumptions attached to one symbol in a [`crate::SymbolicContext`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SymbolAssumptions {
@@ -143,6 +176,8 @@ pub struct SymbolAssumptions {
     pub nonzero: bool,
     /// Declared physical dimension; `None` means dimensionless.
     pub dimension: Option<Dimension>,
+    /// Even or odd; implies an integer.
+    pub parity: Option<Parity>,
 }
 
 impl SymbolAssumptions {
@@ -177,6 +212,19 @@ impl SymbolAssumptions {
                 }
             }
         };
+        let parity = match (self.parity, incoming.parity) {
+            (Some(a), Some(b)) if a != b => return Err("cannot be both even and odd".into()),
+            (a, b) => a.or(b),
+        };
+        if parity.is_some() {
+            domain = Domain::Integer;
+        }
+        if parity == Some(Parity::Odd) {
+            if sign == Sign::Zero {
+                return Err("zero is not odd".into());
+            }
+            nonzero = true;
+        }
         if domain == Domain::Integer
             && let Some(dim) = dimension
             && !dim.is_dimensionless()
@@ -190,6 +238,7 @@ impl SymbolAssumptions {
             sign,
             nonzero,
             dimension,
+            parity,
         })
     }
 }
@@ -204,6 +253,8 @@ pub struct AssumptionSet {
     global: SymbolAssumptions,
     exclusions: BTreeMap<Symbol, BTreeSet<ExactRational>>,
     global_exclusions: BTreeSet<ExactRational>,
+    ranges: BTreeMap<Symbol, Range>,
+    global_range: Range,
 }
 
 impl AssumptionSet {
@@ -223,6 +274,8 @@ impl AssumptionSet {
             && self.exclusions.is_empty()
             && self.global == SymbolAssumptions::default()
             && self.global_exclusions.is_empty()
+            && self.ranges.is_empty()
+            && self.global_range == Range::default()
     }
 
     /// Explicit per-symbol entries in deterministic symbol order.
@@ -393,6 +446,32 @@ impl AssumptionSet {
                 }),
             },
             AssumptionPredicate::NotEqual { symbol, value } => self.exclude(symbol, *value),
+            AssumptionPredicate::Parity { symbol, parity } => {
+                let incoming = SymbolAssumptions {
+                    parity: Some(*parity),
+                    ..SymbolAssumptions::default()
+                };
+                match symbol {
+                    Some(symbol) => self.add(symbol, incoming),
+                    None => self.add_global(incoming),
+                }
+            }
+            AssumptionPredicate::Bound {
+                symbol,
+                relation,
+                value,
+            } => self.add_bound(symbol.as_ref(), *relation, value),
+            AssumptionPredicate::Between {
+                symbol,
+                lower,
+                upper,
+            } => {
+                let mut candidate = self.clone();
+                candidate.add_bound(symbol.as_ref(), Relation::Greater, lower)?;
+                candidate.add_bound(symbol.as_ref(), Relation::Less, upper)?;
+                *self = candidate;
+                Ok(())
+            }
         }
     }
 
@@ -630,6 +709,40 @@ impl AssumptionSet {
         }
     }
 
+    /// Whether a provably integer expression is even or odd, where known.
+    pub fn parity_of(&self, expr: &SymbolicExpr) -> Option<Parity> {
+        match expr {
+            SymbolicExpr::Exact(value) => value.as_integer().map(Parity::of),
+            SymbolicExpr::Symbol(symbol) => self.assumptions_for(symbol).parity,
+            SymbolicExpr::Add(terms) => {
+                let odd = terms.iter().try_fold(0, |odd, term| {
+                    Some(odd + i128::from(self.parity_of(term)? == Parity::Odd))
+                })?;
+                Some(Parity::of(odd))
+            }
+            SymbolicExpr::Mul(factors) => {
+                if !self.is_integer(expr) {
+                    return None;
+                }
+                let parities: Vec<_> = factors.iter().map(|f| self.parity_of(f)).collect();
+                if parities.contains(&Some(Parity::Even)) {
+                    Some(Parity::Even)
+                } else if parities.contains(&None) {
+                    None
+                } else {
+                    Some(Parity::Odd)
+                }
+            }
+            SymbolicExpr::Pow { base, exponent } => match exponent.as_ref() {
+                SymbolicExpr::Exact(power) if power.is_integer() && power.is_positive() => {
+                    self.parity_of(base)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Best-known sign of an expression.
     pub fn sign_of(&self, expr: &SymbolicExpr) -> Sign {
         self.sign_of_inner(expr, 0)
@@ -788,7 +901,7 @@ impl AssumptionSet {
         } else if all_nonpositive {
             Sign::NonPositive
         } else {
-            Sign::Unknown
+            self.sign_from_ranges(terms)
         }
     }
 
@@ -1152,6 +1265,31 @@ pub enum AssumptionPredicate {
         /// Subject symbol, or `None` for `ALL`.
         symbol: Option<Symbol>,
     },
+    /// Even or odd integers (`n = even`).
+    Parity {
+        /// Subject symbol, or `None` for `ALL`.
+        symbol: Option<Symbol>,
+        /// Assumed parity.
+        parity: Parity,
+    },
+    /// Comparison with a constant other than zero (`x > 3`).
+    Bound {
+        /// Subject symbol, or `None` for `ALL`.
+        symbol: Option<Symbol>,
+        /// How the symbol compares with `value`.
+        relation: Relation,
+        /// Constant real bound.
+        value: SymbolicExpr,
+    },
+    /// Strictly between two constants (`x = RealRange(0, 2)`).
+    Between {
+        /// Subject symbol, or `None` for `ALL`.
+        symbol: Option<Symbol>,
+        /// Lower end, not included.
+        lower: SymbolicExpr,
+        /// Upper end, not included.
+        upper: SymbolicExpr,
+    },
     /// Inequality with a specific rational value (`x != 1`).
     NotEqual {
         /// Subject symbol.
@@ -1185,6 +1323,31 @@ impl fmt::Display for AssumptionPredicate {
             }
             Self::NonZero { symbol } => write!(f, "{} != 0", subject(symbol)),
             Self::NotEqual { symbol, value } => write!(f, "{symbol} != {value}"),
+            Self::Parity { symbol, parity } => {
+                write!(f, "{} = {}", subject(symbol), parity.name())
+            }
+            Self::Bound {
+                symbol,
+                relation,
+                value,
+            } => write!(
+                f,
+                "{} {} {}",
+                subject(symbol),
+                relation.text(),
+                crate::render::render_canonical(value)
+            ),
+            Self::Between {
+                symbol,
+                lower,
+                upper,
+            } => write!(
+                f,
+                "{} = RealRange({}, {})",
+                subject(symbol),
+                crate::render::render_canonical(lower),
+                crate::render::render_canonical(upper)
+            ),
         }
     }
 }
@@ -1256,6 +1419,14 @@ pub fn parse_assumption_predicate(text: &str) -> Result<AssumptionPredicate, Sym
                     domain: Domain::Complex,
                 });
             }
+            "even" | "odd" => {
+                let parity = if lower == "even" {
+                    Parity::Even
+                } else {
+                    Parity::Odd
+                };
+                return Ok(AssumptionPredicate::Parity { symbol, parity });
+            }
             "positive" => {
                 return Ok(AssumptionPredicate::Sign {
                     symbol,
@@ -1277,8 +1448,25 @@ pub fn parse_assumption_predicate(text: &str) -> Result<AssumptionPredicate, Sym
             }
             _ => {}
         }
-        let value = ExactRational::from_decimal_str(rhs, &SymbolicBudget::default())?;
-        if value.is_zero() {
+        if let Some(arguments) = lower
+            .starts_with("realrange")
+            .then(|| rhs["realrange".len()..].trim())
+            .and_then(|rest| rest.strip_prefix('(')?.strip_suffix(')'))
+        {
+            let [from, to] = split_arguments(arguments)[..] else {
+                return Err(SymbolicError::InvalidInput {
+                    message: "RealRange needs a lower and an upper end".into(),
+                });
+            };
+            return Ok(AssumptionPredicate::Between {
+                symbol,
+                lower: parse_bound(from)?,
+                upper: parse_bound(to)?,
+            });
+        }
+        let zero = ExactRational::from_decimal_str(rhs, &SymbolicBudget::default())
+            .is_ok_and(|value| value.is_zero());
+        if zero {
             return Ok(AssumptionPredicate::Sign {
                 symbol,
                 sign: Sign::Zero,
@@ -1286,15 +1474,16 @@ pub fn parse_assumption_predicate(text: &str) -> Result<AssumptionPredicate, Sym
         }
         return Err(SymbolicError::Unsupported {
             operation: "assume",
-            reason: "equality assumptions support only 0, real, integer and complex".into(),
+            reason: format!(
+                "'{rhs}' is not a set; use real, integer, even, odd, complex or RealRange(a, b)"
+            ),
         });
     }
-    let value = ExactRational::from_decimal_str(rhs, &SymbolicBudget::default()).map_err(|_| {
-        SymbolicError::InvalidInput {
-            message: format!("invalid comparison value '{rhs}' in assumption"),
-        }
-    })?;
+    let exact = ExactRational::from_decimal_str(rhs, &SymbolicBudget::default());
     if normalized_op == "!=" {
+        let value = exact.map_err(|_| SymbolicError::InvalidInput {
+            message: format!("invalid comparison value '{rhs}' in assumption"),
+        })?;
         if value.is_zero() {
             return Ok(AssumptionPredicate::NonZero { symbol });
         }
@@ -1305,10 +1494,17 @@ pub fn parse_assumption_predicate(text: &str) -> Result<AssumptionPredicate, Sym
         };
         return Ok(AssumptionPredicate::NotEqual { symbol, value });
     }
-    if !value.is_zero() {
-        return Err(SymbolicError::Unsupported {
-            operation: "assume",
-            reason: "only comparisons with 0 are supported".into(),
+    if !exact.is_ok_and(|value| value.is_zero()) {
+        let relation = match normalized_op {
+            ">" => Relation::Greater,
+            "<" => Relation::Less,
+            ">=" => Relation::GreaterOrEqual,
+            _ => Relation::LessOrEqual,
+        };
+        return Ok(AssumptionPredicate::Bound {
+            symbol,
+            relation,
+            value: parse_bound(rhs)?,
         });
     }
     let sign = match normalized_op {
@@ -1328,7 +1524,7 @@ pub fn parse_assumption_predicate(text: &str) -> Result<AssumptionPredicate, Sym
 /// Parse a comma-separated predicate list.
 pub fn parse_assumption_predicates(text: &str) -> Result<Vec<AssumptionPredicate>, SymbolicError> {
     let mut predicates = Vec::new();
-    for part in text.split(',') {
+    for part in split_arguments(text) {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -1341,6 +1537,35 @@ pub fn parse_assumption_predicates(text: &str) -> Result<Vec<AssumptionPredicate
         });
     }
     Ok(predicates)
+}
+
+/// Split at the commas outside parentheses.
+fn split_arguments(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0_i32;
+    let mut start = 0;
+    for (index, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(text[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(text[start..].trim());
+    parts
+}
+
+/// A constant real number or an infinity.
+fn parse_bound(text: &str) -> Result<SymbolicExpr, SymbolicError> {
+    let invalid = || SymbolicError::InvalidInput {
+        message: format!("'{text}' is not a constant real number"),
+    };
+    let value = crate::parse::parse_symbolic(text).map_err(|_| invalid())?;
+    bound_value(&value).map(|_| value).ok_or_else(invalid)
 }
 
 fn is_valid_symbol_name(name: &str) -> bool {

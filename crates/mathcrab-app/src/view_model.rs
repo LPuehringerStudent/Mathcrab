@@ -4,7 +4,7 @@
 //! window's `pixels_per_point` only when painting, so high-DPI behaviour and
 //! interaction math share this single model.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use mathcrab_core::FormatOptions;
@@ -18,6 +18,7 @@ use crate::domain::{
 };
 use crate::page_setup::{DEFAULT_MARGIN_PT, Margins};
 use crate::recalc::{IncrementalEngine, RegionState};
+use crate::redefinition::Redefinition;
 use crate::render_bridge::{Point, Rect};
 use crate::session::EditorSession;
 
@@ -41,12 +42,14 @@ pub struct WorksheetView {
     /// Math and text regions in visible drawing order.
     pub regions: Vec<RegionDisplay>,
     /// Non-math/text document region displays (areas, images, tables, solve
-    /// blocks, page breaks).
+    /// blocks).
     pub document_regions: Vec<DocumentRegionDisplay>,
     /// Disabled region ids (including disabled subtree descendants).
     pub disabled: BTreeSet<u64>,
     /// Pure document layout placements and area metadata.
     pub layout: DocumentLayout,
+    /// Definitions of names that already had a meaning, by region.
+    pub redefinitions: BTreeMap<u64, Redefinition>,
 }
 
 /// Counts of math-region evaluation states for status bars and tests.
@@ -72,6 +75,7 @@ impl WorksheetView {
             document_regions: displays.document_regions,
             disabled: displays.disabled,
             layout: displays.layout,
+            redefinitions: displays.redefinitions,
         }
     }
 
@@ -98,33 +102,29 @@ impl WorksheetView {
         engine: &mut IncrementalEngine,
     ) -> Self {
         let opts = default_format_options(worksheet);
-        let empty_units = HashMap::new();
         Self::from_worksheet_with_engine_config(
             worksheet,
             editor,
             engine,
             &opts,
-            &empty_units,
             Margins::uniform(DEFAULT_MARGIN_PT),
             true,
         )
     }
 
     /// Build a display model from a persistent incremental evaluation engine
-    /// using explicit formatting options and per-region display-unit overrides.
+    /// using explicit formatting options.
     pub fn from_worksheet_with_engine_and_options(
         worksheet: &Worksheet,
         editor: &EditorSession,
         engine: &mut IncrementalEngine,
         opts: &FormatOptions,
-        display_units: &HashMap<u64, String>,
     ) -> Self {
         Self::from_worksheet_with_engine_config(
             worksheet,
             editor,
             engine,
             opts,
-            display_units,
             Margins::uniform(DEFAULT_MARGIN_PT),
             true,
         )
@@ -139,18 +139,11 @@ impl WorksheetView {
         editor: &EditorSession,
         engine: &mut IncrementalEngine,
         opts: &FormatOptions,
-        display_units: &HashMap<u64, String>,
         margins: Margins,
         evaluate: bool,
     ) -> Self {
         let displays = worksheet_displays_with_engine_config(
-            worksheet,
-            editor,
-            engine,
-            opts,
-            display_units,
-            margins,
-            evaluate,
+            worksheet, editor, engine, opts, margins, evaluate,
         );
         Self::from_displays(worksheet, displays)
     }
@@ -163,20 +156,12 @@ impl WorksheetView {
         editor: &EditorSession,
         engine: &mut IncrementalEngine,
         opts: &FormatOptions,
-        display_units: &HashMap<u64, String>,
         margins: Margins,
         evaluate: bool,
         base_dir: Option<&Path>,
     ) -> Self {
         let displays = worksheet_displays_with_engine_config_and_base(
-            worksheet,
-            editor,
-            engine,
-            opts,
-            display_units,
-            margins,
-            evaluate,
-            base_dir,
+            worksheet, editor, engine, opts, margins, evaluate, base_dir,
         );
         Self::from_displays(worksheet, displays)
     }
@@ -582,6 +567,8 @@ pub struct RegionChromeCandidate {
     pub state: RegionChromeState,
     /// Whether the pointer can move the region.
     pub movable: bool,
+    /// Whether the pointer can resize the region.
+    pub resizable: bool,
     /// Whether the region is a container (area, solve block) that lies behind
     /// the regions inside it.
     pub container: bool,
@@ -641,6 +628,10 @@ pub fn region_chrome_target(
 ) -> Option<(u64, RegionChromeHit)> {
     let hit = |candidate: &RegionChromeCandidate| {
         let hit = region_chrome_hit(candidate.rect, point, zoom, candidate.state);
+        let hit = match hit {
+            RegionChromeHit::Resize if !candidate.resizable => RegionChromeHit::Move,
+            hit => hit,
+        };
         match hit {
             RegionChromeHit::Move if !candidate.movable => {
                 if candidate.rect.contains(point) {
@@ -739,6 +730,7 @@ mod tests {
             rect,
             state,
             movable: true,
+            resizable: true,
             container: false,
         }
     }
@@ -830,6 +822,7 @@ mod tests {
             rect: Rect::new(60.0, 60.0, 300.0, 200.0),
             state: RegionChromeState::Selected,
             movable: false,
+            resizable: false,
             container: true,
         };
         let candidates = [child, area];

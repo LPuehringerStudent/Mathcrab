@@ -337,7 +337,7 @@ fn ribbon_insert_toggles_and_shortcuts_create_contour_and_3d_plots() {
     let (contour, render) = plot_display(harness.state(), 0);
     assert_eq!(
         contour.plot.traces[0].data_expr.as_deref(),
-        Some("sin(x)*cos(y)")
+        Some("sin(x) * cos(y)")
     );
     assert!(render.is_ok(), "{:?}", render.error);
     assert!(render.evaluated.unwrap().contour.unwrap().grid.is_some());
@@ -349,7 +349,7 @@ fn ribbon_insert_toggles_and_shortcuts_create_contour_and_3d_plots() {
     let (plot3d, render) = plot_display(harness.state(), 1);
     assert_eq!(plot3d.plot.kind, mathcrab_plot::PlotKind::Plot3D);
     assert!(render.is_ok(), "{:?}", render.error);
-    harness.event(egui::Event::Text("sin(sqrt(x^2 + y^2))".into()));
+    harness.event(egui::Event::Paste("sin(sqrt(x^2 + y^2))".into()));
     harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
@@ -395,13 +395,17 @@ fn ribbon_insert_toggles_and_shortcuts_create_contour_and_3d_plots() {
     assert_eq!(spec.colormap, ColorMap::Topographical);
     assert_eq!(spec.projection, Projection::Orthographic);
 
-    // Plots Ribbon tab exposes the insert buttons and 3D/contour controls.
-    harness.get_by_label("Plots").click();
+    // Insert tab offers the plots, the Plot tab the 3D controls.
+    harness.get_by_label("Insert").click();
     harness.run();
     assert!(harness.query_by_label("Contour").is_some());
-    assert!(harness.query_by_label("3D Plot").is_some());
+    assert!(harness.query_by_label("3D plot").is_some());
+    assert!(harness.state_mut().select_region(1));
+    harness.run();
+    harness.get_by_label("Plot").click();
+    harness.run();
     assert!(harness.query_by_label("Wireframe").is_some());
-    assert!(harness.query_by_label("Surface Fill").is_some());
+    assert!(harness.query_by_label("Surface fill").is_some());
     assert!(harness.query_by_label("Colormap").is_some());
     assert!(harness.query_by_label("Palette").is_some());
     harness.get_by_label("Wireframe").click();
@@ -520,19 +524,49 @@ fn mouse_drag_orbits_3d_camera_and_scroll_zooms() {
         "worksheet zoom must not change when scrolling over a 3D plot"
     );
 
-    // Undo restores the camera orbit.
+    // One undo takes back the whole zoom, the next one the rotation.
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     harness.run();
-    let yaw_after_undo = plot_display(harness.state(), plot3d_id)
+    let spec = plot_display(harness.state(), plot3d_id)
+        .0
+        .plot
+        .plot3d
+        .unwrap();
+    assert!((spec.zoom - zoom_before).abs() < 1e-9);
+    assert!((spec.yaw_deg - spec_after.yaw_deg).abs() < 1e-9);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    let spec = plot_display(harness.state(), plot3d_id)
+        .0
+        .plot
+        .plot3d
+        .unwrap();
+    assert!((spec.yaw_deg - spec_before.yaw_deg).abs() < 1e-9);
+
+    // Over a plot that is not selected the wheel scrolls the page.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    harness.state_mut().select_regions([]);
+    harness.run();
+    let pan_before = harness.state().view_model().view.pan();
+    harness.hover_at(center);
+    harness.step();
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -40.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run();
+    let zoom = plot_display(harness.state(), plot3d_id)
         .0
         .plot
         .plot3d
         .unwrap()
-        .yaw_deg;
-    assert!(
-        (yaw_after_undo - spec_before.yaw_deg).abs() < 1e-9
-            || (yaw_after_undo - spec_after.yaw_deg).abs() < 1e-9
-    );
+        .zoom;
+    assert!((zoom - zoom_before).abs() < 1e-9);
+    assert!(harness.state().view_model().view.pan().y < pan_before.y);
 
     let _ = fs::remove_dir_all(&dir);
 }

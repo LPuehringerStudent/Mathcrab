@@ -49,7 +49,7 @@ fn mathcad_mod_comparisons_ranges_and_powers_work_through_parser() {
     assert_eq!(run_lines(&["mod(-1, 3) ="]).unwrap(), "-1");
     assert_eq!(run_lines(&["mod(7, -3) ="]).unwrap(), "1");
     assert_eq!(run_lines(&["mod(0.3, 0.1) ="]).unwrap(), "0");
-    assert_eq!(run_lines(&["0.1 + 0.2 == 0.3 ="]).unwrap(), "true");
+    assert_eq!(run_lines(&["0.1 + 0.2 == 0.3 ="]).unwrap(), "false");
     assert_eq!(run_lines(&["1 == 1 + 1e-10 ="]).unwrap(), "false");
     assert_eq!(run_lines(&["\"a\" < \"b\" ="]).unwrap(), "true");
     assert_eq!(run_lines(&["i < 2i ="]).unwrap(), "true");

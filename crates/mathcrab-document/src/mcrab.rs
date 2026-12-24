@@ -16,13 +16,14 @@
 //!   `pages`, `regions`, `settings`, optional `header_footer`, and optional
 //!   `metadata` (omitted when empty). Region fields: `id`, `page`, `position`,
 //!   optional `size`, optional per-region flags/formatting (`disable_calc`,
-//!   `show_border`, `optimize`, `display_unit`, `result_format`; each omitted
+//!   `show_border`, `optimize`, `display_unit`, `result_format`,
+//!   `math_format`, `tag`; each omitted
 //!   when at its default/absent), `kind`, then the kind payload (`statement`
 //!   for math, `text` for plain text, `rich_text` for styled rich text
-//!   (`{"paragraphs":[...]}` with paragraph styles, runs, hyperlinks, and
+//!   (`{"background":...?,"paragraphs":[...]}` with paragraph styles, runs, hyperlinks, and
 //!   embedded math statements), `collapsed`/`height`/`locked`/`children` for
 //!   areas, `source`/`display_*` for images, `columns`/`rows` for tables,
-//!   `children` for solve blocks, `path` for includes, and the full plot model
+//!   `children` for solve blocks, `path` for includes (with an optional `copy` of the definitions), and the full plot model
 //!   (`plot_kind`, `title`, `x_expression`, axis styles/limits, traces,
 //!   markers, gridlines, background, legend and inline axis expressions) for
 //!   `plot`; page breaks have no payload).
@@ -31,7 +32,10 @@
 //!   `page_presentation` objects carry [`CalculationSettings`],
 //!   [`crate::ResultFormat`], and [`crate::PagePresentation`]; they are
 //!   omitted when equal to their defaults so existing v0 files keep
-//!   byte-identical canonical output. When present, missing subfields default
+//!   byte-identical canonical output, and so is `text_defaults`
+//!   ([`crate::TextDefaults`], with `style` and `background`) and
+//!   `math_format` ([`crate::MathFormat`]) and `spelling`
+//!   ([`crate::SpellingSettings`]). When present, missing subfields default
 //!   to those same values.
 //! - `header_footer` is omitted when equal to [`crate::HeaderFooterSet`]'s
 //!   default; when present it stores the four item collections, pagination
@@ -47,13 +51,18 @@
 //! - `Statement::Define` is `{"kind":"define","name":...,"expr":...}`,
 //!   `Statement::GlobalDefine` is
 //!   `{"kind":"global_define","name":...,"expr":...}`,
+//!   `Statement::DefineElements` is
+//!   `{"kind":"define_elements","target":...,"expr":...}` with an `index` of a
+//!   name or a call of `matcol` as `target`,
 //!   `Statement::DefineFunction` is
 //!   `{"kind":"define_function","name":...,"params":[...],"body":...}`,
 //!   `Statement::SymbolicEval` is
 //!   `{"kind":"symbolic_eval","expr":...,"keywords":[{"name":...,"arguments":[...]}],"hide_lhs":true?,"hide_keywords":true?}`
 //!   (the hide flags are omitted when false), `Statement::SymbolicChain` is
 //!   `{"kind":"symbolic_chain","base":...,"keywords":[...],"hide_lhs":true?,"hide_keywords":true?,"numeric":true?,"unit":...?}`
-//!   with a definition or evaluation as `base`, and `Statement::Evaluate` is
+//!   with a definition or evaluation as `base`, `Statement::ShownDefinition` is
+//!   `{"kind":"shown_definition","base":...,"unit":...?}` with a definition of
+//!   a variable as `base`, and `Statement::Evaluate` is
 //!   `{"kind":"evaluate","expr":...}`.
 //! - Expressions are tagged with `kind`: `number`, `bool`, `string`,
 //!   `affine_quantity`, `ident`, `neg`, `not`, `binary` (`op` one of `add`,
@@ -121,7 +130,7 @@
 //! # }
 //! ```
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -137,34 +146,37 @@ use mathcrab_core::{
 use mathcrab_plot::{
     AxisScale, AxisSpec, AxisStyle, BackgroundSpec, Color, ColorMap, ContourLevels, ContourSpec,
     GridSpec, LegendPosition, LegendSpec, LineStyle, MAX_CONTOUR_GRID_RESOLUTION,
-    MAX_CONTOUR_LEVELS, MAX_PITCH_DEG, MAX_PLOT3D_GRID_RESOLUTION, MAX_ZOOM,
+    MAX_CONTOUR_LEVELS, MAX_PITCH_DEG, MAX_PLOT3D_GRID_RESOLUTION, MAX_TICK_DECIMALS, MAX_ZOOM,
     MIN_CONTOUR_GRID_RESOLUTION, MIN_PITCH_DEG, MIN_PLOT3D_GRID_RESOLUTION, MIN_ZOOM,
-    MarkerOrientation, MarkerSpec, Plot, Plot3DSpec, PlotKind, Projection, SymbolKind, TraceDomain,
-    TraceSpec, TraceStyle,
+    MarkerOrientation, MarkerSpec, Plot, Plot3DSpec, PlotKind, Projection, SymbolKind, TickFormat,
+    TraceDomain, TraceSpec, TraceStyle,
 };
 use serde_json::{Number, Value};
 
+use crate::MathFormat;
 use crate::json_value::{self, JsonObject, JsonValue};
 use crate::richtext::{
     InlineNode, ListKind, MAX_FONT_FAMILY_BYTES, MAX_FONT_SIZE_PT, MAX_HYPERLINK_URL_BYTES,
     MAX_INDENT_LEVEL, MAX_RICH_TEXT_EMBEDDED_MATH, MAX_RICH_TEXT_HYPERLINK_RUNS,
     MAX_RICH_TEXT_INLINES_PER_PARAGRAPH, MAX_RICH_TEXT_PARAGRAPHS, MAX_RICH_TEXT_TEXT_BYTES,
-    NamedTextStyle, Paragraph, ParagraphStyle, RichTextDocument, TextAlignment, TextRun,
-    TextRunStyle, TextScript,
+    NamedTextStyle, Paragraph, ParagraphStyle, RichTextDocument, TextAlignment, TextDefaults,
+    TextRun, TextRunStyle, TextScript,
 };
 use crate::settings::{
     CalculationSettings, ComplexDisplay, MatrixFormat, MatrixFormatOverride, NumberStyle, Radix,
     ResultFormat, ResultFormatOverride, SettingsError, TableCoordinate, TableSize, UnitFormat,
     UnitFormatOverride, ZeroOverZeroPolicy,
 };
+use crate::text_styles::{MAX_TEXT_STYLE_NAME_BYTES, MAX_TEXT_STYLES, TextStyle, TextStyles};
 use crate::{
-    Area, ComboRow, ControlKind, ControlRegion, GridSize, HeaderFooterContent, HeaderFooterField,
-    HeaderFooterItem, HeaderFooterRichText, HeaderFooterRun, HeaderFooterRunContent,
-    HeaderFooterSet, ImageContent, ImageFormat, ImageSource, IncludeWorksheet,
-    MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS, MAX_CONTROL_TEXT_LEN, Metadata, Page, PageMargins,
-    PagePresentation, PageViewMode, PlotAxisExpressions, PlotRegion, Position, RadioOption, Region,
-    RegionKind, Settings, Size, SliderOrientation, SolveBlock, SolveBlockChild, SolveBlockRole,
-    TableColumn, TableData, UnitSystem, Worksheet,
+    Area, ChoiceColumn, ChoiceRow, ChoiceStyle, ControlKind, ControlRegion, GridSize,
+    HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRichText,
+    HeaderFooterRun, HeaderFooterRunContent, HeaderFooterSet, ImageContent, ImageFormat,
+    ImageSource, IncludeCopy, IncludeWorksheet, IncludedFile, MAX_CONTROL_COLUMNS,
+    MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS, MAX_CONTROL_TEXT_LEN, MAX_IGNORED_WORDS, Metadata,
+    Page, PageMargins, PagePresentation, PageViewMode, PlotAxisExpressions, PlotRegion, Position,
+    Region, RegionKind, Settings, Size, SliderOrientation, SolveBlock, SolveBlockChild,
+    SolveBlockRole, SpellingSettings, TableColumn, TableData, UnitSystem, Worksheet,
 };
 
 /// Literal value of the top-level `format` field.
@@ -469,7 +481,10 @@ fn check_json_depth(depth: usize, path: &JsonPath<'_>) -> Result<(), McrabError>
 /// are rejected rather than silently coerced.
 pub fn to_mcrab_string(worksheet: &Worksheet) -> Result<String, McrabError> {
     validate_worksheet(worksheet)?;
-    let mut writer = CanonicalWriter { out: String::new() };
+    let mut writer = CanonicalWriter {
+        out: String::new(),
+        sizes: worksheet.region_sizes.clone(),
+    };
     writer.write_worksheet(worksheet)?;
     writer.out.push('\n');
     Ok(writer.out)
@@ -669,7 +684,21 @@ fn resolve_worksheet_includes(
                     Some("mcrab"),
                 )?;
                 let target = base_dir.join(&include.path);
-                let canonical = std::fs::canonicalize(&target).map_err(McrabError::Io)?;
+                let canonical = match (std::fs::canonicalize(&target), &include.copy) {
+                    (Ok(canonical), None) => canonical,
+                    (Err(error), None) => return Err(McrabError::Io(error)),
+                    (_, Some(copy)) => {
+                        let definitions = copy.definitions.iter().cloned();
+                        out.extend(definitions.map(|statement| ResolvedRegion {
+                            source_path: Some(target.clone()),
+                            region: Region {
+                                kind: RegionKind::Math(statement),
+                                ..region.clone()
+                            },
+                        }));
+                        continue;
+                    }
+                };
                 if chain.iter().any(|entry| entry == &canonical) {
                     let mut cycle: Vec<String> = chain
                         .iter()
@@ -1207,39 +1236,112 @@ fn parse_control_index(
     usize::try_from(raw).map_err(|_| validation(field_path, "index is too large for this platform"))
 }
 
-fn parse_control_named_rows(
+/// Read the rows of a control with choices, stored under `key`.
+///
+/// With `columns` every row has a list of values. Without, there is one column
+/// and every row has its own value and unit; the values are converted to the
+/// unit of the first row, because a column has one unit.
+fn parse_choices(
     object: &JsonObject,
+    style: ChoiceStyle,
     key: &str,
     path: &JsonPath<'_>,
-) -> Result<Vec<(String, f64, Option<String>)>, McrabError> {
+) -> Result<ControlKind, McrabError> {
+    check_unknown_fields(
+        object,
+        &[
+            "variable",
+            "label",
+            "hide_name",
+            "kind",
+            "selected",
+            "columns",
+            key,
+        ],
+        path,
+    )?;
+    let selected = parse_control_index(object, "selected", path)?;
     let list_path = child_path(path, key);
-    let value = require_field(object, key, path)?;
-    let array = value
+    let array = require_field(object, key, path)?
         .as_array()
         .ok_or_else(|| validation(list_path, "expected an array of named rows"))?;
-    if array.is_empty() {
-        return Err(validation(list_path, "expected at least one row"));
+    check_choice_count(array.len(), MAX_CONTROL_ROWS, &list_path)?;
+    let mut columns = Vec::new();
+    if let Some(value) = object.get("columns") {
+        let columns_path = child_path(path, "columns");
+        let array = value
+            .as_array()
+            .ok_or_else(|| validation(columns_path, "expected an array of columns"))?;
+        check_choice_count(array.len(), MAX_CONTROL_COLUMNS, &columns_path)?;
+        for (index, entry) in array.iter().enumerate() {
+            let column_path = index_path(&columns_path, index);
+            let column = expect_object(entry, &column_path)?;
+            check_unknown_fields(column, &["title", "unit"], &column_path)?;
+            columns.push(ChoiceColumn {
+                title: require_string(column, "title", &column_path)?.to_string(),
+                unit: parse_control_optional_unit(column, &column_path)?,
+            });
+        }
     }
-    if array.len() > MAX_CONTROL_ROWS {
-        return Err(validation(
-            list_path,
-            format!(
-                "row count {} exceeds maximum {MAX_CONTROL_ROWS}",
-                array.len()
-            ),
-        ));
-    }
+    let plain = columns.is_empty();
     let mut rows = Vec::with_capacity(array.len());
     for (index, entry) in array.iter().enumerate() {
         let row_path = index_path(&list_path, index);
         let row = expect_object(entry, &row_path)?;
-        check_unknown_fields(row, &["label", "value", "unit"], &row_path)?;
         let label = require_string(row, "label", &row_path)?.to_string();
-        let value = require_f64(row, "value", &row_path)?;
-        let unit = parse_control_optional_unit(row, &row_path)?;
-        rows.push((label, value, unit));
+        let values = if plain {
+            check_unknown_fields(row, &["label", "value", "unit"], &row_path)?;
+            let mut value = require_f64(row, "value", &row_path)?;
+            let unit = parse_control_optional_unit(row, &row_path)?;
+            match columns.first() {
+                None => columns.push(ChoiceColumn {
+                    title: String::new(),
+                    unit,
+                }),
+                Some(column) if column.unit != unit => {
+                    value = crate::convert_control_value(
+                        value,
+                        unit.as_deref(),
+                        column.unit.as_deref(),
+                    )
+                    .map_err(|message| validation(child_path(&row_path, "unit"), message))?;
+                }
+                Some(_) => {}
+            }
+            vec![Some(value)]
+        } else {
+            check_unknown_fields(row, &["label", "values"], &row_path)?;
+            let values_path = child_path(&row_path, "values");
+            require_field(row, "values", &row_path)?
+                .as_array()
+                .ok_or_else(|| validation(values_path, "expected an array of values"))?
+                .iter()
+                .map(|value| match value {
+                    JsonValue::Null => Ok(None),
+                    value => (value.as_f64().map(Some))
+                        .ok_or_else(|| validation(values_path, "expected numbers or null")),
+                })
+                .collect::<Result<_, _>>()?
+        };
+        rows.push(ChoiceRow { label, values });
     }
-    Ok(rows)
+    Ok(ControlKind::Choice {
+        style,
+        columns,
+        rows,
+        selected,
+    })
+}
+
+fn check_choice_count(count: usize, max: usize, path: &JsonPath<'_>) -> Result<(), McrabError> {
+    if (1..=max).contains(&count) {
+        Ok(())
+    } else {
+        Err(validation(
+            path,
+            format!("expected 1 to {max} entries, found {count}"),
+        ))
+    }
 }
 
 fn parse_control_region(
@@ -1250,6 +1352,7 @@ fn parse_control_region(
     let variable = require_string(object, "variable", path)?.to_string();
     let label = require_string(object, "label", path)?.to_string();
     let kind = require_string(object, "kind", path)?;
+    let hide_name = optional_bool(object, "hide_name", path)?.unwrap_or(false);
     match kind {
         "slider" => {
             check_unknown_fields(
@@ -1257,6 +1360,7 @@ fn parse_control_region(
                 &[
                     "variable",
                     "label",
+                    "hide_name",
                     "kind",
                     "min",
                     "max",
@@ -1282,6 +1386,7 @@ fn parse_control_region(
             Ok(ControlRegion {
                 variable,
                 label,
+                hide_name,
                 kind: ControlKind::Slider {
                     min,
                     max,
@@ -1295,59 +1400,91 @@ fn parse_control_region(
         "checkbox" => {
             check_unknown_fields(
                 object,
-                &["variable", "label", "kind", "checked", "as_number"],
+                &[
+                    "variable",
+                    "label",
+                    "hide_name",
+                    "kind",
+                    "checked",
+                    "as_number",
+                    "on",
+                    "off",
+                    "unit",
+                ],
                 path,
             )?;
             let checked = require_bool(object, "checked", path)?;
             let as_number = optional_bool(object, "as_number", path)?.unwrap_or(false);
-            Ok(ControlRegion {
-                variable,
-                label,
-                kind: ControlKind::CheckBox { checked, as_number },
-            })
-        }
-        "combobox" => {
-            check_unknown_fields(
-                object,
-                &["variable", "label", "kind", "selected", "rows"],
-                path,
-            )?;
-            let selected = parse_control_index(object, "selected", path)?;
-            let rows = parse_control_named_rows(object, "rows", path)?
-                .into_iter()
-                .map(|(label, value, unit)| ComboRow { label, value, unit })
-                .collect();
-            Ok(ControlRegion {
-                variable,
-                label,
-                kind: ControlKind::ComboBox { rows, selected },
-            })
-        }
-        "textbox" => {
-            check_unknown_fields(object, &["variable", "label", "kind", "text", "unit"], path)?;
-            let text = require_string(object, "text", path)?.to_string();
+            let on = optional_f64(object, "on", path)?.unwrap_or(1.0);
+            let off = optional_f64(object, "off", path)?.unwrap_or(0.0);
             let unit = parse_control_optional_unit(object, path)?;
             Ok(ControlRegion {
                 variable,
                 label,
-                kind: ControlKind::TextBox { text, unit },
+                hide_name,
+                kind: ControlKind::CheckBox {
+                    checked,
+                    as_number,
+                    on,
+                    off,
+                    unit,
+                },
             })
         }
-        "radiobutton" => {
-            check_unknown_fields(
-                object,
-                &["variable", "label", "kind", "selected", "options"],
-                path,
-            )?;
-            let selected = parse_control_index(object, "selected", path)?;
-            let options = parse_control_named_rows(object, "options", path)?
-                .into_iter()
-                .map(|(label, value, unit)| RadioOption { label, value, unit })
-                .collect();
+        "combobox" | "listbox" | "radiobutton" => {
+            let (style, key) = match kind {
+                "combobox" => (ChoiceStyle::DropDown, "rows"),
+                "listbox" => (ChoiceStyle::List, "rows"),
+                _ => (ChoiceStyle::Radio, "options"),
+            };
             Ok(ControlRegion {
                 variable,
                 label,
-                kind: ControlKind::RadioButton { options, selected },
+                hide_name,
+                kind: parse_choices(object, style, key, path)?,
+            })
+        }
+        "button" => {
+            check_unknown_fields(
+                object,
+                &["variable", "label", "hide_name", "kind", "pressed"],
+                path,
+            )?;
+            Ok(ControlRegion {
+                variable,
+                label,
+                hide_name,
+                kind: ControlKind::Button {
+                    pressed: optional_bool(object, "pressed", path)?.unwrap_or(false),
+                },
+            })
+        }
+        "textbox" => {
+            check_unknown_fields(
+                object,
+                &[
+                    "variable",
+                    "label",
+                    "hide_name",
+                    "kind",
+                    "text",
+                    "as_text",
+                    "unit",
+                ],
+                path,
+            )?;
+            let text = require_string(object, "text", path)?.to_string();
+            let as_text = optional_bool(object, "as_text", path)?.unwrap_or(false);
+            let unit = parse_control_optional_unit(object, path)?;
+            Ok(ControlRegion {
+                variable,
+                label,
+                hide_name,
+                kind: ControlKind::TextBox {
+                    text,
+                    as_text,
+                    unit,
+                },
             })
         }
         other => Err(validation(
@@ -1391,8 +1528,13 @@ fn validate_control_unit(unit: &Option<String>, path: &JsonPath<'_>) -> Result<(
 }
 
 fn validate_control_region(control: &ControlRegion, path: &JsonPath<'_>) -> Result<(), McrabError> {
-    validate_identifier(&control.variable, &child_path(path, "variable"))?;
-    validate_control_label(&control.label, &child_path(path, "label"))?;
+    // A control without a name defines nothing, and the label is optional.
+    if !control.variable.is_empty() {
+        validate_identifier(&control.variable, &child_path(path, "variable"))?;
+    }
+    if !control.label.is_empty() {
+        validate_control_label(&control.label, &child_path(path, "label"))?;
+    }
     match &control.kind {
         ControlKind::Slider {
             min,
@@ -1416,14 +1558,35 @@ fn validate_control_region(control: &ControlRegion, path: &JsonPath<'_>) -> Resu
             }
             validate_control_unit(unit, &child_path(path, "unit"))?;
         }
-        ControlKind::CheckBox { .. } => {}
-        ControlKind::ComboBox { rows, selected } => {
-            if rows.is_empty() || rows.len() > MAX_CONTROL_ROWS {
-                return Err(validation(
-                    child_path(path, "rows"),
-                    format!("expected 1 to {MAX_CONTROL_ROWS} rows"),
-                ));
+        ControlKind::CheckBox { on, off, unit, .. } => {
+            for (key, value) in [("on", on), ("off", off)] {
+                if !value.is_finite() {
+                    return Err(validation(
+                        child_path(path, key),
+                        "expected a finite number",
+                    ));
+                }
             }
+            validate_control_unit(unit, &child_path(path, "unit"))?;
+        }
+        ControlKind::Button { .. } => {}
+        ControlKind::Choice {
+            columns,
+            rows,
+            selected,
+            ..
+        } => {
+            let columns_path = child_path(path, "columns");
+            check_choice_count(columns.len(), MAX_CONTROL_COLUMNS, &columns_path)?;
+            for (index, column) in columns.iter().enumerate() {
+                let column_path = index_path(&columns_path, index);
+                if !column.title.is_empty() {
+                    validate_control_label(&column.title, &child_path(&column_path, "title"))?;
+                }
+                validate_control_unit(&column.unit, &child_path(&column_path, "unit"))?;
+            }
+            let rows_path = child_path(path, "rows");
+            check_choice_count(rows.len(), MAX_CONTROL_ROWS, &rows_path)?;
             if *selected >= rows.len() {
                 return Err(validation(
                     child_path(path, "selected"),
@@ -1431,62 +1594,41 @@ fn validate_control_region(control: &ControlRegion, path: &JsonPath<'_>) -> Resu
                 ));
             }
             for (index, row) in rows.iter().enumerate() {
-                let rows_path = child_path(path, "rows");
                 let row_path = index_path(&rows_path, index);
                 validate_control_label(&row.label, &child_path(&row_path, "label"))?;
-                if !row.value.is_finite() {
+                if row.values.len() != columns.len() {
                     return Err(validation(
-                        child_path(&row_path, "value"),
-                        "expected a finite number",
+                        child_path(&row_path, "values"),
+                        format!("expected {} values", columns.len()),
                     ));
                 }
-                validate_control_unit(&row.unit, &child_path(&row_path, "unit"))?;
+                if row.values.iter().flatten().any(|value| !value.is_finite()) {
+                    return Err(validation(
+                        child_path(&row_path, "values"),
+                        "expected finite numbers",
+                    ));
+                }
             }
         }
-        ControlKind::TextBox { text, unit } => {
+        ControlKind::TextBox {
+            text,
+            as_text,
+            unit,
+        } => {
             if text.len() > MAX_CONTROL_TEXT_LEN {
                 return Err(validation(
                     child_path(path, "text"),
                     format!("text exceeds maximum {MAX_CONTROL_TEXT_LEN} bytes"),
                 ));
             }
-            let trimmed = text.trim();
-            let value: f64 = trimmed.parse().map_err(|_| {
-                validation(child_path(path, "text"), "expected a finite numeric value")
-            })?;
-            if !value.is_finite() {
+            let number = text.trim().parse::<f64>().ok();
+            if !as_text && !number.is_some_and(f64::is_finite) {
                 return Err(validation(
                     child_path(path, "text"),
                     "expected a finite numeric value",
                 ));
             }
             validate_control_unit(unit, &child_path(path, "unit"))?;
-        }
-        ControlKind::RadioButton { options, selected } => {
-            if options.is_empty() || options.len() > MAX_CONTROL_ROWS {
-                return Err(validation(
-                    child_path(path, "options"),
-                    format!("expected 1 to {MAX_CONTROL_ROWS} options"),
-                ));
-            }
-            if *selected >= options.len() {
-                return Err(validation(
-                    child_path(path, "selected"),
-                    "selected option index is out of range",
-                ));
-            }
-            for (index, option) in options.iter().enumerate() {
-                let options_path = child_path(path, "options");
-                let option_path = index_path(&options_path, index);
-                validate_control_label(&option.label, &child_path(&option_path, "label"))?;
-                if !option.value.is_finite() {
-                    return Err(validation(
-                        child_path(&option_path, "value"),
-                        "expected a finite number",
-                    ));
-                }
-                validate_control_unit(&option.unit, &child_path(&option_path, "unit"))?;
-            }
         }
     }
     Ok(())
@@ -1665,12 +1807,22 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
 
     let title = require_string(object, "title", &JsonPath::DOCUMENT)?.to_string();
     let pages = parse_pages(require_field(object, "pages", &JsonPath::DOCUMENT)?)?;
-    let regions = parse_regions(
+    let (regions, region_sizes) = parse_regions(
         require_field(object, "regions", &JsonPath::DOCUMENT)?,
         pages.len(),
     )?;
-    let (settings, calculation, result_format, page_presentation, page_margins) =
-        parse_worksheet_settings(require_field(object, "settings", &JsonPath::DOCUMENT)?)?;
+    let WorksheetSettings {
+        settings,
+        calculation,
+        result_format,
+        page_presentation,
+        page_margins,
+        margins_fitted,
+        text_defaults,
+        text_styles,
+        math_format,
+        spelling,
+    } = parse_worksheet_settings(require_field(object, "settings", &JsonPath::DOCUMENT)?)?;
     let header_footer = match object.get("header_footer") {
         Some(value) => parse_header_footer(value)?,
         None => HeaderFooterSet::default(),
@@ -1682,7 +1834,6 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
     };
 
     let mut next_id = 0u64;
-    let mut region_sizes = std::collections::BTreeMap::new();
     let mut region_pages = std::collections::BTreeMap::new();
     for (index, parsed) in regions.iter().enumerate() {
         let max_next = parsed.id.checked_add(1).ok_or_else(|| {
@@ -1705,9 +1856,6 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
                 "nested region id u64::MAX leaves no representable next id",
             ));
         }
-        if let Some(size) = parsed.size {
-            region_sizes.insert(parsed.id, size);
-        }
         if parsed.page != 0 {
             region_pages.insert(parsed.id, parsed.page);
         }
@@ -1722,6 +1870,11 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
         header_footer,
         page_presentation,
         page_margins,
+        margins_fitted,
+        text_defaults,
+        text_styles,
+        math_format,
+        spelling,
         metadata,
         region_sizes,
         region_pages,
@@ -1789,8 +1942,14 @@ fn max_nested_region_id(kind: &RegionKind) -> Option<u64> {
 struct ParsedRegion {
     id: u64,
     page: usize,
-    size: Option<Size>,
     region: Region,
+}
+
+/// What the regions read so far have in common.
+#[derive(Default)]
+struct SeenRegions {
+    ids: HashSet<u64>,
+    sizes: BTreeMap<u64, Size>,
 }
 
 fn parse_pages(value: &JsonValue) -> Result<Vec<Page>, McrabError> {
@@ -1822,18 +1981,21 @@ fn parse_pages(value: &JsonValue) -> Result<Vec<Page>, McrabError> {
     Ok(pages)
 }
 
-fn parse_worksheet_settings(
-    value: &JsonValue,
-) -> Result<
-    (
-        Settings,
-        CalculationSettings,
-        ResultFormat,
-        PagePresentation,
-        Option<PageMargins>,
-    ),
-    McrabError,
-> {
+/// Everything stored in the `settings` object.
+struct WorksheetSettings {
+    settings: Settings,
+    calculation: CalculationSettings,
+    result_format: ResultFormat,
+    page_presentation: PagePresentation,
+    page_margins: Option<PageMargins>,
+    margins_fitted: bool,
+    text_defaults: TextDefaults,
+    text_styles: TextStyles,
+    math_format: MathFormat,
+    spelling: SpellingSettings,
+}
+
+fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, McrabError> {
     let object = expect_object(value, &JsonPath::Root("settings"))?;
     check_unknown_fields(
         object,
@@ -1845,6 +2007,10 @@ fn parse_worksheet_settings(
             "result_format",
             "page_presentation",
             "page_margins",
+            "text_defaults",
+            "text_styles",
+            "math_format",
+            "spelling",
         ],
         &JsonPath::Root("settings"),
     )?;
@@ -1873,7 +2039,7 @@ fn parse_worksheet_settings(
     };
     let result_format = match object.get("result_format") {
         Some(value) => parse_result_format(value, &JsonPath::Root("settings.result_format"))?,
-        None => ResultFormat::default(),
+        None => ResultFormat::for_new_worksheets(),
     };
     let page_presentation = match object.get("page_presentation") {
         Some(value) => {
@@ -1885,8 +2051,25 @@ fn parse_worksheet_settings(
         .get("page_margins")
         .map(|value| parse_page_margins(value, &JsonPath::Root("settings.page_margins")))
         .transpose()?;
-    Ok((
-        Settings {
+    let (page_margins, margins_fitted) = match page_margins {
+        Some((margins, fitted)) => (Some(margins), fitted),
+        None => (None, false),
+    };
+    let text_defaults = match object.get("text_defaults") {
+        Some(value) => parse_text_defaults(value, &JsonPath::Root("settings.text_defaults"))?,
+        None => TextDefaults::default(),
+    };
+    let text_styles = match object.get("text_styles") {
+        Some(value) => parse_text_styles(value, &JsonPath::Root("settings.text_styles"))?,
+        None => TextStyles::default(),
+    };
+    let math_format = optional_math_format(object, &JsonPath::Root("settings"))?;
+    let spelling = match object.get("spelling") {
+        Some(value) => parse_spelling(value, &JsonPath::Root("settings.spelling"))?,
+        None => SpellingSettings::default(),
+    };
+    Ok(WorksheetSettings {
+        settings: Settings {
             unit_system,
             show_units,
             precision: precision_value as u8,
@@ -1895,12 +2078,179 @@ fn parse_worksheet_settings(
         result_format,
         page_presentation,
         page_margins,
-    ))
+        margins_fitted,
+        text_defaults,
+        text_styles,
+        math_format,
+        spelling,
+    })
 }
 
-fn parse_page_margins(value: &JsonValue, path: &JsonPath<'_>) -> Result<PageMargins, McrabError> {
+fn parse_text_styles(value: &JsonValue, path: &JsonPath<'_>) -> Result<TextStyles, McrabError> {
+    let array = value
+        .as_array()
+        .ok_or_else(|| validation(path, "expected an array of text styles"))?;
+    if array.len() > MAX_TEXT_STYLES {
+        return Err(validation(
+            path,
+            format!("more than {MAX_TEXT_STYLES} text styles"),
+        ));
+    }
+    let mut styles = TextStyles::default();
+    for (index, value) in array.iter().enumerate() {
+        let path = &index_path(path, index);
+        let object = expect_object(value, path)?;
+        check_unknown_fields(object, &["name", "paragraph", "format"], path)?;
+        let name = require_string(object, "name", path)?.to_owned();
+        let paragraph = match object.get("paragraph") {
+            Some(value) => parse_paragraph_style(value, &child_path(path, "paragraph"))?,
+            None => ParagraphStyle::default(),
+        };
+        let format = match object.get("format") {
+            Some(value) => parse_text_run_style(value, &child_path(path, "format"))?,
+            None => TextRunStyle::default(),
+        };
+        let style = TextStyle {
+            id: paragraph.style_name,
+            name,
+            format,
+            alignment: paragraph.alignment,
+            list_kind: paragraph.list_kind,
+            indent_level: paragraph.indent_level,
+        };
+        validate_text_style(&style, &styles, path)?;
+        styles.insert(style);
+    }
+    Ok(styles)
+}
+
+/// Check that `style` can stand beside the `other` styles of a worksheet.
+fn validate_text_style(
+    style: &TextStyle,
+    others: &TextStyles,
+    path: &JsonPath<'_>,
+) -> Result<(), McrabError> {
+    let name = child_path(path, "name");
+    if style.name.trim().is_empty() || style.name.len() > MAX_TEXT_STYLE_NAME_BYTES {
+        return Err(validation(name, "the name is empty or too long"));
+    }
+    if others.is_changed(style.id) {
+        return Err(validation(path, "the text style is there twice"));
+    }
+    if others.is_name_taken(&style.name, Some(style.id)) {
+        return Err(validation(
+            name,
+            format!("two text styles are called {:?}", style.name),
+        ));
+    }
+    if style.format.script != TextScript::Normal {
+        return Err(validation(
+            child_path(path, "format"),
+            "a text style cannot be a subscript or superscript",
+        ));
+    }
+    Ok(())
+}
+
+/// Read the `math_format` of a worksheet or region, if there is one.
+fn optional_math_format(
+    object: &JsonObject,
+    path: &JsonPath<'_>,
+) -> Result<MathFormat, McrabError> {
+    let Some(value) = object.get("math_format") else {
+        return Ok(MathFormat::default());
+    };
+    let path = &child_path(path, "math_format");
     let object = expect_object(value, path)?;
-    check_unknown_fields(object, &["left", "top", "right", "bottom"], path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "font_family",
+            "font_size",
+            "bold",
+            "italic",
+            "underline",
+            "color",
+            "highlight",
+        ],
+        path,
+    )?;
+    let (font_family, font_size) = parse_font(object, path)?;
+    Ok(MathFormat {
+        font_family,
+        font_size,
+        bold: optional_bool(object, "bold", path)?,
+        italic: optional_bool(object, "italic", path)?,
+        underline: optional_bool(object, "underline", path)?,
+        color: optional_hex_color(object, "color", path)?,
+        highlight: optional_hex_color(object, "highlight", path)?,
+    })
+}
+
+fn parse_text_defaults(value: &JsonValue, path: &JsonPath<'_>) -> Result<TextDefaults, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(object, &["style", "background"], path)?;
+    let style = match object.get("style") {
+        Some(value) => parse_text_run_style(value, &child_path(path, "style"))?,
+        None => TextRunStyle::default(),
+    };
+    Ok(TextDefaults {
+        style,
+        background: optional_hex_color(object, "background", path)?,
+    })
+}
+
+fn parse_spelling(value: &JsonValue, path: &JsonPath<'_>) -> Result<SpellingSettings, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(object, &["enabled", "language", "ignored"], path)?;
+    let language = match object.get("language") {
+        Some(_) => Some(require_string(object, "language", path)?.to_owned()),
+        None => None,
+    };
+    let ignored_path = child_path(path, "ignored");
+    let not_words = || validation(ignored_path, "expected a list of words");
+    let ignored = match object.get("ignored") {
+        Some(value) => (value.as_array().ok_or_else(not_words)?.iter())
+            .map(|word| word.as_str().map(str::to_owned).ok_or_else(not_words))
+            .collect::<Result<_, _>>()?,
+        None => Default::default(),
+    };
+    let settings = SpellingSettings {
+        enabled: optional_bool(object, "enabled", path)?.unwrap_or(true),
+        language,
+        ignored,
+    };
+    validate_spelling(&settings, path)?;
+    Ok(settings)
+}
+
+fn validate_spelling(settings: &SpellingSettings, path: &JsonPath<'_>) -> Result<(), McrabError> {
+    if let Some(tag) = &settings.language
+        && !SpellingSettings::is_language_tag(tag)
+    {
+        return Err(validation(
+            child_path(path, "language"),
+            "not a language tag",
+        ));
+    }
+    let words = &settings.ignored;
+    if words.len() > MAX_IGNORED_WORDS || !words.iter().all(|w| SpellingSettings::is_ignorable(w)) {
+        return Err(validation(
+            child_path(path, "ignored"),
+            "too many words, or not a word",
+        ));
+    }
+    Ok(())
+}
+
+/// The margins, and whether the blocks were already fitted into them.
+fn parse_page_margins(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<(PageMargins, bool), McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(object, &["left", "top", "right", "bottom", "fitted"], path)?;
+    let fitted = object.get("fitted").is_some() && require_bool(object, "fitted", path)?;
     let margins = PageMargins {
         left: number_to_f32(
             require_f64(object, "left", path)?,
@@ -1917,7 +2267,7 @@ fn parse_page_margins(value: &JsonValue, path: &JsonPath<'_>) -> Result<PageMarg
         )?,
     };
     validate_page_margins(&margins, path)?;
-    Ok(margins)
+    Ok((margins, fitted))
 }
 
 fn validate_page_margins(margins: &PageMargins, path: &JsonPath<'_>) -> Result<(), McrabError> {
@@ -1938,7 +2288,14 @@ fn parse_page_presentation(
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
-        &["view_mode", "grid_size", "show_page_frame", "show_hf_grid"],
+        &[
+            "view_mode",
+            "grid_size",
+            "show_page_frame",
+            "show_hf_grid",
+            "show_major_grid",
+            "background",
+        ],
         path,
     )?;
     let defaults = PagePresentation::default();
@@ -1972,12 +2329,32 @@ fn parse_page_presentation(
             ));
         }
     };
+    let background = match object.get("background") {
+        None => defaults.background,
+        Some(JsonValue::String(color)) => {
+            Some(PagePresentation::parse_background(color).ok_or_else(|| {
+                validation(
+                    child_path(path, "background"),
+                    format!("invalid color {color:?}"),
+                )
+            })?)
+        }
+        Some(_) => {
+            return Err(validation(
+                child_path(path, "background"),
+                "expected a string",
+            ));
+        }
+    };
     Ok(PagePresentation {
         view_mode,
         grid_size,
         show_page_frame: optional_bool(object, "show_page_frame", path)?
             .unwrap_or(defaults.show_page_frame),
         show_hf_grid: optional_bool(object, "show_hf_grid", path)?.unwrap_or(defaults.show_hf_grid),
+        show_major_grid: optional_bool(object, "show_major_grid", path)?
+            .unwrap_or(defaults.show_major_grid),
+        background,
     })
 }
 
@@ -2464,6 +2841,7 @@ fn parse_calculation_settings(
             "auto_recalculate",
             "strict_singularity_check",
             "exact_boolean",
+            "strings_use_origin",
             "units_in_symbolics",
             "constants_in_symbolics",
             "zero_over_zero",
@@ -2482,6 +2860,8 @@ fn parse_calculation_settings(
             .unwrap_or(defaults.strict_singularity_check),
         exact_boolean: optional_bool(object, "exact_boolean", path)?
             .unwrap_or(defaults.exact_boolean),
+        strings_use_origin: optional_bool(object, "strings_use_origin", path)?
+            .unwrap_or(defaults.strings_use_origin),
         units_in_symbolics: optional_bool(object, "units_in_symbolics", path)?
             .unwrap_or(defaults.units_in_symbolics),
         constants_in_symbolics: optional_bool(object, "constants_in_symbolics", path)?
@@ -2796,16 +3176,21 @@ fn check_region_fields(
         "optimize",
         "display_unit",
         "result_format",
+        "math_format",
+        "tag",
     ];
     const COMMON_NESTED: &[&str] = &[
         "id",
         "position",
+        "size",
         "kind",
         "disable_calc",
         "show_border",
         "optimize",
         "display_unit",
         "result_format",
+        "math_format",
+        "tag",
     ];
     let common = if nested { COMMON_NESTED } else { COMMON_TOP };
     let unknown = object
@@ -2821,7 +3206,10 @@ fn check_region_fields(
     }
 }
 
-fn parse_regions(value: &JsonValue, page_count: usize) -> Result<Vec<ParsedRegion>, McrabError> {
+/// Regions of the file, and explicit sizes by region id.
+type ParsedRegions = (Vec<ParsedRegion>, BTreeMap<u64, Size>);
+
+fn parse_regions(value: &JsonValue, page_count: usize) -> Result<ParsedRegions, McrabError> {
     let array = value
         .as_array()
         .ok_or_else(|| validation("regions", "expected an array of regions"))?;
@@ -2831,31 +3219,40 @@ fn parse_regions(value: &JsonValue, page_count: usize) -> Result<Vec<ParsedRegio
             format!("region count {} exceeds maximum {MAX_REGIONS}", array.len()),
         ));
     }
-    let mut seen_ids = HashSet::with_capacity(array.len());
+    let mut seen = SeenRegions::default();
     let mut total = 0usize;
     let mut regions = Vec::with_capacity(array.len());
     for (index, value) in array.iter().enumerate() {
+        if is_page_break(value) {
+            continue;
+        }
         let path = index_path(&JsonPath::Root("regions"), index);
-        let (region, size, page) =
-            parse_region_object(value, &path, Some(page_count), &mut seen_ids, &mut total, 1)?;
+        let (region, page) =
+            parse_region_object(value, &path, Some(page_count), &mut seen, &mut total, 1)?;
         regions.push(ParsedRegion {
             id: region.id,
             page: page.unwrap_or(0),
-            size,
             region,
         });
     }
-    Ok(regions)
+    Ok((regions, seen.sizes))
+}
+
+/// Page break markers were removed: a new page takes their place. Files that
+/// still have them open without them.
+fn is_page_break(region: &JsonValue) -> bool {
+    matches!(region, JsonValue::Object(object)
+        if matches!(object.get("kind"), Some(JsonValue::String("page_break"))))
 }
 
 fn parse_region_object(
     value: &JsonValue,
     path: &JsonPath<'_>,
     page_count: Option<usize>,
-    seen_ids: &mut HashSet<u64>,
+    seen: &mut SeenRegions,
     total: &mut usize,
     depth: usize,
-) -> Result<(Region, Option<Size>, Option<usize>), McrabError> {
+) -> Result<(Region, Option<usize>), McrabError> {
     if depth > MAX_CONTAINER_DEPTH {
         return Err(validation(
             path,
@@ -2872,7 +3269,7 @@ fn parse_region_object(
             "region id u64::MAX leaves no representable next id",
         ));
     }
-    if !seen_ids.insert(id) {
+    if !seen.ids.insert(id) {
         return Err(validation(id_path, format!("duplicate region id {id}")));
     }
     *total = total
@@ -2885,7 +3282,6 @@ fn parse_region_object(
         ));
     }
     let mut page_out = None;
-    let mut size = None;
     if let Some(page_count) = page_count {
         let page_path = child_path(path, "page");
         let page_u64 = require_u64(object, "page", path)?;
@@ -2901,15 +3297,14 @@ fn parse_region_object(
                 format!("page index {page} out of range for {page_count} page(s)"),
             ));
         }
-        let size_path = child_path(path, "size");
-        size = match object.get("size") {
-            Some(value) => Some(parse_size(value, &size_path)?),
-            None => None,
-        };
         page_out = Some(page);
     }
-    let region = parse_region_body(object, path, id, nested, seen_ids, total, depth)?;
-    Ok((region, size, page_out))
+    if let Some(value) = object.get("size") {
+        let size = parse_size(value, &child_path(path, "size"))?;
+        seen.sizes.insert(id, size);
+    }
+    let region = parse_region_body(object, path, id, nested, seen, total, depth)?;
+    Ok((region, page_out))
 }
 
 fn parse_region_body(
@@ -2917,7 +3312,7 @@ fn parse_region_body(
     path: &JsonPath<'_>,
     id: u64,
     nested: bool,
-    seen_ids: &mut HashSet<u64>,
+    seen: &mut SeenRegions,
     total: &mut usize,
     depth: usize,
 ) -> Result<Region, McrabError> {
@@ -2934,6 +3329,15 @@ fn parse_region_body(
             value,
             &child_path(path, "result_format"),
         )?),
+        None => None,
+    };
+    let math_format = optional_math_format(object, path)?;
+    let tag = match object.get("tag") {
+        Some(_) => {
+            let tag = require_string(object, "tag", path)?;
+            validate_tag(tag, &child_path(path, "tag"))?;
+            Some(tag.to_string())
+        }
         None => None,
     };
     let kind_path = child_path(path, "kind");
@@ -2962,7 +3366,7 @@ fn parse_region_body(
             // Embedded math ids share the worksheet id space with region ids so
             // reading/evaluation order items have unique stable identifiers.
             for embedded in document.embedded_math() {
-                if !seen_ids.insert(embedded.id) {
+                if !seen.ids.insert(embedded.id) {
                     let paragraphs_path = child_path(&rich_text_path, "paragraphs");
                     let paragraph_path = index_path(&paragraphs_path, embedded.paragraph);
                     let inlines_path = child_path(&paragraph_path, "inlines");
@@ -3013,12 +3417,15 @@ fn parse_region_body(
             }
             let mut children = Vec::with_capacity(children_array.len());
             for (index, child_value) in children_array.iter().enumerate() {
+                if is_page_break(child_value) {
+                    continue;
+                }
                 let child_path_value = index_path(&children_path, index);
-                let (child, _, _) = parse_region_object(
+                let (child, _) = parse_region_object(
                     child_value,
                     &child_path_value,
                     None,
-                    seen_ids,
+                    seen,
                     total,
                     depth + 1,
                 )?;
@@ -3044,7 +3451,6 @@ fn parse_region_body(
                 RegionKind::Area(area),
             )
         }
-        "page_break" => (&[][..], RegionKind::PageBreak),
         "image" => {
             let image = parse_image_content_fields(object, path)?;
             validate_image_content(&image, path)?;
@@ -3176,11 +3582,11 @@ fn parse_region_body(
                     )
                 })?;
                 let region_path = child_path(&child_path_value, "region");
-                let (region, _, _) = parse_region_object(
+                let (region, _) = parse_region_object(
                     require_field(child_object, "region", &child_path_value)?,
                     &region_path,
                     None,
-                    seen_ids,
+                    seen,
                     total,
                     depth + 1,
                 )?;
@@ -3194,9 +3600,16 @@ fn parse_region_body(
             let include_path = child_path(path, "path");
             let reference = require_string(object, "path", path)?.to_string();
             validate_include_data(&reference, &include_path)?;
+            let copy = object
+                .get("copy")
+                .map(|copy| parse_include_copy(copy, &child_path(path, "copy")))
+                .transpose()?;
             (
-                &["path"][..],
-                RegionKind::Include(IncludeWorksheet { path: reference }),
+                &["path", "copy"][..],
+                RegionKind::Include(IncludeWorksheet {
+                    path: reference,
+                    copy,
+                }),
             )
         }
         "control" => {
@@ -3247,7 +3660,16 @@ fn parse_region_body(
         optimize,
         display_unit,
         result_format,
+        math_format,
+        tag,
     })
+}
+
+fn validate_tag(tag: &str, path: &JsonPath<'_>) -> Result<(), McrabError> {
+    if tag.trim().is_empty() {
+        return Err(validation(path, "expected a tag"));
+    }
+    crate::links::check_tag(tag).map_err(|error| validation(path, error.to_string()))
 }
 
 fn parse_plot_region(object: &JsonObject, path: &JsonPath<'_>) -> Result<PlotRegion, McrabError> {
@@ -3597,6 +4019,10 @@ fn parse_plot_axis(value: &JsonValue, path: &JsonPath<'_>) -> Result<AxisSpec, M
             "unit",
             "label",
             "axis_style",
+            "show_ticks",
+            "show_tick_values",
+            "tick_format",
+            "tick_decimals",
         ],
         path,
     )?;
@@ -3636,7 +4062,28 @@ fn parse_plot_axis(value: &JsonValue, path: &JsonPath<'_>) -> Result<AxisSpec, M
             ));
         }
     };
+    let tick_format = match object.get("tick_format") {
+        None | Some(JsonValue::Null) => TickFormat::Automatic,
+        Some(JsonValue::String(token)) => TickFormat::from_key(token).ok_or_else(|| {
+            validation(
+                child_path(path, "tick_format"),
+                format!("unknown tick format {token:?}"),
+            )
+        })?,
+        Some(_) => {
+            return Err(validation(
+                child_path(path, "tick_format"),
+                "expected a string",
+            ));
+        }
+    };
+    let tick_decimals = parse_plot_optional_usize(object, "tick_decimals", path)?
+        .map(|decimals| decimals.min(usize::from(MAX_TICK_DECIMALS)) as u8);
     Ok(AxisSpec {
+        show_ticks: parse_plot_bool_field(object, "show_ticks", path, true)?,
+        show_tick_values: parse_plot_bool_field(object, "show_tick_values", path, true)?,
+        tick_format,
+        tick_decimals,
         min: parse_plot_optional_f64(object, "min", path)?,
         max: parse_plot_optional_f64(object, "max", path)?,
         tick_step: parse_plot_optional_f64(object, "tick_step", path)?,
@@ -3686,16 +4133,12 @@ fn parse_plot_line_style(
 ) -> Result<LineStyle, McrabError> {
     match object.get(key) {
         None | Some(JsonValue::Null) => Ok(default),
-        Some(JsonValue::String(token)) => match *token {
-            "solid" => Ok(LineStyle::Solid),
-            "dashed" => Ok(LineStyle::Dashed),
-            "dotted" => Ok(LineStyle::Dotted),
-            "dash_dot" => Ok(LineStyle::DashDot),
-            other => Err(validation(
+        Some(JsonValue::String(token)) => LineStyle::from_key(token).ok_or_else(|| {
+            validation(
                 child_path(path, key),
-                format!("unknown line style {other:?}"),
-            )),
-        },
+                format!("unknown line style {token:?}"),
+            )
+        }),
         Some(_) => Err(validation(child_path(path, key), "expected a string")),
     }
 }
@@ -3720,6 +4163,48 @@ fn parse_plot_traces(value: &JsonValue, path: &JsonPath<'_>) -> Result<Vec<Trace
     Ok(traces)
 }
 
+/// Trace style with this name in a file, and whether its symbol is shown.
+///
+/// The names say if there are symbols, because older files name a symbol for
+/// every trace, also when none is drawn.
+fn trace_style_from_key(key: &str) -> Option<(TraceStyle, bool)> {
+    Some(match key {
+        "lines" => (TraceStyle::Lines, false),
+        "points" | "lines_and_points" => (TraceStyle::Lines, true),
+        "step" => (TraceStyle::Step, false),
+        "step_and_points" => (TraceStyle::Step, true),
+        "stem" => (TraceStyle::Stem, true),
+        // Called "bar" before there were horizontal bars.
+        "bar" => (TraceStyle::Column, false),
+        "column" => (TraceStyle::Column, true),
+        "horizontal_bar" => (TraceStyle::Bar, true),
+        "waterfall" => (TraceStyle::Waterfall, true),
+        "error" => (TraceStyle::Error, true),
+        "box" => (TraceStyle::Box, true),
+        "effects" => (TraceStyle::Effects, true),
+        _ => return None,
+    })
+}
+
+/// Name of the style of a trace in a file.
+fn trace_style_key(trace: &TraceSpec) -> &'static str {
+    let plain = trace.symbol == SymbolKind::None;
+    match trace.style {
+        TraceStyle::Lines if plain => "lines",
+        TraceStyle::Lines if trace.line_style == LineStyle::None => "points",
+        TraceStyle::Lines => "lines_and_points",
+        TraceStyle::Step if plain => "step",
+        TraceStyle::Step => "step_and_points",
+        TraceStyle::Stem => "stem",
+        TraceStyle::Column => "column",
+        TraceStyle::Bar => "horizontal_bar",
+        TraceStyle::Waterfall => "waterfall",
+        TraceStyle::Error => "error",
+        TraceStyle::Box => "box",
+        TraceStyle::Effects => "effects",
+    }
+}
+
 fn parse_plot_trace(value: &JsonValue, path: &JsonPath<'_>) -> Result<TraceSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
@@ -3741,48 +4226,44 @@ fn parse_plot_trace(value: &JsonValue, path: &JsonPath<'_>) -> Result<TraceSpec,
             "y_axis",
             "parameter",
             "domain",
+            "points",
         ],
         path,
     )?;
-    let style = match object.get("style") {
-        None | Some(JsonValue::Null) => TraceStyle::Lines,
-        Some(JsonValue::String(token)) => match *token {
-            "lines" => TraceStyle::Lines,
-            "points" => TraceStyle::Points,
-            "lines_and_points" => TraceStyle::LinesAndPoints,
-            "stem" => TraceStyle::Stem,
-            "bar" => TraceStyle::Bar,
-            "step" => TraceStyle::Step,
-            other => {
-                return Err(validation(
-                    child_path(path, "style"),
-                    format!("unknown trace style {other:?}"),
-                ));
-            }
-        },
+    let style_token = match object.get("style") {
+        None | Some(JsonValue::Null) => "lines",
+        Some(JsonValue::String(token)) => token,
         Some(_) => {
             return Err(validation(child_path(path, "style"), "expected a string"));
         }
     };
+    let Some((style, shows_symbol)) = trace_style_from_key(style_token) else {
+        return Err(validation(
+            child_path(path, "style"),
+            format!("unknown trace style {style_token:?}"),
+        ));
+    };
     let symbol = match object.get("symbol") {
         None | Some(JsonValue::Null) => SymbolKind::Circle,
-        Some(JsonValue::String(token)) => match *token {
-            "circle" => SymbolKind::Circle,
-            "square" => SymbolKind::Square,
-            "diamond" => SymbolKind::Diamond,
-            "cross" => SymbolKind::Cross,
-            "plus" => SymbolKind::Plus,
-            "triangle" => SymbolKind::Triangle,
-            other => {
-                return Err(validation(
-                    child_path(path, "symbol"),
-                    format!("unknown trace symbol {other:?}"),
-                ));
-            }
-        },
+        Some(JsonValue::String(token)) => SymbolKind::from_key(token).ok_or_else(|| {
+            validation(
+                child_path(path, "symbol"),
+                format!("unknown trace symbol {token:?}"),
+            )
+        })?,
         Some(_) => {
             return Err(validation(child_path(path, "symbol"), "expected a string"));
         }
+    };
+    let symbol = if shows_symbol {
+        symbol
+    } else {
+        SymbolKind::None
+    };
+    let line_style = if style_token == "points" {
+        LineStyle::None
+    } else {
+        parse_plot_line_style(object, "line_style", path, LineStyle::Solid)?
     };
     let color = match object.get("color") {
         None | Some(JsonValue::Null) => Color::BLUE,
@@ -3801,7 +4282,7 @@ fn parse_plot_trace(value: &JsonValue, path: &JsonPath<'_>) -> Result<TraceSpec,
         r_expr: parse_plot_optional_string(object, "r_expr", path)?,
         theta_expr: parse_plot_optional_string(object, "theta_expr", path)?,
         style,
-        line_style: parse_plot_line_style(object, "line_style", path, LineStyle::Solid)?,
+        line_style,
         thickness: parse_plot_optional_f64(object, "thickness", path)?.unwrap_or(1.0),
         symbol,
         symbol_size: parse_plot_optional_f64(object, "symbol_size", path)?.unwrap_or(3.0),
@@ -3811,6 +4292,7 @@ fn parse_plot_trace(value: &JsonValue, path: &JsonPath<'_>) -> Result<TraceSpec,
         parameter: parse_plot_optional_string(object, "parameter", path)?,
         domain,
         data_expr: parse_plot_optional_string(object, "data_expr", path)?,
+        points: parse_plot_optional_usize(object, "points", path)?,
     })
 }
 
@@ -3960,10 +4442,11 @@ fn parse_plot_background(
 ) -> Result<BackgroundSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(object, &["color"], path)?;
-    let defaults = BackgroundSpec::default();
     let color = match object.get("color") {
-        None | Some(JsonValue::Null) => defaults.color,
-        Some(value) => parse_plot_color(value, &child_path(path, "color"))?,
+        None | Some(JsonValue::Null) => None,
+        // White was the only background before plots took the color of the page.
+        Some(value) => Some(parse_plot_color(value, &child_path(path, "color"))?)
+            .filter(|color| *color != Color::WHITE),
     };
     Ok(BackgroundSpec { color })
 }
@@ -4461,6 +4944,23 @@ fn validate_hex_color(color: &str, path: &JsonPath<'_>) -> Result<(), McrabError
     }
 }
 
+/// Read the color stored under `key`, if there is one.
+fn optional_hex_color(
+    object: &JsonObject,
+    key: &str,
+    path: &JsonPath<'_>,
+) -> Result<Option<String>, McrabError> {
+    let Some(value) = object.get(key) else {
+        return Ok(None);
+    };
+    let path = child_path(path, key);
+    let color = value
+        .as_str()
+        .ok_or_else(|| validation(path, "expected a string"))?;
+    validate_hex_color(color, &path)?;
+    Ok(Some(color.to_string()))
+}
+
 fn validate_percent_escapes(url: &str, path: &JsonPath<'_>) -> Result<(), McrabError> {
     let bytes = url.as_bytes();
     let mut index = 0;
@@ -4595,6 +5095,9 @@ fn validate_rich_text_document(
     document: &RichTextDocument,
     path: &JsonPath<'_>,
 ) -> Result<(), McrabError> {
+    if let Some(background) = &document.background {
+        validate_hex_color(background, &child_path(path, "background"))?;
+    }
     let paragraphs_path = child_path(path, "paragraphs");
     if document.paragraphs.len() > MAX_RICH_TEXT_PARAGRAPHS {
         return Err(validation(
@@ -4699,7 +5202,7 @@ fn parse_rich_text_document(
     path: &JsonPath<'_>,
 ) -> Result<RichTextDocument, McrabError> {
     let object = expect_object(value, path)?;
-    check_unknown_fields(object, &["paragraphs"], path)?;
+    check_unknown_fields(object, &["background", "paragraphs"], path)?;
     let paragraphs_path = child_path(path, "paragraphs");
     let paragraphs_array = require_field(object, "paragraphs", path)?
         .as_array()
@@ -4725,7 +5228,10 @@ fn parse_rich_text_document(
             &mut state,
         )?);
     }
-    Ok(RichTextDocument { paragraphs })
+    Ok(RichTextDocument {
+        paragraphs,
+        background: optional_hex_color(object, "background", path)?,
+    })
 }
 
 fn parse_paragraph(
@@ -4944,26 +5450,11 @@ fn parse_text_run(value: &JsonValue, path: &JsonPath<'_>) -> Result<TextRun, Mcr
     Ok(TextRun { text, style })
 }
 
-fn parse_text_run_style(
-    value: &JsonValue,
+/// Read the optional `font_family` and `font_size` fields.
+fn parse_font(
+    object: &JsonObject,
     path: &JsonPath<'_>,
-) -> Result<TextRunStyle, McrabError> {
-    let object = expect_object(value, path)?;
-    check_unknown_fields(
-        object,
-        &[
-            "font_family",
-            "font_size",
-            "bold",
-            "italic",
-            "underline",
-            "strikethrough",
-            "script",
-            "color",
-            "highlight",
-        ],
-        path,
-    )?;
+) -> Result<(Option<String>, Option<f32>), McrabError> {
     let font_family = match object.get("font_family") {
         None => None,
         Some(JsonValue::String(family)) => {
@@ -4990,6 +5481,30 @@ fn parse_text_run_style(
             )?)
         }
     };
+    Ok((font_family, font_size))
+}
+
+fn parse_text_run_style(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<TextRunStyle, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(
+        object,
+        &[
+            "font_family",
+            "font_size",
+            "bold",
+            "italic",
+            "underline",
+            "strikethrough",
+            "script",
+            "color",
+            "highlight",
+        ],
+        path,
+    )?;
+    let (font_family, font_size) = parse_font(object, path)?;
     let bold = optional_bool(object, "bold", path)?.unwrap_or(false);
     let italic = optional_bool(object, "italic", path)?.unwrap_or(false);
     let underline = optional_bool(object, "underline", path)?.unwrap_or(false);
@@ -5038,6 +5553,57 @@ fn parse_text_run_style(
     })
 }
 
+fn parse_include_copy(value: &JsonValue, path: &JsonPath<'_>) -> Result<IncludeCopy, McrabError> {
+    let list = |key: &str| {
+        let object = expect_object(value, path)?;
+        require_field(object, key, path)?
+            .as_array()
+            .ok_or_else(|| validation(child_path(path, key), "expected an array"))
+    };
+    check_unknown_fields(expect_object(value, path)?, &["definitions", "files"], path)?;
+    let definitions_path = child_path(path, "definitions");
+    let definitions = list("definitions")?;
+    if definitions.len() > MAX_REGIONS {
+        return Err(validation(definitions_path, "too many definitions"));
+    }
+    let definitions = definitions
+        .iter()
+        .enumerate()
+        .map(|(index, value)| parse_statement(value, &index_path(&definitions_path, index)))
+        .collect::<Result<_, _>>()?;
+    let files_path = child_path(path, "files");
+    let files = list("files")?
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let path = index_path(&files_path, index);
+            let object = expect_object(value, &path)?;
+            check_unknown_fields(object, &["path", "hash"], &path)?;
+            let hash = require_string(object, "hash", &path)?;
+            Ok(IncludedFile {
+                path: require_string(object, "path", &path)?.to_string(),
+                hash: u64::from_str_radix(hash, 16)
+                    .map_err(|_| validation(child_path(&path, "hash"), "expected a hash"))?,
+            })
+        })
+        .collect::<Result<Vec<_>, McrabError>>()?;
+    let copy = IncludeCopy { definitions, files };
+    validate_include_copy(&copy, path)?;
+    Ok(copy)
+}
+
+fn validate_include_copy(copy: &IncludeCopy, path: &JsonPath<'_>) -> Result<(), McrabError> {
+    let files_path = child_path(path, "files");
+    if copy.definitions.len() > MAX_REGIONS || copy.files.len() > MAX_REGIONS {
+        return Err(validation(files_path, "the copy is too large"));
+    }
+    for (index, file) in copy.files.iter().enumerate() {
+        let path = index_path(&files_path, index);
+        validate_include_data(&file.path, &child_path(&path, "path"))?;
+    }
+    Ok(())
+}
+
 fn parse_statement(value: &JsonValue, path: &JsonPath<'_>) -> Result<Statement, McrabError> {
     let object = expect_object(value, path)?;
     let kind_path = child_path(path, "kind");
@@ -5058,6 +5624,23 @@ fn parse_statement(value: &JsonValue, path: &JsonPath<'_>) -> Result<Statement, 
                 name: name.to_string(),
                 expr,
             })
+        }
+        "define_elements" => {
+            check_unknown_fields(object, &["kind", "target", "expr"], path)?;
+            let target_path = child_path(path, "target");
+            let target = parse_expr(require_field(object, "target", path)?, &target_path, 1)?;
+            if target.element_target().is_none() {
+                return Err(validation(
+                    target_path,
+                    "expected elements or a column of a named array",
+                ));
+            }
+            let expr = parse_expr(
+                require_field(object, "expr", path)?,
+                &child_path(path, "expr"),
+                1,
+            )?;
+            Ok(Statement::DefineElements { target, expr })
         }
         "global_define" => {
             check_unknown_fields(object, &["kind", "name", "expr"], path)?;
@@ -5169,6 +5752,24 @@ fn parse_statement(value: &JsonValue, path: &JsonPath<'_>) -> Result<Statement, 
                 ));
             }
             Ok(base.with_symbolic(symbolic, numeric.then_some(NumericEval { unit })))
+        }
+        "shown_definition" => {
+            check_unknown_fields(object, &["kind", "base", "unit"], path)?;
+            let base_path = child_path(path, "base");
+            let base = parse_statement(require_field(object, "base", path)?, &base_path)?;
+            if !matches!(
+                base,
+                Statement::Define { .. }
+                    | Statement::GlobalDefine { .. }
+                    | Statement::DefineElements { .. }
+            ) {
+                return Err(validation(base_path, "expected a definition of a variable"));
+            }
+            let unit = object
+                .get("unit")
+                .map(|unit| parse_expr(unit, &child_path(path, "unit"), 1))
+                .transpose()?;
+            Ok(base.with_shown_value(NumericEval { unit }))
         }
         other => Err(unsupported_feature(
             kind_path,
@@ -6276,17 +6877,13 @@ fn validate_worksheet(worksheet: &Worksheet) -> Result<(), McrabError> {
                 ),
             ));
         }
-        if let Some(size) = worksheet.region_sizes.get(&region.id) {
-            validate_positive_f32(
-                size.width,
-                &child_path(&child_path(&path, "size"), "width"),
-                None,
-            )?;
-            validate_positive_f32(
-                size.height,
-                &child_path(&child_path(&path, "size"), "height"),
-                None,
-            )?;
+        for id in region.ids() {
+            let Some(size) = worksheet.region_sizes.get(&id) else {
+                continue;
+            };
+            let size_path = child_path(&path, "size");
+            validate_positive_f32(size.width, &child_path(&size_path, "width"), None)?;
+            validate_positive_f32(size.height, &child_path(&size_path, "height"), None)?;
         }
         validate_region_model(region, &path, &mut seen, &mut total, 1)?;
     }
@@ -6350,7 +6947,7 @@ fn validate_region_model(
         )?;
     }
     match &region.kind {
-        RegionKind::Math(_) | RegionKind::Text(_) | RegionKind::PageBreak => {}
+        RegionKind::Math(_) | RegionKind::Text(_) => {}
         RegionKind::RichText(document) => {
             let rich_text_path = child_path(path, "rich_text");
             validate_rich_text_document(document, &rich_text_path)?;
@@ -6401,6 +6998,9 @@ fn validate_region_model(
         }
         RegionKind::Include(include) => {
             validate_include_data(&include.path, &child_path(path, "path"))?;
+            if let Some(copy) = &include.copy {
+                validate_include_copy(copy, &child_path(path, "copy"))?;
+            }
         }
         RegionKind::Control(control) => {
             validate_control_region(control, &child_path(path, "control"))?;
@@ -6479,6 +7079,8 @@ fn validate_metadata_value(
 
 struct CanonicalWriter {
     out: String,
+    /// Explicit sizes by region id.
+    sizes: BTreeMap<u64, Size>,
 }
 
 impl CanonicalWriter {
@@ -6574,11 +7176,9 @@ impl CanonicalWriter {
                     self.out.push_str(",\n");
                 }
                 let page = worksheet.region_pages.get(&region.id).copied().unwrap_or(0);
-                let size = worksheet.region_sizes.get(&region.id).copied();
                 self.write_region(
                     region,
                     Some(page),
-                    size,
                     2,
                     3,
                     &index_path(&JsonPath::Root("regions"), index),
@@ -6622,7 +7222,7 @@ impl CanonicalWriter {
                 &JsonPath::Root("settings.calculation"),
             )?;
         }
-        if worksheet.result_format != ResultFormat::default() {
+        if worksheet.result_format != ResultFormat::for_new_worksheets() {
             self.out.push_str(",\n");
             self.push_indent(2);
             self.out.push_str("\"result_format\": ");
@@ -6667,10 +7267,28 @@ impl CanonicalWriter {
                 self.out.push_str(": ");
                 self.push_f32(value, &JsonPath::Root("settings.page_margins"))?;
             }
+            if worksheet.margins_fitted {
+                self.out.push_str(",\n");
+                self.push_indent(3);
+                self.out.push_str("\"fitted\": true");
+            }
             self.out.push('\n');
             self.push_indent(2);
             self.out.push('}');
         }
+        if !worksheet.text_defaults.is_default() {
+            self.out.push_str(",\n");
+            self.push_indent(2);
+            self.out.push_str("\"text_defaults\": ");
+            self.write_text_defaults(
+                &worksheet.text_defaults,
+                2,
+                &JsonPath::Root("settings.text_defaults"),
+            )?;
+        }
+        self.write_text_styles(&worksheet.text_styles)?;
+        self.write_math_format(&worksheet.math_format, 2, &JsonPath::Root("settings"))?;
+        self.write_spelling(&worksheet.spelling)?;
         self.out.push('\n');
         self.push_indent(1);
         self.out.push('}');
@@ -6695,6 +7313,182 @@ impl CanonicalWriter {
             self.write_metadata_value(&metadata, 1, 2, &JsonPath::Root("metadata"))?;
         }
         self.out.push_str("\n}");
+        Ok(())
+    }
+
+    /// Add a `math_format` field to the object at `path` unless it is empty.
+    fn write_math_format(
+        &mut self,
+        format: &MathFormat,
+        indent: usize,
+        path: &JsonPath<'_>,
+    ) -> Result<(), McrabError> {
+        if format.is_default() {
+            return Ok(());
+        }
+        let path = &child_path(path, "math_format");
+        let field_indent = indent + 1;
+        self.out.push_str(",\n");
+        self.push_indent(indent);
+        self.out.push_str("\"math_format\": {\n");
+        let mut first = true;
+        if let Some(family) = &format.font_family {
+            let path = child_path(path, "font_family");
+            validate_font_family(family, &path)?;
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"font_family\": ");
+            self.push_json_string(family, &path)?;
+        }
+        if let Some(size) = format.font_size {
+            let path = child_path(path, "font_size");
+            validate_positive_f32(size, &path, Some(MAX_FONT_SIZE_PT))?;
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"font_size\": ");
+            self.push_f32(size, &path)?;
+        }
+        for (key, value) in [
+            ("bold", format.bold),
+            ("italic", format.italic),
+            ("underline", format.underline),
+        ] {
+            if let Some(value) = value {
+                self.separate_field(&mut first, field_indent);
+                self.push_json_string(key, path)?;
+                self.out.push_str(": ");
+                self.push_bool(value);
+            }
+        }
+        for (key, value) in [("color", &format.color), ("highlight", &format.highlight)] {
+            if let Some(color) = value {
+                let path = child_path(path, key);
+                validate_hex_color(color, &path)?;
+                self.separate_field(&mut first, field_indent);
+                self.push_json_string(key, &path)?;
+                self.out.push_str(": ");
+                self.push_json_string(color, &path)?;
+            }
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_text_defaults(
+        &mut self,
+        defaults: &TextDefaults,
+        indent: usize,
+        path: &JsonPath<'_>,
+    ) -> Result<(), McrabError> {
+        let field_indent = indent + 1;
+        self.out.push_str("{\n");
+        let mut first = true;
+        if !defaults.style.is_default() {
+            let style_path = child_path(path, "style");
+            validate_text_run_style(&defaults.style, &style_path)?;
+            self.push_indent(field_indent);
+            self.out.push_str("\"style\": ");
+            self.write_text_run_style(&defaults.style, field_indent, 4, &style_path)?;
+            first = false;
+        }
+        if let Some(background) = &defaults.background {
+            let background_path = child_path(path, "background");
+            validate_hex_color(background, &background_path)?;
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"background\": ");
+            self.push_json_string(background, &background_path)?;
+        }
+        self.out.push('\n');
+        self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_spelling(&mut self, settings: &SpellingSettings) -> Result<(), McrabError> {
+        if *settings == SpellingSettings::default() {
+            return Ok(());
+        }
+        let path = &JsonPath::Root("settings.spelling");
+        validate_spelling(settings, path)?;
+        self.out.push_str(",\n");
+        self.push_indent(2);
+        self.out.push_str("\"spelling\": {\n");
+        self.push_indent(3);
+        self.out.push_str("\"enabled\": ");
+        self.push_bool(settings.enabled);
+        if let Some(language) = &settings.language {
+            self.out.push_str(",\n");
+            self.push_indent(3);
+            self.out.push_str("\"language\": ");
+            self.push_json_string(language, path)?;
+        }
+        if !settings.ignored.is_empty() {
+            self.out.push_str(",\n");
+            self.push_indent(3);
+            self.out.push_str("\"ignored\": [");
+            for (index, word) in settings.ignored.iter().enumerate() {
+                if index > 0 {
+                    self.out.push_str(", ");
+                }
+                self.push_json_string(word, path)?;
+            }
+            self.out.push(']');
+        }
+        self.out.push('\n');
+        self.push_indent(2);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_text_styles(&mut self, styles: &TextStyles) -> Result<(), McrabError> {
+        if styles.own().is_empty() {
+            return Ok(());
+        }
+        let root = &JsonPath::Root("settings.text_styles");
+        if styles.own().len() > MAX_TEXT_STYLES {
+            return Err(validation(root, "too many text styles"));
+        }
+        self.out.push_str(",\n");
+        self.push_indent(2);
+        self.out.push_str("\"text_styles\": [");
+        let mut before = TextStyles::default();
+        for (index, style) in styles.own().iter().enumerate() {
+            let path = &index_path(root, index);
+            validate_text_style(style, &before, path)?;
+            before.insert(style.clone());
+            self.out.push_str(if index == 0 { "\n" } else { ",\n" });
+            self.push_indent(3);
+            self.out.push_str("{\n");
+            self.push_indent(4);
+            self.out.push_str("\"name\": ");
+            self.push_json_string(&style.name, &child_path(path, "name"))?;
+            let paragraph = ParagraphStyle {
+                alignment: style.alignment,
+                list_kind: style.list_kind,
+                indent_level: style.indent_level,
+                style_name: style.id,
+            };
+            if !paragraph.is_default() {
+                self.out.push_str(",\n");
+                self.push_indent(4);
+                self.out.push_str("\"paragraph\": ");
+                self.write_paragraph_style(&paragraph, 4, 5, &child_path(path, "paragraph"))?;
+            }
+            if !style.format.is_default() {
+                let path = &child_path(path, "format");
+                validate_text_run_style(&style.format, path)?;
+                self.out.push_str(",\n");
+                self.push_indent(4);
+                self.out.push_str("\"format\": ");
+                self.write_text_run_style(&style.format, 4, 5, path)?;
+            }
+            self.out.push('\n');
+            self.push_indent(3);
+            self.out.push('}');
+        }
+        self.out.push('\n');
+        self.push_indent(2);
+        self.out.push(']');
         Ok(())
     }
 
@@ -6729,6 +7523,17 @@ impl CanonicalWriter {
         self.push_indent(field_indent);
         self.out.push_str("\"show_hf_grid\": ");
         self.push_bool(presentation.show_hf_grid);
+        if !presentation.show_major_grid {
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"show_major_grid\": false");
+        }
+        if let Some(color) = presentation.background_html() {
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"background\": ");
+            self.push_json_string(&color, &child_path(path, "background"))?;
+        }
         self.out.push('\n');
         self.push_indent(indent);
         self.out.push('}');
@@ -6982,20 +7787,18 @@ impl CanonicalWriter {
         &mut self,
         region: &Region,
         page: Option<usize>,
-        size: Option<Size>,
         indent: usize,
         json_depth: usize,
         path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(indent);
-        self.write_region_object(region, page, size, indent, json_depth, path)
+        self.write_region_object(region, page, indent, json_depth, path)
     }
 
     fn write_region_object(
         &mut self,
         region: &Region,
         page: Option<usize>,
-        size: Option<Size>,
         indent: usize,
         json_depth: usize,
         path: &JsonPath<'_>,
@@ -7022,7 +7825,7 @@ impl CanonicalWriter {
             field_indent,
             path,
         )?;
-        if let Some(size) = size {
+        if let Some(size) = self.sizes.get(&region.id).copied() {
             self.out.push_str(",\n");
             self.write_number_pair(
                 "size",
@@ -7044,6 +7847,14 @@ impl CanonicalWriter {
             self.out.push_str(",\n");
             self.push_indent(field_indent);
             self.out.push_str("\"show_border\": true");
+        }
+        if let Some(tag) = &region.tag {
+            let tag_path = child_path(path, "tag");
+            validate_tag(tag, &tag_path)?;
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"tag\": ");
+            self.push_json_string(tag, &tag_path)?;
         }
         if region.optimize {
             self.out.push_str(",\n");
@@ -7067,6 +7878,7 @@ impl CanonicalWriter {
                 &child_path(path, "result_format"),
             )?;
         }
+        self.write_math_format(&region.math_format, field_indent, path)?;
         self.out.push_str(",\n");
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": ");
@@ -7133,7 +7945,6 @@ impl CanonicalWriter {
                         self.write_region(
                             child,
                             None,
-                            None,
                             field_indent + 1,
                             json_depth + 2,
                             &index_path(&children_path, index),
@@ -7144,9 +7955,6 @@ impl CanonicalWriter {
                     self.out.push(']');
                 }
                 self.out.push('\n');
-            }
-            RegionKind::PageBreak => {
-                self.out.push_str("\"page_break\"\n");
             }
             RegionKind::Image(image) => {
                 self.out.push_str("\"image\",\n");
@@ -7246,7 +8054,6 @@ impl CanonicalWriter {
                         self.write_region_object(
                             &child.region,
                             None,
-                            None,
                             entry_field_indent,
                             json_depth + 3,
                             &region_path,
@@ -7265,6 +8072,10 @@ impl CanonicalWriter {
                 self.push_indent(field_indent);
                 self.out.push_str("\"path\": ");
                 self.push_json_string(&include.path, &child_path(path, "path"))?;
+                if let Some(copy) = &include.copy {
+                    self.out.push_str(",\n");
+                    self.write_include_copy(copy, field_indent, json_depth, path)?;
+                }
                 self.out.push('\n');
             }
             RegionKind::Control(control) => {
@@ -7300,6 +8111,12 @@ impl CanonicalWriter {
         check_json_depth(json_depth, path)?;
         let field_indent = indent + 1;
         self.out.push_str("{\n");
+        if let Some(background) = &document.background {
+            self.push_indent(field_indent);
+            self.out.push_str("\"background\": ");
+            self.push_json_string(background, &child_path(path, "background"))?;
+            self.out.push_str(",\n");
+        }
         self.push_indent(field_indent);
         self.out.push_str("\"paragraphs\": ");
         let paragraphs_path = child_path(path, "paragraphs");
@@ -7402,7 +8219,7 @@ impl CanonicalWriter {
         if style.style_name != NamedTextStyle::Normal {
             self.separate_field(&mut first, field_indent);
             self.out.push_str("\"style_name\": ");
-            self.push_json_string(style.style_name.as_str(), &child_path(path, "style_name"))?;
+            self.push_json_string(&style.style_name.token(), &child_path(path, "style_name"))?;
         }
         self.out.push('\n');
         self.push_indent(indent);
@@ -7721,6 +8538,10 @@ impl CanonicalWriter {
         self.separate_field(&mut first, field_indent);
         self.out.push_str("\"label\": ");
         self.push_json_string(&control.label, &child_path(path, "label"))?;
+        if control.hide_name {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"hide_name\": true");
+        }
         self.separate_field(&mut first, field_indent);
         self.out.push_str("\"kind\": ");
         self.push_json_string(control.control_kind_name(), &child_path(path, "kind"))?;
@@ -7751,82 +8572,134 @@ impl CanonicalWriter {
                     self.push_json_string(unit, &child_path(path, "unit"))?;
                 }
             }
-            ControlKind::CheckBox { checked, as_number } => {
+            ControlKind::CheckBox {
+                checked,
+                as_number,
+                on,
+                off,
+                unit,
+            } => {
                 self.separate_field(&mut first, field_indent);
                 self.out.push_str("\"checked\": ");
                 self.push_bool(*checked);
                 self.separate_field(&mut first, field_indent);
                 self.out.push_str("\"as_number\": ");
                 self.push_bool(*as_number);
-            }
-            ControlKind::ComboBox { rows, selected } => {
-                self.separate_field(&mut first, field_indent);
-                self.out.push_str("\"selected\": ");
-                self.out.push_str(&selected.to_string());
-                self.separate_field(&mut first, field_indent);
-                self.out.push_str("\"rows\": ");
-                let rows_path = child_path(path, "rows");
-                if rows.is_empty() {
-                    self.out.push_str("[]");
-                } else {
-                    self.out.push_str("[\n");
-                    for (index, row) in rows.iter().enumerate() {
-                        if index > 0 {
-                            self.out.push_str(",\n");
-                        }
-                        let row_path = index_path(&rows_path, index);
-                        self.push_indent(field_indent + 1);
-                        self.write_control_named_row(
-                            &row.label,
-                            row.value,
-                            row.unit.as_deref(),
-                            field_indent + 1,
-                            &row_path,
-                        )?;
+                for (key, number, usual) in [("on", *on, 1.0), ("off", *off, 0.0)] {
+                    if number != usual {
+                        self.separate_field(&mut first, field_indent);
+                        self.push_json_string(key, &child_path(path, key))?;
+                        self.out.push_str(": ");
+                        self.push_f64(number, &child_path(path, key))?;
                     }
-                    self.out.push('\n');
-                    self.push_indent(field_indent);
-                    self.out.push(']');
                 }
-            }
-            ControlKind::TextBox { text, unit } => {
-                self.separate_field(&mut first, field_indent);
-                self.out.push_str("\"text\": ");
-                self.push_json_string(text, &child_path(path, "text"))?;
                 if let Some(unit) = unit {
                     self.separate_field(&mut first, field_indent);
                     self.out.push_str("\"unit\": ");
                     self.push_json_string(unit, &child_path(path, "unit"))?;
                 }
             }
-            ControlKind::RadioButton { options, selected } => {
+            ControlKind::Button { pressed } => {
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"pressed\": ");
+                self.push_bool(*pressed);
+            }
+            ControlKind::Choice {
+                style,
+                columns,
+                rows,
+                selected,
+            } => {
                 self.separate_field(&mut first, field_indent);
                 self.out.push_str("\"selected\": ");
                 self.out.push_str(&selected.to_string());
-                self.separate_field(&mut first, field_indent);
-                self.out.push_str("\"options\": ");
-                let options_path = child_path(path, "options");
-                if options.is_empty() {
-                    self.out.push_str("[]");
-                } else {
-                    self.out.push_str("[\n");
-                    for (index, option) in options.iter().enumerate() {
+                // One plain column has the short form: a value beside each label.
+                let plain = matches!(columns.as_slice(), [column] if column.title.is_empty())
+                    && rows.iter().all(|row| matches!(row.values[..], [Some(_)]));
+                if !plain {
+                    self.separate_field(&mut first, field_indent);
+                    self.out.push_str("\"columns\": [\n");
+                    let columns_path = child_path(path, "columns");
+                    for (index, column) in columns.iter().enumerate() {
                         if index > 0 {
                             self.out.push_str(",\n");
                         }
-                        let option_path = index_path(&options_path, index);
+                        let column_path = index_path(&columns_path, index);
                         self.push_indent(field_indent + 1);
-                        self.write_control_named_row(
-                            &option.label,
-                            option.value,
-                            option.unit.as_deref(),
-                            field_indent + 1,
-                            &option_path,
-                        )?;
+                        self.out.push_str("{ \"title\": ");
+                        self.push_json_string(&column.title, &child_path(&column_path, "title"))?;
+                        if let Some(unit) = &column.unit {
+                            self.out.push_str(", \"unit\": ");
+                            self.push_json_string(unit, &child_path(&column_path, "unit"))?;
+                        }
+                        self.out.push_str(" }");
                     }
                     self.out.push('\n');
                     self.push_indent(field_indent);
                     self.out.push(']');
+                }
+                let key = match style {
+                    ChoiceStyle::Radio => "options",
+                    ChoiceStyle::DropDown | ChoiceStyle::List => "rows",
+                };
+                self.separate_field(&mut first, field_indent);
+                self.push_json_string(key, &child_path(path, key))?;
+                self.out.push_str(": [\n");
+                let rows_path = child_path(path, key);
+                for (index, row) in rows.iter().enumerate() {
+                    if index > 0 {
+                        self.out.push_str(",\n");
+                    }
+                    let row_path = index_path(&rows_path, index);
+                    self.push_indent(field_indent + 1);
+                    if let ([column], [Some(value)], true) =
+                        (columns.as_slice(), row.values.as_slice(), plain)
+                    {
+                        self.write_control_named_row(
+                            &row.label,
+                            *value,
+                            column.unit.as_deref(),
+                            field_indent + 1,
+                            &row_path,
+                        )?;
+                        continue;
+                    }
+                    self.out.push_str("{ \"label\": ");
+                    self.push_json_string(&row.label, &child_path(&row_path, "label"))?;
+                    self.out.push_str(", \"values\": [");
+                    for (index, value) in row.values.iter().enumerate() {
+                        if index > 0 {
+                            self.out.push_str(", ");
+                        }
+                        match value {
+                            Some(value) => {
+                                self.push_f64(*value, &child_path(&row_path, "values"))?
+                            }
+                            None => self.out.push_str("null"),
+                        }
+                    }
+                    self.out.push_str("] }");
+                }
+                self.out.push('\n');
+                self.push_indent(field_indent);
+                self.out.push(']');
+            }
+            ControlKind::TextBox {
+                text,
+                as_text,
+                unit,
+            } => {
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"text\": ");
+                self.push_json_string(text, &child_path(path, "text"))?;
+                if *as_text {
+                    self.separate_field(&mut first, field_indent);
+                    self.out.push_str("\"as_text\": true");
+                }
+                if let Some(unit) = unit {
+                    self.separate_field(&mut first, field_indent);
+                    self.out.push_str("\"unit\": ");
+                    self.push_json_string(unit, &child_path(path, "unit"))?;
                 }
             }
         }
@@ -8010,12 +8883,7 @@ impl CanonicalWriter {
             &mut grid_first,
             grid_indent,
             "line_style",
-            match region.plot.gridlines.line_style {
-                LineStyle::Solid => "solid",
-                LineStyle::Dashed => "dashed",
-                LineStyle::Dotted => "dotted",
-                LineStyle::DashDot => "dash_dot",
-            },
+            region.plot.gridlines.line_style.key(),
             &child_path(&gridlines_path, "line_style"),
         )?;
         self.out.push('\n');
@@ -8026,13 +8894,20 @@ impl CanonicalWriter {
         self.separate_field(&mut first, indent);
         self.out.push_str("\"background\": {\n");
         let mut background_first = true;
-        self.write_plot_color_field(
-            &mut background_first,
-            indent + 1,
-            "color",
-            region.plot.background.color,
-            &child_path(&background_path, "color"),
-        )?;
+        let color_path = child_path(&background_path, "color");
+        if let Some(color) = region.plot.background.color {
+            self.write_plot_color_field(
+                &mut background_first,
+                indent + 1,
+                "color",
+                color,
+                &color_path,
+            )?;
+        } else {
+            self.separate_field(&mut background_first, indent + 1);
+            self.push_json_string("color", &color_path)?;
+            self.out.push_str(": null");
+        }
         self.out.push('\n');
         self.push_indent(indent);
         self.out.push('}');
@@ -8155,12 +9030,7 @@ impl CanonicalWriter {
             &mut field_first,
             field_indent,
             "line_style",
-            match contour.line_style {
-                LineStyle::Solid => "solid",
-                LineStyle::Dashed => "dashed",
-                LineStyle::Dotted => "dotted",
-                LineStyle::DashDot => "dash_dot",
-            },
+            contour.line_style.key(),
             &child_path(path, "line_style"),
         )?;
         self.write_plot_f64_field(
@@ -8392,6 +9262,33 @@ impl CanonicalWriter {
             },
             &child_path(path, "axis_style"),
         )?;
+        for (key, shown) in [
+            ("show_ticks", axis.show_ticks),
+            ("show_tick_values", axis.show_tick_values),
+        ] {
+            if !shown {
+                let path = child_path(path, key);
+                self.write_plot_bool_field(&mut first, field_indent, key, false, &path)?;
+            }
+        }
+        if axis.tick_format != TickFormat::Automatic {
+            self.write_plot_string_field(
+                &mut first,
+                field_indent,
+                "tick_format",
+                axis.tick_format.key(),
+                &child_path(path, "tick_format"),
+            )?;
+        }
+        if let Some(decimals) = axis.tick_decimals {
+            self.write_plot_usize_field(
+                &mut first,
+                field_indent,
+                "tick_decimals",
+                usize::from(decimals),
+                &child_path(path, "tick_decimals"),
+            )?;
+        }
         self.out.push('\n');
         self.push_indent(indent);
         self.out.push('}');
@@ -8480,26 +9377,14 @@ impl CanonicalWriter {
             &mut first,
             field_indent,
             "style",
-            match trace.style {
-                TraceStyle::Lines => "lines",
-                TraceStyle::Points => "points",
-                TraceStyle::LinesAndPoints => "lines_and_points",
-                TraceStyle::Stem => "stem",
-                TraceStyle::Bar => "bar",
-                TraceStyle::Step => "step",
-            },
+            trace_style_key(trace),
             &child_path(path, "style"),
         )?;
         self.write_plot_string_field(
             &mut first,
             field_indent,
             "line_style",
-            match trace.line_style {
-                LineStyle::Solid => "solid",
-                LineStyle::Dashed => "dashed",
-                LineStyle::Dotted => "dotted",
-                LineStyle::DashDot => "dash_dot",
-            },
+            trace.line_style.key(),
             &child_path(path, "line_style"),
         )?;
         self.write_plot_f64_field(
@@ -8513,14 +9398,7 @@ impl CanonicalWriter {
             &mut first,
             field_indent,
             "symbol",
-            match trace.symbol {
-                SymbolKind::Circle => "circle",
-                SymbolKind::Square => "square",
-                SymbolKind::Diamond => "diamond",
-                SymbolKind::Cross => "cross",
-                SymbolKind::Plus => "plus",
-                SymbolKind::Triangle => "triangle",
-            },
+            trace.symbol.key(),
             &child_path(path, "symbol"),
         )?;
         self.write_plot_f64_field(
@@ -8558,6 +9436,15 @@ impl CanonicalWriter {
             trace.parameter.as_deref(),
             &child_path(path, "parameter"),
         )?;
+        if let Some(points) = trace.points {
+            self.write_plot_usize_field(
+                &mut first,
+                field_indent,
+                "points",
+                points,
+                &child_path(path, "points"),
+            )?;
+        }
         let domain_path = child_path(path, "domain");
         self.separate_field(&mut first, field_indent);
         self.out.push_str("\"domain\": ");
@@ -8669,12 +9556,7 @@ impl CanonicalWriter {
             &mut first,
             field_indent,
             "line_style",
-            match marker.line_style {
-                LineStyle::Solid => "solid",
-                LineStyle::Dashed => "dashed",
-                LineStyle::Dotted => "dotted",
-                LineStyle::DashDot => "dash_dot",
-            },
+            marker.line_style.key(),
             &child_path(path, "line_style"),
         )?;
         self.write_plot_f64_field(
@@ -8752,6 +9634,47 @@ impl CanonicalWriter {
         self.separate_field(&mut first, field_indent);
         self.out.push_str("\"preserve_aspect_ratio\": ");
         self.push_bool(image.preserve_aspect_ratio);
+        Ok(())
+    }
+
+    fn write_include_copy(
+        &mut self,
+        copy: &IncludeCopy,
+        indent: usize,
+        json_depth: usize,
+        path: &JsonPath<'_>,
+    ) -> Result<(), McrabError> {
+        let path = child_path(path, "copy");
+        self.push_indent(indent);
+        self.out.push_str("\"copy\": {\n");
+        self.push_indent(indent + 2);
+        self.out.push_str("\"files\": [\n");
+        let files_path = child_path(&path, "files");
+        for (index, file) in copy.files.iter().enumerate() {
+            self.push_indent(indent + 4);
+            self.out.push_str("{ \"path\": ");
+            self.push_json_string(&file.path, &index_path(&files_path, index))?;
+            self.out
+                .push_str(&format!(", \"hash\": \"{:016x}\" }}", file.hash));
+            let last = index + 1 == copy.files.len();
+            self.out.push_str(if last { "\n" } else { ",\n" });
+        }
+        self.push_indent(indent + 2);
+        self.out.push_str("],\n");
+        self.push_indent(indent + 2);
+        self.out.push_str("\"definitions\": [\n");
+        let definitions_path = child_path(&path, "definitions");
+        for (index, statement) in copy.definitions.iter().enumerate() {
+            self.push_indent(indent + 4);
+            let path = index_path(&definitions_path, index);
+            self.write_statement(statement, indent + 4, json_depth + 3, &path)?;
+            let last = index + 1 == copy.definitions.len();
+            self.out.push_str(if last { "\n" } else { ",\n" });
+        }
+        self.push_indent(indent + 2);
+        self.out.push_str("]\n");
+        self.push_indent(indent);
+        self.out.push('}');
         Ok(())
     }
 
@@ -8835,6 +9758,31 @@ impl CanonicalWriter {
             Statement::Evaluate(expr) => {
                 self.push_indent(field_indent);
                 self.out.push_str("\"kind\": \"evaluate\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"expr\": ");
+                self.write_expr(
+                    expr,
+                    field_indent,
+                    json_depth + 1,
+                    1,
+                    &child_path(path, "expr"),
+                )?;
+                self.out.push('\n');
+            }
+            Statement::DefineElements { target, expr } => {
+                let target_path = child_path(path, "target");
+                if target.element_target().is_none() {
+                    return Err(validation(
+                        target_path,
+                        "expected elements or a column of a named array",
+                    ));
+                }
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"define_elements\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"target\": ");
+                self.write_expr(target, field_indent, json_depth + 1, 1, &target_path)?;
+                self.out.push_str(",\n");
                 self.push_indent(field_indent);
                 self.out.push_str("\"expr\": ");
                 self.write_expr(
@@ -8933,6 +9881,31 @@ impl CanonicalWriter {
                             &child_path(path, "unit"),
                         )?;
                     }
+                }
+                self.out.push('\n');
+            }
+            Statement::ShownDefinition { base, numeric } => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"shown_definition\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"base\": ");
+                self.write_statement(
+                    base,
+                    field_indent,
+                    json_depth + 1,
+                    &child_path(path, "base"),
+                )?;
+                if let Some(unit) = &numeric.unit {
+                    self.out.push_str(",\n");
+                    self.push_indent(field_indent);
+                    self.out.push_str("\"unit\": ");
+                    self.write_expr(
+                        unit,
+                        field_indent,
+                        json_depth + 1,
+                        1,
+                        &child_path(path, "unit"),
+                    )?;
                 }
                 self.out.push('\n');
             }
@@ -10658,6 +11631,11 @@ impl CanonicalWriter {
         self.push_indent(field_indent);
         self.out.push_str("\"exact_boolean\": ");
         self.push_bool(settings.exact_boolean);
+        if settings.strings_use_origin {
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"strings_use_origin\": true");
+        }
         self.out.push_str(",\n");
         self.push_indent(field_indent);
         self.out.push_str("\"units_in_symbolics\": ");
@@ -11153,13 +12131,14 @@ mod tests {
 
     #[test]
     fn control_regions_round_trip_canonically_without_changing_version_zero() {
-        use crate::{ComboRow, ControlKind, ControlRegion, RadioOption, SliderOrientation};
+        use crate::{ChoiceStyle, ControlKind, ControlRegion, SliderOrientation};
         let mut worksheet = Worksheet::new("Controls round trip");
         worksheet.add(
             Position { x: 72.0, y: 72.0 },
             RegionKind::Control(ControlRegion {
                 variable: "load".into(),
                 label: "Load".into(),
+                hide_name: false,
                 kind: ControlKind::Slider {
                     min: 0.0,
                     max: 100.0,
@@ -11175,9 +12154,13 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "enabled".into(),
                 label: "Enabled".into(),
+                hide_name: false,
                 kind: ControlKind::CheckBox {
                     checked: true,
                     as_number: false,
+                    on: 1.0,
+                    off: 0.0,
+                    unit: None,
                 },
             }),
         );
@@ -11186,13 +12169,13 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "profile".into(),
                 label: "Beam profile".into(),
-                kind: ControlKind::ComboBox {
-                    rows: vec![
-                        ComboRow::new("IPE 100", 10.3, Some("cm^2")),
-                        ComboRow::new("IPE 300", 53.8, Some("cm^2")),
-                    ],
-                    selected: 1,
-                },
+                hide_name: false,
+                kind: ControlKind::choice(
+                    ChoiceStyle::DropDown,
+                    Some("cm^2"),
+                    &[("IPE 100", 10.3), ("IPE 300", 53.8)],
+                    1,
+                ),
             }),
         );
         worksheet.add(
@@ -11200,8 +12183,10 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "factor".into(),
                 label: "Factor".into(),
+                hide_name: false,
                 kind: ControlKind::TextBox {
                     text: "2.5".into(),
+                    as_text: false,
                     unit: None,
                 },
             }),
@@ -11211,13 +12196,13 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "material".into(),
                 label: "Material".into(),
-                kind: ControlKind::RadioButton {
-                    options: vec![
-                        RadioOption::new("Steel", 235.0, Some("MPa")),
-                        RadioOption::new("Titanium", 880.0, Some("MPa")),
-                    ],
-                    selected: 0,
-                },
+                hide_name: false,
+                kind: ControlKind::choice(
+                    ChoiceStyle::Radio,
+                    Some("MPa"),
+                    &[("Steel", 235.0), ("Titanium", 880.0)],
+                    0,
+                ),
             }),
         );
         let bytes = to_mcrab_bytes(&worksheet).unwrap();
@@ -11237,6 +12222,7 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "bad".into(),
                 label: "Bad".into(),
+                hide_name: false,
                 kind: ControlKind::Slider {
                     min: 0.0,
                     max: 1.0,
@@ -11254,8 +12240,135 @@ mod tests {
     }
 
     #[test]
+    fn control_settings_survive_saving_and_plain_ones_stay_out_of_the_file() {
+        use crate::{ControlKind, ControlRegion};
+        let control = |variable: &str, hide_name, kind| {
+            RegionKind::Control(ControlRegion {
+                variable: variable.into(),
+                label: String::new(),
+                hide_name,
+                kind,
+            })
+        };
+        let check = |on, off, unit: Option<&str>| ControlKind::CheckBox {
+            checked: true,
+            as_number: true,
+            on,
+            off,
+            unit: unit.map(str::to_string),
+        };
+        let field = |text: &str, as_text| ControlKind::TextBox {
+            text: text.into(),
+            as_text,
+            unit: None,
+        };
+        let mut plain = Worksheet::new("Plain");
+        plain.add(
+            Position::default(),
+            control("", false, check(1.0, 0.0, None)),
+        );
+        plain.add(Position::default(), control("n", false, field("2", false)));
+        let text = to_mcrab_string(&plain).unwrap();
+        for key in ["hide_name", "\"on\"", "\"off\"", "as_text"] {
+            assert!(!text.contains(key), "{key} in {text}");
+        }
+        assert_eq!(from_mcrab_str(&text).unwrap(), plain);
+
+        let mut worksheet = Worksheet::new("Settings");
+        worksheet.add(
+            Position::default(),
+            control("w", true, check(1.5, 0.5, Some("kN"))),
+        );
+        worksheet.add(
+            Position::default(),
+            control("t", false, field("any \"text\"", true)),
+        );
+        let text = to_mcrab_string(&worksheet).unwrap();
+        assert_eq!(from_mcrab_str(&text).unwrap(), worksheet);
+        assert!(from_mcrab_str(&text.replace("\"as_text\": true", "\"as_text\": false")).is_err());
+    }
+
+    #[test]
+    fn tables_of_choices_survive_saving_and_short_ones_keep_their_form() {
+        use crate::{ChoiceColumn, ChoiceRow, ChoiceStyle, ControlKind, ControlRegion};
+        let control = |kind| {
+            RegionKind::Control(ControlRegion {
+                variable: "beam".into(),
+                label: String::new(),
+                hide_name: false,
+                kind,
+            })
+        };
+        let column = |title: &str, unit: Option<&str>| ChoiceColumn {
+            title: title.into(),
+            unit: unit.map(str::to_string),
+        };
+        let row = |label: &str, values: &[Option<f64>]| ChoiceRow {
+            label: label.into(),
+            values: values.to_vec(),
+        };
+        let mut worksheet = Worksheet::new("Choices");
+        worksheet.add(
+            Position::default(),
+            control(ControlKind::Choice {
+                style: ChoiceStyle::List,
+                columns: vec![column("A", Some("cm^2")), column("W", None)],
+                rows: vec![
+                    row("IPE 100", &[Some(10.3), Some(34.2)]),
+                    row("IPE 200", &[Some(28.5), None]),
+                ],
+                selected: 1,
+            }),
+        );
+        worksheet.add(
+            Position::default(),
+            control(ControlKind::Choice {
+                style: ChoiceStyle::DropDown,
+                columns: vec![column("", None)],
+                rows: vec![row("only text", &[None])],
+                selected: 0,
+            }),
+        );
+        worksheet.add(
+            Position::default(),
+            control(ControlKind::Button { pressed: true }),
+        );
+        let text = to_mcrab_string(&worksheet).unwrap();
+        let read = from_mcrab_str(&text).unwrap();
+        assert_eq!(read, worksheet);
+        assert_eq!(to_mcrab_string(&read).unwrap(), text);
+
+        // Rows with units of their own share the unit of the first one.
+        let mut mixed = Worksheet::new("Mixed units");
+        let rows = [("short", 5.0), ("long", 2.0)];
+        mixed.add(
+            Position::default(),
+            control(ControlKind::choice(
+                ChoiceStyle::Radio,
+                Some("mm"),
+                &rows,
+                0,
+            )),
+        );
+        let text = to_mcrab_string(&mixed).unwrap();
+        assert!(!text.contains("columns"));
+        let (start, end) = text.split_at(text.rfind("\"mm\"").unwrap());
+        let of = |unit: &str| format!("{start}{}", end.replacen("mm", unit, 1));
+        let read = from_mcrab_str(&of("m")).unwrap();
+        let RegionKind::Control(ControlRegion {
+            kind: ControlKind::Choice { rows, .. },
+            ..
+        }) = &read.regions()[0].kind
+        else {
+            panic!("choices expected");
+        };
+        assert!((rows[1].values[0].unwrap() - 2000.0).abs() < 1e-9);
+        assert!(from_mcrab_str(&of("kg")).is_err());
+    }
+
+    #[test]
     fn control_schema_rejects_invalid_payloads_strictly() {
-        use crate::{ComboRow, ControlKind, ControlRegion, SliderOrientation};
+        use crate::{ChoiceStyle, ControlKind, ControlRegion, SliderOrientation};
 
         let mut worksheet = Worksheet::new("Strict controls");
         worksheet.add(
@@ -11263,6 +12376,7 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "load".into(),
                 label: "Load".into(),
+                hide_name: false,
                 kind: ControlKind::Slider {
                     min: 0.0,
                     max: 100.0,
@@ -11278,13 +12392,13 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "profile".into(),
                 label: "Profile".into(),
-                kind: ControlKind::ComboBox {
-                    rows: vec![
-                        ComboRow::new("IPE 100", 10.3, Some("cm^2")),
-                        ComboRow::new("IPE 300", 53.8, Some("cm^2")),
-                    ],
-                    selected: 1,
-                },
+                hide_name: false,
+                kind: ControlKind::choice(
+                    ChoiceStyle::DropDown,
+                    Some("cm^2"),
+                    &[("IPE 100", 10.3), ("IPE 300", 53.8)],
+                    1,
+                ),
             }),
         );
         let text = to_mcrab_string(&worksheet).unwrap();
@@ -11338,8 +12452,10 @@ mod tests {
             RegionKind::Control(ControlRegion {
                 variable: "factor".into(),
                 label: "Factor".into(),
+                hide_name: false,
                 kind: ControlKind::TextBox {
                     text: "2.5".into(),
+                    as_text: false,
                     unit: None,
                 },
             }),
@@ -11366,6 +12482,8 @@ mod tests {
                 optimize: false,
                 display_unit: None,
                 result_format: None,
+                math_format: MathFormat::default(),
+                tag: None,
             });
         }
         let error = to_mcrab_string(&worksheet).unwrap_err();

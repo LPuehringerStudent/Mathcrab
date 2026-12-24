@@ -10,7 +10,16 @@ use super::fitting::least_squares;
 use super::util::{real_integer, wrong_arity};
 use super::{complex_scalar, real_scalar, roll_index};
 
+mod channels;
 mod fft;
+mod filters;
+mod resampling;
+mod spectra;
+mod time_frequency;
+mod transforms;
+mod wavelets;
+
+pub(crate) use spectra::pink_noise;
 
 type ArrayShape = Option<(usize, usize)>;
 type ComplexArray = (ArrayShape, Vec<C64>);
@@ -50,6 +59,10 @@ impl C64 {
         )
     }
 
+    fn over(self, other: Self) -> Self {
+        self.mul(other.conj()).scale(1.0 / other.abs2())
+    }
+
     fn scale(self, factor: f64) -> Self {
         Self::new(self.re * factor, self.im * factor)
     }
@@ -83,6 +96,9 @@ pub(crate) fn dispatch(
         "gaussian" => builtin_window(args, WindowKind::Gaussian),
         "convol" => builtin_convol(args),
         "deconvol" => builtin_deconvol(args),
+        "convolve" => builtin_filter(args, Filter::Convolution),
+        "crosscorr" | "correlate" => builtin_filter(args, Filter::Correlation),
+        "deconvolve" => builtin_deconvolve(args),
         "movavg" => builtin_movavg(args),
         "detrend" => builtin_detrend(args),
         "hilbert" => builtin_hilbert(args),
@@ -90,7 +106,14 @@ pub(crate) fn dispatch(
         "snr" => builtin_snr(args),
         "coherence" => builtin_coherence(args),
         "cspectrum" => builtin_cspectrum(args),
-        _ => return None,
+        _ => {
+            return transforms::dispatch(name, args)
+                .or_else(|| filters::dispatch(name, args))
+                .or_else(|| resampling::dispatch(name, args))
+                .or_else(|| spectra::dispatch(name, args))
+                .or_else(|| time_frequency::dispatch(name, args))
+                .or_else(|| wavelets::dispatch(name, args));
+        }
     })
 }
 
@@ -618,6 +641,217 @@ fn builtin_convol(args: &[Value]) -> Result<Value, ValueError> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Filter {
+    Convolution,
+    Correlation,
+}
+
+/// What lies outside the array a kernel is moved over.
+#[derive(Clone, Copy, PartialEq)]
+enum Boundary {
+    Zero,
+    Periodic,
+    Reflected,
+    Edge,
+}
+
+impl Boundary {
+    fn from_value(value: Option<&Value>) -> Result<Self, ValueError> {
+        match value.map_or(Ok(0), real_integer)? {
+            0 => Ok(Self::Zero),
+            1 => Ok(Self::Periodic),
+            2 => Ok(Self::Reflected),
+            3 => Ok(Self::Edge),
+            _ => Err(ValueError::InvalidArgument(
+                "valid values are 0, 1, 2, or 3".into(),
+            )),
+        }
+    }
+
+    /// The position in an array of `len` elements that stands for `index`.
+    fn position(self, index: i64, len: usize) -> Option<usize> {
+        let last = len as i64 - 1;
+        let position = match self {
+            Self::Zero if !(0..=last).contains(&index) => return None,
+            Self::Zero => index,
+            Self::Periodic => index.rem_euclid(last + 1),
+            Self::Reflected => {
+                let place = index.rem_euclid(2 * (last + 1));
+                place.min(2 * last + 1 - place)
+            }
+            Self::Edge => index.clamp(0, last),
+        };
+        usize::try_from(position).ok()
+    }
+}
+
+/// A vector or matrix as rows, columns and elements.
+fn parse_table(value: &Value) -> Result<(usize, usize, Vec<C64>), ValueError> {
+    let (shape, data) = parse_complex_array(value, false)?;
+    if data.is_empty() {
+        return Err(ValueError::InvalidArgument(
+            "input array must not be empty".into(),
+        ));
+    }
+    let (rows, cols) = shape.unwrap_or((data.len(), 1));
+    Ok((rows, cols, data))
+}
+
+/// The one-based element of the kernel that starts on the first element of
+/// the signal, as row and column.
+fn initial_overlap(
+    value: Option<&Value>,
+    rows: usize,
+    cols: usize,
+    signal_cols: usize,
+) -> Result<(usize, usize), ValueError> {
+    let (row, col) = match value {
+        None if cols == 1 => (1, 1),
+        None => ((rows - rows / 2) as i64, (cols - cols / 2) as i64),
+        Some(Value::Vector(items)) if items.len() == 2 => {
+            (real_integer(&items[0])?, real_integer(&items[1])?)
+        }
+        Some(value) => {
+            let overlap = real_integer(value)?;
+            (overlap, if signal_cols == 1 { 1 } else { overlap })
+        }
+    };
+    let within = |overlap: i64, len: usize| {
+        usize::try_from(overlap)
+            .ok()
+            .filter(|overlap| (1..=len).contains(overlap))
+            .ok_or_else(|| {
+                ValueError::InvalidArgument(
+                    "initial overlap must be less than the kernel dimensions".into(),
+                )
+            })
+    };
+    Ok((within(row, rows)?, within(col, cols)?))
+}
+
+/// `convolve` and `crosscorr`: a kernel moved over a signal or an image.
+fn builtin_filter(args: &[Value], filter: Filter) -> Result<Value, ValueError> {
+    let name = match filter {
+        Filter::Convolution => "convolve",
+        Filter::Correlation => "crosscorr",
+    };
+    if !(2..=4).contains(&args.len()) {
+        return Err(wrong_arity(name, "2, 3 or 4", args.len()));
+    }
+    let (rows, cols, signal) = parse_table(&args[0])?;
+    let (kernel_rows, kernel_cols, kernel) = parse_table(&args[1])?;
+    let boundary = Boundary::from_value(args.get(2))?;
+    let (row_overlap, col_overlap) = initial_overlap(args.get(3), kernel_rows, kernel_cols, cols)?;
+
+    if boundary == Boundary::Zero && cols == 1 && kernel_cols == 1 {
+        let mut out = full_filter(&signal, &kernel, filter);
+        out.rotate_right(row_overlap - 1);
+        return build_complex_array(None, &out);
+    }
+
+    let shift = |overlap: usize, len: usize| match filter {
+        Filter::Convolution => overlap as i64 - 1,
+        Filter::Correlation => overlap as i64 - len as i64,
+    };
+    let (row_shift, col_shift) = (
+        shift(row_overlap, kernel_rows),
+        shift(col_overlap, kernel_cols),
+    );
+    // The rows and columns of the signal under each element of the kernel.
+    let under = |at: usize, shift: i64, step: usize, len: usize| {
+        let step = step as i64;
+        let index = at as i64 + shift;
+        let index = if filter == Filter::Convolution {
+            index - step
+        } else {
+            index + step
+        };
+        boundary.position(index, len)
+    };
+    let mut out = Vec::with_capacity(signal.len());
+    for row in 0..rows {
+        for col in 0..cols {
+            let mut sum = C64::zero();
+            for kernel_row in 0..kernel_rows {
+                let Some(from_row) = under(row, row_shift, kernel_row, rows) else {
+                    continue;
+                };
+                for kernel_col in 0..kernel_cols {
+                    if let Some(from_col) = under(col, col_shift, kernel_col, cols) {
+                        let weight = kernel[kernel_row * kernel_cols + kernel_col];
+                        sum = sum.add(weight.mul(signal[from_row * cols + from_col]));
+                    }
+                }
+            }
+            out.push(sum);
+        }
+    }
+    let shape = (cols != 1).then_some((rows, cols));
+    build_complex_array(shape, &out)
+}
+
+/// Every position at which the kernel touches the signal. A correlation
+/// starts with the kernel on the first element; the positions before it follow
+/// at the end.
+fn full_filter(signal: &[C64], kernel: &[C64], filter: Filter) -> Vec<C64> {
+    let len = signal.len() + kernel.len() - 1;
+    let mut out = vec![C64::zero(); len];
+    for (i, &value) in signal.iter().enumerate() {
+        for (k, &weight) in kernel.iter().enumerate() {
+            let at = match filter {
+                Filter::Convolution => i + k,
+                Filter::Correlation if i >= k => i - k,
+                Filter::Correlation => len + i - k,
+            };
+            out[at] = out[at].add(value.mul(weight));
+        }
+    }
+    out
+}
+
+/// Undoes `convolve` by dividing the Fourier transforms.
+fn builtin_deconvolve(args: &[Value]) -> Result<Value, ValueError> {
+    let [result, kernel] = args else {
+        return Err(wrong_arity("deconvolve", "2", args.len()));
+    };
+    let (result_rows, result_cols, result) = parse_table(result)?;
+    let (kernel_rows, kernel_cols, kernel) = parse_table(kernel)?;
+    if result_cols != 1 || kernel_cols != 1 {
+        return Err(ValueError::TypeMismatch {
+            expected: "a vector",
+            found: ValueKind::Matrix,
+        });
+    }
+    if result_rows < kernel_rows {
+        return Err(ValueError::InvalidArgument(
+            "deconvolution input vector is too short".into(),
+        ));
+    }
+    let real = result.iter().chain(&kernel).all(|value| value.im == 0.0);
+    let len = result_rows + kernel_rows;
+    let transform = |mut data: Vec<C64>| {
+        data.resize(len, C64::zero());
+        dft_1d(&data, -1.0)
+    };
+    let mut quotient = transform(result)?;
+    for (value, divisor) in quotient.iter_mut().zip(transform(kernel)?) {
+        let size = divisor.abs2();
+        if size > 0.0 {
+            *value = value.mul(divisor.conj()).scale(1.0 / size);
+        }
+    }
+    let mut out = dft_1d(&quotient, 1.0)?;
+    out.truncate(result_rows - kernel_rows + 1);
+    for value in &mut out {
+        *value = value.scale(1.0 / len as f64);
+        if real {
+            value.im = 0.0;
+        }
+    }
+    build_complex_array(None, &out)
+}
+
 fn builtin_deconvol(args: &[Value]) -> Result<Value, ValueError> {
     let (vz_arg, vx_arg) = match args {
         [vz, vx] => (vz, vx),
@@ -881,13 +1115,14 @@ fn parse_win_type(args: &[Value], index: usize) -> Result<usize, ValueError> {
     }
 }
 
+/// Window of `n` samples by its number: 1 rectangular, 2 tapered
+/// rectangular, 3 triangular, 4 Hanning, 5 Hamming, 6 Blackman, 7 Nuttall.
 fn spectral_window(wintype: usize, n: usize) -> Vec<f64> {
     match wintype {
         0 | 1 => vec![1.0; n],
         2 => {
             let mut out = vec![1.0; n];
-            let h = (((n as f64 - 2.0) / 10.0).floor() as usize).max(1);
-            let h = h.min(n / 2);
+            let h = n.saturating_sub(2) / 10;
             for i in 0..=h {
                 let value = 0.5 * (1.0 - (PI * i as f64 / (h + 1) as f64).cos());
                 out[i] = value;
@@ -902,15 +1137,17 @@ fn spectral_window(wintype: usize, n: usize) -> Vec<f64> {
         5 => window_values(WindowKind::Hamming, n, 0.0),
         6 => window_values(WindowKind::Blackman, n, 0.0),
         7 => {
-            let denom = (n - 1) as f64;
-            (0..n)
-                .map(|k| {
-                    let t = k as f64 / denom;
-                    0.363_581_9 - 0.489_177_5 * (2.0 * PI * t).cos()
-                        + 0.136_599_5 * (4.0 * PI * t).cos()
-                        - 0.010_641_1 * (6.0 * PI * t).cos()
-                })
-                .collect()
+            let last = n.saturating_sub(1);
+            let value = |k: usize| {
+                if k == 0 || k == last {
+                    return 0.0;
+                }
+                let t = k as f64 / last as f64;
+                0.363_581_9 - 0.489_177_5 * (2.0 * PI * t).cos()
+                    + 0.136_599_5 * (4.0 * PI * t).cos()
+                    - 0.010_641_1 * (6.0 * PI * t).cos()
+            };
+            (0..n).map(value).collect()
         }
         _ => vec![1.0; n],
     }
@@ -921,7 +1158,6 @@ struct WelchConfig {
     segment_start: Vec<usize>,
     segment_len: usize,
     window: Vec<f64>,
-    window_energy: f64,
 }
 
 fn welch_config(
@@ -976,8 +1212,7 @@ fn welch_config(
     }
     let segment_start: Vec<usize> = (0..n).map(|i| i * step).collect();
     let window = spectral_window(wintype, best_l);
-    let window_energy: f64 = window.iter().map(|w| w * w).sum();
-    if window_energy <= 0.0 {
+    if window.iter().all(|weight| *weight == 0.0) {
         return Err(ValueError::InvalidArgument("window has zero energy".into()));
     }
     Ok(WelchConfig {
@@ -985,7 +1220,6 @@ fn welch_config(
         segment_start,
         segment_len: best_l,
         window,
-        window_energy,
     })
 }
 
@@ -1003,11 +1237,12 @@ fn builtin_pspectrum(args: &[Value]) -> Result<Value, ValueError> {
     }
     let (_, signal) = parse_complex_array(&args[0], false)?;
     let cfg = welch_config(signal.len(), args, 1, 2, 3)?;
-    let mut power = vec![0.0_f64; cfg.segment_len];
+    let len = cfg.segment_len;
+    let mut power = vec![0.0_f64; len];
     for start in &cfg.segment_start {
         let transformed = windowed_dft(&signal, *start, &cfg.window)?;
         for (k, value) in transformed.iter().enumerate() {
-            power[k] += value.abs2() / cfg.window_energy;
+            power[k] += value.abs2() / len as f64;
         }
     }
     let scale = 1.0 / cfg.segments as f64;
@@ -1035,9 +1270,9 @@ fn two_signal_spectra(args: &[Value], name: &str) -> Result<SpectralTriple, Valu
         let fx = windowed_dft(&x, *start, &cfg.window)?;
         let fy = windowed_dft(&y, *start, &cfg.window)?;
         for k in 0..len {
-            pxx[k] += fx[k].abs2() / cfg.window_energy;
-            pyy[k] += fy[k].abs2() / cfg.window_energy;
-            cross[k] = cross[k].add(fx[k].mul(fy[k].conj()).scale(1.0 / cfg.window_energy));
+            pxx[k] += fx[k].abs2() / len as f64;
+            pyy[k] += fy[k].abs2() / len as f64;
+            cross[k] = cross[k].add(fx[k].conj().mul(fy[k]).scale(1.0 / len as f64));
         }
     }
     let scale = 1.0 / cfg.segments as f64;

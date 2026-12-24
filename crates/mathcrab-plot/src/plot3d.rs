@@ -674,7 +674,7 @@ pub fn evaluate_plot3d(
             &x_vals,
             limits,
             None,
-            false,
+            crate::eval::AutoLimits::Padded,
         )?;
         y_axis = resolve_axis(
             "y",
@@ -683,7 +683,7 @@ pub fn evaluate_plot3d(
             &y_vals,
             limits,
             None,
-            false,
+            crate::eval::AutoLimits::Padded,
         )?;
         z_axis = resolve_axis(
             "z",
@@ -692,7 +692,7 @@ pub fn evaluate_plot3d(
             &z_vals,
             limits,
             None,
-            false,
+            crate::eval::AutoLimits::Padded,
         )?;
     } else {
         let mut data_min = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
@@ -712,7 +712,7 @@ pub fn evaluate_plot3d(
             &x_vals,
             limits,
             None,
-            false,
+            crate::eval::AutoLimits::Padded,
         )?;
         y_axis = resolve_axis(
             "y",
@@ -721,7 +721,7 @@ pub fn evaluate_plot3d(
             &y_vals,
             limits,
             None,
-            false,
+            crate::eval::AutoLimits::Padded,
         )?;
         z_axis = resolve_axis(
             "z",
@@ -730,7 +730,7 @@ pub fn evaluate_plot3d(
             &z_vals,
             limits,
             None,
-            false,
+            crate::eval::AutoLimits::Padded,
         )?;
         // Match the 3D reference's 5 default major tick marks.
         tune_3d_ticks(&mut x_axis, 5, limits.max_ticks_per_axis);
@@ -795,7 +795,12 @@ fn tune_3d_ticks(axis: &mut ResolvedAxis, target: usize, max_ticks: usize) {
             .into_iter()
             .map(|value| crate::eval::AxisTick {
                 value,
-                label: crate::ticks::format_tick_with_step(value, step),
+                label: crate::ticks::format_tick_as(
+                    value,
+                    Some(step),
+                    axis.spec.tick_format,
+                    axis.spec.tick_decimals,
+                ),
             })
             .collect();
     }
@@ -851,10 +856,6 @@ fn scalar_parts(value: &Value) -> Result<Option<Scalar3>, PlotError> {
         Value::Error(error) => Err(PlotError::Evaluation {
             context: "3D trace".to_string(),
             message: error.to_string(),
-        }),
-        Value::Undefined => Err(PlotError::Evaluation {
-            context: "3D trace".to_string(),
-            message: "undefined value".to_string(),
         }),
         _ => Ok(None),
     }
@@ -1879,11 +1880,7 @@ pub(crate) fn layout_plot3d(
         ));
     }
     let mut ops = Vec::new();
-    ops.push(PlotDrawOp::Rect {
-        rect: Rect::new(0.0, 0.0, options.width, options.height),
-        fill: Some(plot.background.color),
-        stroke: None,
-    });
+    crate::layout::draw_background(plot, options, &mut ops);
     let label_bounds = Rect::new(
         0.0,
         0.0,
@@ -2322,7 +2319,8 @@ fn draw_box_and_axes(
             }
             let (dir_x, dir_y) = screen_dir(world);
             let tick_end = Point::new(p.point.x + dir_x * 4.5, p.point.y + dir_y * 4.5);
-            if let Some((from, to)) = clip_segment(p.point, tick_end, area)
+            if axis.spec.show_ticks
+                && let Some((from, to)) = clip_segment(p.point, tick_end, area)
                 && ((from.x - to.x).abs() > 1.0e-9 || (from.y - to.y).abs() > 1.0e-9)
             {
                 ops.push(PlotDrawOp::Line {
@@ -2330,6 +2328,9 @@ fn draw_box_and_axes(
                     to,
                     stroke: tick_stroke,
                 });
+            }
+            if !axis.spec.show_tick_values {
+                continue;
             }
             let metrics = measure_text(&tick.label, font_size);
             let anchor = if dir_x > 0.35 {

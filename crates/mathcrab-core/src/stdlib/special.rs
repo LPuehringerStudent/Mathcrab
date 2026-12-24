@@ -7,6 +7,14 @@ use crate::error::ValueError;
 use crate::numeric::Number;
 use crate::value::Value;
 
+use super::complex::C;
+use super::hypergeometric::{fhyper, hypergeometric, mhyper};
+use super::integral_functions::{
+    as_fraction, beta, cosine_integral, double_factorial, elliptic_e, elliptic_f, elliptic_pi,
+    erf_complex, exponential_integral, exponential_integral_of_order, fresnel, is_prime, lambert_w,
+    logarithmic_integral, offset_logarithmic_integral, polygamma, polylogarithm, sine_integral,
+    zeta,
+};
 use super::util::{
     dimensionless_number, nonnegative_integer, one_arg, real_f64, real_number, three_args,
     two_args, wrong_arity,
@@ -28,13 +36,40 @@ const LANCZOS_COEFFS: [f64; 9] = [
 const MAX_POLY_DEGREE: i64 = 100_000;
 
 #[inline(never)]
-pub(crate) fn dispatch(name: &str, args: &[Value]) -> Option<Result<Value, ValueError>> {
+pub(crate) fn dispatch(
+    original: &str,
+    name: &str,
+    args: &[Value],
+) -> Option<Result<Value, ValueError>> {
     Some(match name {
-        "erf" => unary_real_special("erf", args, erf_real),
+        "erf" => match args {
+            [Value::Number(z)] if z.im() != 0.0 => {
+                erf_complex((*z).into()).number().map(Value::Number)
+            }
+            _ => unary_real_special("erf", args, erf_real),
+        },
         "erfc" => unary_real_special("erfc", args, erfc_real),
         "Γ" | "gamma" => builtin_gamma(args),
         "lnΓ" | "lnγ" | "lngamma" => unary_number_special("lnGamma", args, ln_gamma_number),
+        "psi" if args.len() == 2 => builtin_polygamma(args),
         "psi" => unary_number_special("Psi", args, digamma_number),
+        "beta" => {
+            let numbers = numbers("beta", "2", args, 2..=2);
+            numbers.and_then(|z| beta(z[0], z[1]).map(Value::Number))
+        }
+        "fact2" => one_arg("fact2", args)
+            .and_then(real_number)
+            .and_then(double_factorial)
+            .and_then(real_f64),
+        "isprime" => builtin_is_prime(args),
+        "numer" | "denom" => builtin_fraction_part(name, args),
+        "fhyper" => reals::<4>("fhyper", "4", args)
+            .and_then(|[a, b, c, x]| fhyper(a, b, c, x))
+            .and_then(real_f64),
+        "mhyper" => reals::<3>("mhyper", "3", args)
+            .and_then(|[a, b, x]| mhyper(a, b, x))
+            .and_then(real_f64),
+        "hypergeom" => builtin_hypergeom(args),
         "ibeta" => builtin_ibeta(args),
         "igamma" => builtin_igamma(args),
         "leg" => builtin_classical_poly("Leg", args, legendre),
@@ -43,8 +78,162 @@ pub(crate) fn dispatch(name: &str, args: &[Value]) -> Option<Result<Value, Value
         "her" => builtin_classical_poly("Her", args, hermite),
         "lag" => builtin_classical_poly("Lag", args, laguerre),
         "jac" => builtin_jacobi(args),
-        _ => return None,
+        _ => return integral_function(original, name, args),
     })
+}
+
+/// The functions defined by integrals and series of a complex number.
+fn integral_function(
+    original: &str,
+    name: &str,
+    args: &[Value],
+) -> Option<Result<Value, ValueError>> {
+    let one = |shown: &str, operation: fn(C) -> Result<C, ValueError>| {
+        operation(numbers(shown, "1", args, 1..=1)?[0].into())
+    };
+    let result = match name {
+        "ei" if args.len() == 2 => numbers("Ei", "1 or 2", args, 1..=2)
+            .and_then(|z| exponential_integral_of_order(real_order("Ei", z[0])?, z[1].into())),
+        "ei" => one("Ei", exponential_integral),
+        "li" if original.starts_with('L') => one("Li", offset_logarithmic_integral),
+        "li" => one("li", logarithmic_integral),
+        "si" => one("Si", |z| sine_integral(z, false)),
+        "shi" => one("Shi", |z| sine_integral(z, true)),
+        "ci" => one("Ci", |z| cosine_integral(z, false)),
+        "chi" => one("Chi", |z| cosine_integral(z, true)),
+        "fresnelc" => one("FresnelC", |z| fresnel(z, false)),
+        "fresnels" => one("FresnelS", |z| fresnel(z, true)),
+        "zeta" => one("Zeta", zeta),
+        "dilog" => one("dilog", |z| polylogarithm(2, C { re: 1.0, im: 0.0 } - z)),
+        "polylog" => numbers("polylog", "2", args, 2..=2)
+            .and_then(|z| polylogarithm(real_order("polylog", z[0])? as i64, z[1].into())),
+        "lambertw" => numbers("LambertW", "1 or 2", args, 1..=2).and_then(|z| match z[..] {
+            [branch, z] => lambert_w(real_order("LambertW", branch)?, z.into()),
+            _ => lambert_w(0.0, z[0].into()),
+        }),
+        "elliptick" => one("ellipticK", |m| elliptic_f(ONE, m)),
+        "ellipticf" => numbers("ellipticF", "2", args, 2..=2)
+            .and_then(|z| elliptic_f(z[0].into(), z[1].into())),
+        "elliptice" => numbers("ellipticE", "1 or 2", args, 1..=2).and_then(|z| match z[..] {
+            [z, m] => elliptic_e(z.into(), m.into()),
+            _ => elliptic_e(ONE, z[0].into()),
+        }),
+        "ellipticpi" => numbers("ellipticPi", "2 or 3", args, 2..=3).and_then(|z| match z[..] {
+            [z, n, m] => elliptic_pi(z.into(), n.into(), m.into()),
+            _ => elliptic_pi(ONE, z[0].into(), z[1].into()),
+        }),
+        _ => return None,
+    };
+    Some(result.and_then(|value| Ok(Value::Number(value.number()?))))
+}
+
+const ONE: C = C { re: 1.0, im: 0.0 };
+
+/// Dimensionless numbers from the arguments, `count` of them.
+fn numbers(
+    name: &str,
+    expected: &'static str,
+    args: &[Value],
+    count: std::ops::RangeInclusive<usize>,
+) -> Result<Vec<Number>, ValueError> {
+    if !count.contains(&args.len()) {
+        return Err(wrong_arity(name, expected, args.len()));
+    }
+    args.iter().map(dimensionless_number).collect()
+}
+
+fn reals<const N: usize>(
+    name: &str,
+    expected: &'static str,
+    args: &[Value],
+) -> Result<[f64; N], ValueError> {
+    if args.len() != N {
+        return Err(wrong_arity(name, expected, args.len()));
+    }
+    let mut values = [0.0; N];
+    for (value, arg) in values.iter_mut().zip(args) {
+        *value = real_number(arg)?;
+    }
+    Ok(values)
+}
+
+fn real_order(name: &str, order: Number) -> Result<f64, ValueError> {
+    if order.is_real() && order.re().fract() == 0.0 {
+        Ok(order.re())
+    } else {
+        Err(ValueError::InvalidArgument(format!(
+            "the first argument of {name} must be an integer"
+        )))
+    }
+}
+
+fn builtin_polygamma(args: &[Value]) -> Result<Value, ValueError> {
+    let z = numbers("Psi", "1 or 2", args, 1..=2)?;
+    let order = real_order("Psi", z[0])?;
+    if !(0.0..=170.0).contains(&order) {
+        return Err(ValueError::InvalidArgument(
+            "the first argument of Psi must be an integer from 0 to 170".into(),
+        ));
+    }
+    let value = if order == 0.0 {
+        digamma_number(z[1])?
+    } else {
+        polygamma(order as u32, z[1].into())?.number()?
+    };
+    Ok(Value::Number(value))
+}
+
+fn builtin_is_prime(args: &[Value]) -> Result<Value, ValueError> {
+    let x = real_number(one_arg("IsPrime", args)?)?;
+    // Numbers above 2^53 have lost their last digits.
+    if x.fract() != 0.0 || x.abs() > 9_007_199_254_740_992.0 {
+        return Err(ValueError::InvalidArgument(
+            "IsPrime needs an integer of at most 2^53".into(),
+        ));
+    }
+    real_f64(f64::from(u8::from(x > 1.0 && is_prime(x as u64))))
+}
+
+/// `numer(x)` and `denom(x)`: a decimal number that stands for a fraction is
+/// taken apart, any other number is a numerator over 1.
+fn builtin_fraction_part(name: &str, args: &[Value]) -> Result<Value, ValueError> {
+    let z = numbers(name, "1", args, 1..=1)?[0];
+    let (numerator, denominator) = match z {
+        Number::Real(x) => as_fraction(x).unwrap_or((x, 1.0)),
+        Number::Complex(_) => {
+            return Ok(Value::Number(if name == "numer" {
+                z
+            } else {
+                Number::real(1.0)?
+            }));
+        }
+    };
+    real_f64(if name == "numer" {
+        numerator
+    } else {
+        denominator
+    })
+}
+
+fn builtin_hypergeom(args: &[Value]) -> Result<Value, ValueError> {
+    let [upper, lower, x] = args else {
+        return Err(wrong_arity("hypergeom", "3", args.len()));
+    };
+    let list = |value: &Value| -> Result<Vec<C>, ValueError> {
+        let values = match value {
+            Value::Vector(values) => values.iter().collect(),
+            Value::Matrix(matrix) if matrix.cols == 1 || matrix.rows == 1 => {
+                matrix.data.iter().collect()
+            }
+            other => vec![other],
+        };
+        (values.into_iter())
+            .map(|value| Ok(dimensionless_number(value)?.into()))
+            .collect()
+    };
+    let x = dimensionless_number(x)?;
+    let value = hypergeometric(&list(upper)?, &list(lower)?, x.into())?;
+    Ok(Value::Number(value.number()?))
 }
 
 fn unary_real_special(

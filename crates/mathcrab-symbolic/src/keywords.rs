@@ -16,6 +16,7 @@ use crate::numeric::round_significant;
 use crate::poly::{
     Poly, RationalFunction, factor_univariate_dense, uni_div_exact, uni_div_rem, uni_trim,
 };
+use crate::util;
 
 fn normalize(
     expr: SymbolicExpr,
@@ -1286,13 +1287,17 @@ fn combine_node(
         state.changed = true;
     }
     let combined = match state.kind {
-        CombineKind::Ln => combine_ln(&rebuilt, state)?,
+        CombineKind::Ln => combine_logarithms(&rebuilt, BuiltinFunction::Ln, state)?,
+        CombineKind::Log => combine_logarithms(&rebuilt, BuiltinFunction::Log10, state)?,
         CombineKind::Exp => combine_exp(&rebuilt, state)?,
-        CombineKind::Trig => combine_trig(&rebuilt, state)?,
+        CombineKind::Trig => combine_waves(&rebuilt, &TRIGONOMETRIC, state)?,
+        CombineKind::Hyperbolic => combine_waves(&rebuilt, &HYPERBOLIC, state)?,
+        CombineKind::Atan => combine_atan(&rebuilt, state)?,
         CombineKind::All => {
-            let after_ln = combine_ln(&rebuilt, state)?;
-            let after_exp = combine_exp(&after_ln, state)?;
-            combine_trig(&after_exp, state)?
+            let after_ln = combine_logarithms(&rebuilt, BuiltinFunction::Ln, state)?;
+            let after_log = combine_logarithms(&after_ln, BuiltinFunction::Log10, state)?;
+            let after_exp = combine_exp(&after_log, state)?;
+            combine_waves(&after_exp, &TRIGONOMETRIC, state)?
         }
     };
     if combined != rebuilt {
@@ -1303,115 +1308,102 @@ fn combine_node(
     }
 }
 
-fn ln_term(term: &SymbolicExpr) -> Option<(ExactRational, SymbolicExpr)> {
-    match term {
+/// `c*rest*f(x)` as `(c, rest, x)`, with a rational `c` and one call of `f`.
+fn scaled_call(
+    term: &SymbolicExpr,
+    function: BuiltinFunction,
+) -> Option<(ExactRational, SymbolicExpr, SymbolicExpr)> {
+    let argument = |factor: &SymbolicExpr| match factor {
         SymbolicExpr::Call {
-            function: SymbolicFunction::Builtin(BuiltinFunction::Ln),
+            function: SymbolicFunction::Builtin(found),
             args,
-        } if args.len() == 1 => Some((ExactRational::one(), args[0].clone())),
-        SymbolicExpr::Mul(factors) => {
-            let mut coefficient: Option<ExactRational> = None;
-            let mut log_arg: Option<SymbolicExpr> = None;
-            for factor in factors {
-                match factor {
-                    SymbolicExpr::Exact(value) => {
-                        if coefficient.is_some() {
-                            return None;
-                        }
-                        coefficient = Some(*value);
-                    }
-                    SymbolicExpr::Call {
-                        function: SymbolicFunction::Builtin(BuiltinFunction::Ln),
-                        args,
-                    } if args.len() == 1 => {
-                        if log_arg.is_some() {
-                            return None;
-                        }
-                        log_arg = Some(args[0].clone());
-                    }
-                    _ => return None,
-                }
-            }
-            Some((coefficient?, log_arg?))
-        }
+        } if *found == function && args.len() == 1 => Some(args[0].clone()),
         _ => None,
+    };
+    if let Some(argument) = argument(term) {
+        return Some((ExactRational::one(), util::one(), argument));
     }
+    let mut coefficient = ExactRational::one();
+    let mut call = None;
+    let mut rest = Vec::new();
+    for factor in util::flat_factors(term) {
+        match (factor, argument(factor)) {
+            (_, Some(_)) if call.is_some() => return None,
+            (_, Some(found)) => call = Some(found),
+            (SymbolicExpr::Exact(value), None) => coefficient = *value,
+            _ => rest.push(factor.clone()),
+        }
+    }
+    let rest = match rest.len() {
+        0 => util::one(),
+        1 => rest.remove(0),
+        _ => SymbolicExpr::Mul(rest),
+    };
+    Some((coefficient, rest, call?))
 }
 
-fn combine_ln(
+/// `m*ln(x) + n*ln(y) = ln(x^m*y^n)`, also behind a common factor.
+fn combine_logarithms(
     expr: &SymbolicExpr,
+    function: BuiltinFunction,
     state: &mut CombinePassState<'_>,
 ) -> Result<SymbolicExpr, SymbolicError> {
     let SymbolicExpr::Add(terms) = expr else {
         return Ok(expr.clone());
     };
-    let mut log_indices = Vec::new();
-    let mut parsed = Vec::new();
-    for (index, term) in terms.iter().enumerate() {
-        if let Some(pair) = ln_term(term) {
-            log_indices.push(index);
-            parsed.push(pair);
-        }
-    }
-    if parsed.is_empty() {
-        return Ok(expr.clone());
-    }
-    if parsed.len() == 1 && parsed[0].0 == ExactRational::one() {
-        return Ok(expr.clone());
-    }
-    let mut product_factors = Vec::new();
-    for (coefficient, arg) in &parsed {
-        if !state.assumptions.is_positive(arg) {
-            state.new_conditions.push(Condition::Positive(arg.clone()));
-        }
-        let factor = if *coefficient == ExactRational::one() {
-            arg.clone()
-        } else {
-            normalize(
-                SymbolicExpr::Pow {
-                    base: Box::new(arg.clone()),
-                    exponent: Box::new(SymbolicExpr::Exact(*coefficient)),
-                },
-                state.budget,
-                state.cancel,
-            )?
+    let mut groups: Vec<(SymbolicExpr, Vec<(ExactRational, SymbolicExpr)>)> = Vec::new();
+    let mut combined = Vec::new();
+    for term in terms {
+        let Some((coefficient, cofactor, arg)) = scaled_call(term, function) else {
+            combined.push(term.clone());
+            continue;
         };
-        product_factors.push(factor);
-    }
-    let product = if product_factors.len() == 1 {
-        product_factors
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| SymbolicExpr::Exact(ExactRational::one()))
-    } else {
-        normalize(
-            SymbolicExpr::Mul(product_factors),
-            state.budget,
-            state.cancel,
-        )?
-    };
-    let combined_term = SymbolicExpr::Call {
-        function: SymbolicFunction::Builtin(BuiltinFunction::Ln),
-        args: vec![product],
-    };
-    let mut remaining = Vec::new();
-    for (index, term) in terms.iter().enumerate() {
-        if !log_indices.contains(&index) {
-            remaining.push(term.clone());
+        match groups.iter_mut().find(|(known, _)| *known == cofactor) {
+            Some((_, logs)) => logs.push((coefficient, arg)),
+            None => groups.push((cofactor, vec![(coefficient, arg)])),
         }
     }
-    remaining.push(combined_term);
-    if remaining.len() == 1 {
-        normalize(
-            remaining
-                .pop()
-                .unwrap_or(SymbolicExpr::Exact(ExactRational::zero())),
-            state.budget,
-            state.cancel,
-        )
-    } else {
-        normalize(SymbolicExpr::Add(remaining), state.budget, state.cancel)
+    let one = ExactRational::one();
+    // `x*ln(2) + 1` stays: only a plain logarithm takes in its own factor.
+    let nothing_to_do = groups
+        .iter()
+        .all(|(cofactor, logs)| logs.len() == 1 && (logs[0].0 == one || !cofactor.is_one()));
+    if nothing_to_do {
+        return Ok(expr.clone());
     }
+    for (cofactor, logs) in groups {
+        if logs.len() == 1 && !cofactor.is_one() {
+            let (coefficient, arg) = &logs[0];
+            combined.push(SymbolicExpr::Mul(vec![
+                SymbolicExpr::Exact(*coefficient),
+                cofactor,
+                SymbolicExpr::Call {
+                    function: SymbolicFunction::Builtin(function),
+                    args: vec![arg.clone()],
+                },
+            ]));
+            continue;
+        }
+        let mut product = Vec::with_capacity(logs.len());
+        for (coefficient, arg) in logs {
+            if !state.assumptions.is_positive(&arg) {
+                state.new_conditions.push(Condition::Positive(arg.clone()));
+            }
+            product.push(SymbolicExpr::Pow {
+                base: Box::new(arg),
+                exponent: Box::new(SymbolicExpr::Exact(coefficient)),
+            });
+        }
+        let product = util::mul(product, state.budget, state.cancel)?;
+        combined.push(SymbolicExpr::Mul(vec![
+            cofactor,
+            SymbolicExpr::Call {
+                function: SymbolicFunction::Builtin(function),
+                args: vec![product],
+            },
+        ]));
+    }
+    util::add(combined, state.budget, state.cancel)
 }
 
 fn exp_factor(factor: &SymbolicExpr) -> Option<(ExactRational, SymbolicExpr)> {
@@ -1541,207 +1533,180 @@ fn combine_exp(
     }
 }
 
-fn trig_call(expr: &SymbolicExpr) -> Option<(bool, SymbolicExpr)> {
-    let SymbolicExpr::Call {
-        function: SymbolicFunction::Builtin(builtin),
-        args,
-    } = expr
-    else {
-        return None;
-    };
-    if args.len() != 1 {
-        return None;
+/// The sine and the cosine of one family, with the sign of `sin(x)*sin(y)` in
+/// `(cos(x-y) ∓ cos(x+y))/2`.
+struct Waves {
+    sin: BuiltinFunction,
+    cos: BuiltinFunction,
+    hyperbolic: bool,
+}
+
+const TRIGONOMETRIC: Waves = Waves {
+    sin: BuiltinFunction::Sin,
+    cos: BuiltinFunction::Cos,
+    hyperbolic: false,
+};
+
+const HYPERBOLIC: Waves = Waves {
+    sin: BuiltinFunction::Sinh,
+    cos: BuiltinFunction::Cosh,
+    hyperbolic: true,
+};
+
+impl Waves {
+    /// Whether `expr` is the sine of this family, and its argument.
+    fn call<'e>(&self, expr: &'e SymbolicExpr) -> Option<(bool, &'e SymbolicExpr)> {
+        let SymbolicExpr::Call {
+            function: SymbolicFunction::Builtin(builtin),
+            args,
+        } = expr
+        else {
+            return None;
+        };
+        match args.as_slice() {
+            [arg] if *builtin == self.sin => Some((true, arg)),
+            [arg] if *builtin == self.cos => Some((false, arg)),
+            _ => None,
+        }
     }
-    match builtin {
-        BuiltinFunction::Sin => Some((true, args[0].clone())),
-        BuiltinFunction::Cos => Some((false, args[0].clone())),
-        _ => None,
+
+    /// `rest` times the product of two calls, written as a sum.
+    fn product(
+        &self,
+        (first_is_sin, x): (bool, &SymbolicExpr),
+        (second_is_sin, y): (bool, &SymbolicExpr),
+        rest: &SymbolicExpr,
+        state: &CombinePassState<'_>,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        // A mixed product starts with its sine.
+        let (x, y) = if second_is_sin && !first_is_sin {
+            (y, x)
+        } else {
+            (x, y)
+        };
+        let source = match (first_is_sin == second_is_sin, first_is_sin, self.hyperbolic) {
+            (true, true, false) => "$r*cos($x - $y)/2 - $r*cos($x + $y)/2",
+            (true, true, true) => "$r*cosh($x + $y)/2 - $r*cosh($x - $y)/2",
+            (true, false, false) => "$r*cos($x - $y)/2 + $r*cos($x + $y)/2",
+            (true, false, true) => "$r*cosh($x - $y)/2 + $r*cosh($x + $y)/2",
+            (false, _, false) => "$r*sin($x + $y)/2 + $r*sin($x - $y)/2",
+            (false, _, true) => "$r*sinh($x + $y)/2 + $r*sinh($x - $y)/2",
+        };
+        util::formula(
+            source,
+            &[("x", x), ("y", y), ("r", rest)],
+            state.budget,
+            state.cancel,
+        )
     }
 }
 
-fn combine_trig(
+/// Write products and squares of sines and cosines as sums.
+fn combine_waves(
     expr: &SymbolicExpr,
-    state: &mut CombinePassState<'_>,
+    waves: &Waves,
+    state: &CombinePassState<'_>,
 ) -> Result<SymbolicExpr, SymbolicError> {
     match expr {
         SymbolicExpr::Pow { base, exponent } => {
-            let SymbolicExpr::Exact(value) = exponent.as_ref() else {
-                return Ok(expr.clone());
-            };
-            if *value != ExactRational::new(2, 1).unwrap_or(ExactRational::zero()) {
-                return Ok(expr.clone());
+            let is_square = matches!(exponent.as_ref(), SymbolicExpr::Exact(value) if value.as_integer() == Some(2));
+            match waves.call(base) {
+                Some(call) if is_square => waves.product(call, call, &util::one(), state),
+                _ => Ok(expr.clone()),
             }
-            let Some((is_sin, arg)) = trig_call(base) else {
-                return Ok(expr.clone());
-            };
-            let two_arg = normalize(
-                SymbolicExpr::Add(vec![arg.clone(), arg.clone()]),
-                state.budget,
-                state.cancel,
-            )?;
-            let half = ExactRational::new_with_budget(1, 2, state.budget)?;
-            let cos_term = SymbolicExpr::Mul(vec![
-                SymbolicExpr::Exact(half),
-                SymbolicExpr::Call {
-                    function: SymbolicFunction::Builtin(BuiltinFunction::Cos),
-                    args: vec![two_arg],
-                },
-            ]);
-            let second = if is_sin {
-                normalize(
-                    SymbolicExpr::Mul(vec![
-                        SymbolicExpr::Exact(rational_integer(-1, state.budget)?),
-                        cos_term,
-                    ]),
-                    state.budget,
-                    state.cancel,
-                )?
-            } else {
-                normalize(cos_term, state.budget, state.cancel)?
-            };
-            normalize(
-                SymbolicExpr::Add(vec![SymbolicExpr::Exact(half), second]),
-                state.budget,
-                state.cancel,
-            )
         }
         SymbolicExpr::Mul(factors) => {
-            let mut trig_positions = Vec::new();
-            let mut trig_factors = Vec::new();
-            for (index, factor) in factors.iter().enumerate() {
-                if let Some(parsed) = trig_call(factor) {
-                    trig_positions.push(index);
-                    trig_factors.push(parsed);
-                    if trig_factors.len() == 2 {
-                        break;
-                    }
-                }
-            }
-            if trig_factors.len() < 2 {
+            let mut calls = factors
+                .iter()
+                .enumerate()
+                .filter_map(|(index, factor)| Some((index, waves.call(factor)?)));
+            let (Some((first, one)), Some((second, other))) = (calls.next(), calls.next()) else {
                 return Ok(expr.clone());
-            }
-            let (first_is_sin, first_arg) = &trig_factors[0];
-            let (second_is_sin, second_arg) = &trig_factors[1];
-            let mut other_factors = Vec::new();
-            for (index, factor) in factors.iter().enumerate() {
-                if !trig_positions.contains(&index) {
-                    other_factors.push(factor.clone());
-                }
-            }
-            let sum_arg = normalize(
-                SymbolicExpr::Add(vec![first_arg.clone(), second_arg.clone()]),
-                state.budget,
-                state.cancel,
-            )?;
-            let diff_arg = normalize(
-                SymbolicExpr::Add(vec![
-                    first_arg.clone(),
-                    normalize(
-                        SymbolicExpr::Mul(vec![
-                            SymbolicExpr::Exact(rational_integer(-1, state.budget)?),
-                            second_arg.clone(),
-                        ]),
-                        state.budget,
-                        state.cancel,
-                    )?,
-                ]),
-                state.budget,
-                state.cancel,
-            )?;
-            let (first_call, second_call, second_negative) = match (*first_is_sin, *second_is_sin) {
-                (true, true) => (
-                    SymbolicExpr::Call {
-                        function: SymbolicFunction::Builtin(BuiltinFunction::Cos),
-                        args: vec![diff_arg],
-                    },
-                    SymbolicExpr::Call {
-                        function: SymbolicFunction::Builtin(BuiltinFunction::Cos),
-                        args: vec![sum_arg],
-                    },
-                    true,
-                ),
-                (false, false) => (
-                    SymbolicExpr::Call {
-                        function: SymbolicFunction::Builtin(BuiltinFunction::Cos),
-                        args: vec![diff_arg],
-                    },
-                    SymbolicExpr::Call {
-                        function: SymbolicFunction::Builtin(BuiltinFunction::Cos),
-                        args: vec![sum_arg],
-                    },
-                    false,
-                ),
-                (true, false) => (
-                    SymbolicExpr::Call {
-                        function: SymbolicFunction::Builtin(BuiltinFunction::Sin),
-                        args: vec![sum_arg],
-                    },
-                    SymbolicExpr::Call {
-                        function: SymbolicFunction::Builtin(BuiltinFunction::Sin),
-                        args: vec![diff_arg],
-                    },
-                    false,
-                ),
-                (false, true) => {
-                    let sin_arg = second_arg.clone();
-                    let cos_arg = first_arg.clone();
-                    let sin_sum = normalize(
-                        SymbolicExpr::Add(vec![sin_arg.clone(), cos_arg.clone()]),
-                        state.budget,
-                        state.cancel,
-                    )?;
-                    let sin_diff = normalize(
-                        SymbolicExpr::Add(vec![
-                            sin_arg,
-                            normalize(
-                                SymbolicExpr::Mul(vec![
-                                    SymbolicExpr::Exact(rational_integer(-1, state.budget)?),
-                                    cos_arg,
-                                ]),
-                                state.budget,
-                                state.cancel,
-                            )?,
-                        ]),
-                        state.budget,
-                        state.cancel,
-                    )?;
-                    (
-                        SymbolicExpr::Call {
-                            function: SymbolicFunction::Builtin(BuiltinFunction::Sin),
-                            args: vec![sin_sum],
-                        },
-                        SymbolicExpr::Call {
-                            function: SymbolicFunction::Builtin(BuiltinFunction::Sin),
-                            args: vec![sin_diff],
-                        },
-                        false,
-                    )
-                }
             };
-            let half = ExactRational::new_with_budget(1, 2, state.budget)?;
-            let build_term = |call: SymbolicExpr,
-                              coefficient: ExactRational,
-                              state: &mut CombinePassState<'_>|
-             -> Result<SymbolicExpr, SymbolicError> {
-                let mut term_factors = vec![SymbolicExpr::Exact(coefficient), call];
-                term_factors.extend(other_factors.iter().cloned());
-                normalize(SymbolicExpr::Mul(term_factors), state.budget, state.cancel)
-            };
-            let first_term = build_term(first_call, half, state)?;
-            let second_coefficient = if second_negative {
-                rational_integer(-1, state.budget)?.mul(half, state.budget)?
+            let rest = factors
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != first && *index != second)
+                .map(|(_, factor)| factor.clone())
+                .collect::<Vec<_>>();
+            let rest = if rest.is_empty() {
+                util::one()
             } else {
-                half
+                util::mul(rest, state.budget, state.cancel)?
             };
-            let second_term = build_term(second_call, second_coefficient, state)?;
-            normalize(
-                SymbolicExpr::Add(vec![first_term, second_term]),
-                state.budget,
-                state.cancel,
-            )
+            waves.product(one, other, &rest, state)
         }
         _ => Ok(expr.clone()),
     }
+}
+
+/// `atan(x) + atan(y) = atan((x + y)/(1 - x*y))`, where that is certain.
+fn combine_atan(
+    expr: &SymbolicExpr,
+    state: &CombinePassState<'_>,
+) -> Result<SymbolicExpr, SymbolicError> {
+    let SymbolicExpr::Add(terms) = expr else {
+        return Ok(expr.clone());
+    };
+    // Terms `±c*atan(x)`, the sign moved into the argument.
+    let mut parsed: Vec<(usize, SymbolicExpr, SymbolicExpr)> = Vec::new();
+    for (index, term) in terms.iter().enumerate() {
+        let Some((coefficient, cofactor, arg)) = scaled_call(term, BuiltinFunction::Atan) else {
+            continue;
+        };
+        let (coefficient, arg) = if coefficient.is_negative() {
+            (
+                coefficient.neg(state.budget)?,
+                util::neg(arg, state.budget, state.cancel)?,
+            )
+        } else {
+            (coefficient, arg)
+        };
+        let scale = util::mul(
+            vec![SymbolicExpr::Exact(coefficient), cofactor],
+            state.budget,
+            state.cancel,
+        )?;
+        let Some(at) = parsed.iter().position(|(_, other, _)| *other == scale) else {
+            parsed.push((index, scale, arg));
+            continue;
+        };
+        let (other_index, _, other) = &parsed[at];
+        let product = crate::sampling::constant_real(&util::mul(
+            vec![other.clone(), arg.clone()],
+            state.budget,
+            state.cancel,
+        )?);
+        // Beyond a product of one the sum leaves the range of atan.
+        let turns = match product {
+            Some(product) if product < 1.0 => "0",
+            Some(product) if product > 1.0 => match crate::sampling::constant_real(&arg) {
+                Some(value) if value > 0.0 => "pi",
+                Some(_) => "-pi",
+                None => continue,
+            },
+            Some(_) => continue,
+            None if state.assumptions.within_one(other) && state.assumptions.within_one(&arg) => {
+                "0"
+            }
+            None => continue,
+        };
+        let joined = util::formula(
+            &format!("$c*(atan(($x + $y)/(1 - $x*$y)) + {turns})"),
+            &[("c", &scale), ("x", other), ("y", &arg)],
+            state.budget,
+            state.cancel,
+        )?;
+        let mut rest: Vec<_> = terms
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| *position != index && position != other_index)
+            .map(|(_, term)| term.clone())
+            .collect();
+        rest.push(joined);
+        return util::add(rest, state.budget, state.cancel);
+    }
+    Ok(expr.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -1842,6 +1807,16 @@ fn float_convert(
                 budget,
                 cancel,
             )?;
+            if crate::special::named_call(&rebuilt).is_some()
+                && let Some(value) = crate::sampling::constant_value(&rebuilt)
+            {
+                let part = |value| ApproxF64::new(value).map(SymbolicExpr::Approx);
+                if value.im == 0.0 {
+                    return part(value.re);
+                }
+                let (re, im) = (part(value.re)?, part(value.im)?);
+                return util::formula("$r + i*$s", &[("r", &re), ("s", &im)], budget, cancel);
+            }
             maybe_evaluate(rebuilt, budget, cancel, depth)
         }
         SymbolicExpr::Quantity {

@@ -17,7 +17,8 @@ use mathcrab_core::solvers::{
     SolveBlockSpec, SolveCall, SolveConstraint, SolveGuess, SolveResult, solve_block,
 };
 use mathcrab_core::{
-    BinOp, CompareOp, Environment, Expr, FormatOptions, Statement, Value, format_value,
+    BinOp, CompareOp, Environment, Equation, Expr, FormatOptions, NameLabel, Statement, Value,
+    format_value, is_differential_block_call,
 };
 use mathcrab_document::{Region, RegionKind, SolveBlock, SolveBlockRole};
 use mathcrab_render::to_text;
@@ -42,13 +43,48 @@ pub struct SolveBlockSections {
     pub solver: Option<String>,
 }
 
+/// What a solver call shows as its result.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shown {
+    /// Values of the variables, with their names if there are several.
+    Values(Vec<(String, Value)>),
+    /// Solutions that are functions, such as `y(x)`.
+    Functions(Vec<String>),
+    /// Any other value.
+    Value(Value),
+    /// Nothing: the call is assigned to a name.
+    Nothing,
+}
+
+impl Shown {
+    /// The result as text.
+    pub fn text(&self, opts: &FormatOptions) -> String {
+        match self {
+            Self::Values(values) => match values.as_slice() {
+                [(_, value)] => format_value(value, opts),
+                values => values
+                    .iter()
+                    .map(|(name, value)| format!("{name} = {}", format_value(value, opts)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            },
+            Self::Functions(functions) => functions.join(", "),
+            Self::Value(value) => format_value(value, opts),
+            Self::Nothing => String::new(),
+        }
+    }
+}
+
 /// Result of evaluating a solve block for display.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SolveBlockEvaluation {
     /// Source lines grouped by section.
     pub sections: SolveBlockSections,
-    /// Solved variables in solver variable order.
+    /// Names defined for the rest of the worksheet: the solved variables in
+    /// solver order, and the name the solver call is assigned to.
     pub solution: Vec<(String, Value)>,
+    /// Result shown beside the solver call.
+    pub shown: Shown,
     /// Formatted solution text (without leading `=`).
     pub result_text: String,
     /// Whether the solver met its convergence criteria.
@@ -84,6 +120,116 @@ pub fn collect_sections(block: &SolveBlock) -> SolveBlockSections {
     sections
 }
 
+/// Statements that define and use the same names as the block does, for the
+/// order of calculation.
+pub fn dependency_statements(block: &SolveBlock) -> Vec<Statement> {
+    let mut expressions = Vec::new();
+    // Names that belong to the block: guesses and unknown functions.
+    let mut own: Vec<String> = Vec::new();
+    let mut defined: Vec<String> = Vec::new();
+    for child in &block.children {
+        let RegionKind::Math(statement) = &child.region.kind else {
+            continue;
+        };
+        if child.region.disable_calc {
+            continue;
+        }
+        let statement = statement.base();
+        match (child.role, statement) {
+            (SolveBlockRole::Guess, Statement::DefineFunction { name, params, body }) => {
+                own.push(name.clone());
+                own.extend(params.iter().cloned());
+                expressions.push(body.clone());
+            }
+            (_, statement) => {
+                if let Some(name) = statement.defined_name() {
+                    match child.role {
+                        SolveBlockRole::Solver => defined.push(name.to_string()),
+                        _ => own.push(name.to_string()),
+                    }
+                }
+                expressions.push(statement.expr().clone());
+            }
+        }
+        if child.role == SolveBlockRole::Solver
+            && let Expr::Call { args, .. } = statement.expr()
+        {
+            let solved = solved_names(args);
+            if is_differential_block_call(statement.expr()) {
+                own.extend(differential_names(args));
+            }
+            defined.extend(solved);
+        }
+    }
+    let base = |name: &str| NameLabel::base(name).to_string();
+    // Everything that is not a name of the block is taken from outside. A
+    // function without the block's names as parameters states just that.
+    let mut params: Vec<String> = own.iter().chain(&defined).map(|name| base(name)).collect();
+    let spelled: Vec<String> = crate::dependency::expression_names(&expressions)
+        .into_iter()
+        .filter(|name| {
+            let name = NameLabel::base(name);
+            let function = name.trim_end_matches(['\'', '′', '″', '‴']);
+            let stem = function.rsplit_once('_').map_or(function, |(stem, _)| stem);
+            [function, stem]
+                .iter()
+                .any(|name| defined.iter().any(|unknown| base(unknown) == *name))
+        })
+        .collect();
+    params.extend(spelled);
+    params.sort();
+    params.dedup();
+    let mut statements = vec![Statement::DefineFunction {
+        name: "__solve_block".to_string(),
+        params,
+        body: Expr::Vector(expressions),
+    }];
+    defined.sort();
+    defined.dedup();
+    statements.extend(defined.into_iter().map(|name| Statement::Define {
+        name,
+        expr: Expr::Number(0.0),
+    }));
+    statements
+}
+
+/// Names of the variables or functions a solver call solves for.
+fn solved_names(args: &[Expr]) -> Vec<String> {
+    let mut names = Vec::new();
+    for arg in args {
+        match arg {
+            Expr::Ident(name) | Expr::Call { name, .. } => names.push(name.clone()),
+            Expr::Vector(items) | Expr::Matrix { data: items, .. } => {
+                names.extend(solved_names(items));
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// Unknown functions of `Odesolve` or `Pdesolve` and the names of their
+/// variables.
+fn differential_names(args: &[Expr]) -> Vec<String> {
+    let mut names = Vec::new();
+    let functions = match args.first() {
+        Some(Expr::Vector(items) | Expr::Matrix { data: items, .. }) => items.as_slice(),
+        Some(single) => std::slice::from_ref(single),
+        None => &[],
+    };
+    names.extend(solved_names(functions));
+    for function in functions {
+        if let Expr::Call { args, .. } = function {
+            names.extend(solved_names(args));
+        }
+    }
+    names.extend(args.iter().skip(1).filter_map(|arg| match arg {
+        Expr::Ident(name) => Some(name.clone()),
+        _ => None,
+    }));
+    names
+}
+
 /// Constraint residual specification extracted from a child statement.
 struct ParsedConstraint {
     kind: mathcrab_core::solvers::SolveConstraintKind,
@@ -101,9 +247,11 @@ fn parse_constraint(region: &Region) -> Result<ParsedConstraint, String> {
         Statement::Evaluate(expr) => expr,
         Statement::Define { .. }
         | Statement::GlobalDefine { .. }
+        | Statement::DefineElements { .. }
         | Statement::DefineFunction { .. }
         | Statement::SymbolicEval { .. }
-        | Statement::SymbolicChain { .. } => {
+        | Statement::SymbolicChain { .. }
+        | Statement::ShownDefinition { .. } => {
             return Err(format!(
                 "constraint region {} must be an equation or inequality",
                 region.id
@@ -144,6 +292,43 @@ fn parse_constraint(region: &Region) -> Result<ParsedConstraint, String> {
             kind: mathcrab_core::solvers::SolveConstraintKind::Equal,
             residual: other.clone(),
         }),
+    }
+}
+
+/// Both sides of a constraint that belongs to a differential equation.
+fn parse_equation(region: &Region) -> Result<Equation, String> {
+    match &region.kind {
+        RegionKind::Math(Statement::Evaluate(Expr::Compare {
+            op: CompareOp::Eq,
+            lhs,
+            rhs,
+        })) => Ok(((**lhs).clone(), (**rhs).clone())),
+        _ => Err("the constraints of a differential equation must be equations".to_string()),
+    }
+}
+
+/// Outcome of a solver that is not one of the searching ones.
+fn direct_evaluation(
+    sections: SolveBlockSections,
+    solution: Vec<(String, Value)>,
+    shown: Shown,
+    opts: &FormatOptions,
+) -> SolveBlockEvaluation {
+    SolveBlockEvaluation {
+        sections,
+        solution,
+        result_text: shown.text(opts),
+        shown,
+        converged: true,
+        iterations: 0,
+        result: SolveResult {
+            solution: Vec::new(),
+            objective: None,
+            residual_norm: 0.0,
+            constraint_violation: 0.0,
+            converged: true,
+            iterations: 0,
+        },
     }
 }
 
@@ -253,11 +438,12 @@ pub fn evaluate_solve_block(
     opts: &FormatOptions,
 ) -> Result<SolveBlockEvaluation, String> {
     let sections = collect_sections(block);
+    // Guesses may use the ones before them.
+    let mut guess_env = env.clone();
     let mut guess_map: Vec<(String, Value)> = Vec::new();
-    let mut guess_functions: Vec<Statement> = Vec::new();
-    let mut constraints: Vec<ParsedConstraint> = Vec::new();
+    let mut constraints: Vec<&Region> = Vec::new();
     let mut solver_expr: Option<Expr> = None;
-    let mut ode_solution_name: Option<String> = None;
+    let mut assigned: Option<String> = None;
 
     for child in &block.children {
         if child.region.disable_calc {
@@ -276,21 +462,36 @@ pub fn evaluate_solve_block(
                         // Function definitions are accepted in the guess band
                         // (for example an ODE state definition); they are
                         // bound when evaluating ODE solver calls.
-                        guess_functions.push(base.clone());
+                        guess_env
+                            .exec(base)
+                            .map_err(|error| format!("guess function error: {error}"))?;
                     }
                     Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
-                        let value = env
+                        let value = guess_env
                             .eval(expr)
                             .map_err(|error| format!("guess `{name}` error: {error}"))?;
+                        guess_env.define(name.clone(), value.clone());
                         if let Some(existing) = guess_map.iter_mut().find(|(n, _)| n == name) {
                             existing.1 = value;
                         } else {
                             guess_map.push((name.clone(), value));
                         }
                     }
+                    base @ Statement::DefineElements { .. } => {
+                        let name = base.defined_name().unwrap_or_default().to_string();
+                        let value = guess_env
+                            .exec(base)
+                            .map_err(|error| format!("guess `{name}` error: {error}"))?;
+                        if let Some(existing) = guess_map.iter_mut().find(|(n, _)| *n == name) {
+                            existing.1 = value;
+                        } else {
+                            guess_map.push((name, value));
+                        }
+                    }
                     Statement::Evaluate(_)
                     | Statement::SymbolicEval { .. }
-                    | Statement::SymbolicChain { .. } => {
+                    | Statement::SymbolicChain { .. }
+                    | Statement::ShownDefinition { .. } => {
                         return Err(format!(
                             "guess region {} must define a variable (`x := value`)",
                             child.region.id
@@ -299,7 +500,7 @@ pub fn evaluate_solve_block(
                 }
             }
             SolveBlockRole::Constraint => {
-                constraints.push(parse_constraint(&child.region)?);
+                constraints.push(&child.region);
             }
             SolveBlockRole::Solver => {
                 let RegionKind::Math(statement) = &child.region.kind else {
@@ -311,20 +512,13 @@ pub fn evaluate_solve_block(
                 match statement {
                     Statement::Evaluate(expr) => {
                         solver_expr = Some(expr.clone());
-                        ode_solution_name = None;
+                        assigned = None;
                     }
-                    Statement::Define { name, expr }
-                        if matches!(
-                            expr,
-                            Expr::Call { name, .. } if name.eq_ignore_ascii_case("odesolve")
-                        ) =>
+                    Statement::Define { name, expr } | Statement::GlobalDefine { name, expr }
+                        if matches!(expr, Expr::Call { .. }) =>
                     {
                         solver_expr = Some(expr.clone());
-                        ode_solution_name = Some(name.clone());
-                    }
-                    Statement::Define { expr, .. } if matches!(expr, Expr::Call { .. }) => {
-                        solver_expr = Some(expr.clone());
-                        ode_solution_name = None;
+                        assigned = Some(name.clone());
                     }
                     _ => {
                         return Err(format!(
@@ -338,47 +532,52 @@ pub fn evaluate_solve_block(
     }
 
     let solver_expr = solver_expr.ok_or_else(|| "solve block has no solver region".to_string())?;
-    if let Expr::Call { name, .. } = &solver_expr
-        && name.eq_ignore_ascii_case("odesolve")
-    {
-        let mut ode_env = env.clone();
-        for (name, value) in &guess_map {
-            ode_env.define(name.clone(), value.clone());
-        }
-        for statement in &guess_functions {
-            ode_env
-                .exec(statement)
-                .map_err(|error| format!("guess function error: {error}"))?;
-        }
-        let _ = &constraints;
-        let value = ode_env
+    if is_differential_block_call(&solver_expr) {
+        let equations = constraints
+            .into_iter()
+            .map(parse_equation)
+            .collect::<Result<Vec<_>, _>>()?;
+        let solutions = guess_env
+            .solve_differential_block(&solver_expr, &equations)
+            .map_err(|error| error.to_string())?;
+        let functions = solutions
+            .iter()
+            .map(|(name, value)| match value {
+                Value::Function(function) => format!("{name}({})", function.params.join(", ")),
+                _ => name.clone(),
+            })
+            .collect();
+        return match (assigned, solutions.as_slice()) {
+            (None, _) => Ok(direct_evaluation(
+                sections,
+                solutions,
+                Shown::Functions(functions),
+                opts,
+            )),
+            (Some(name), [(_, function)]) => {
+                let solution = vec![(name, function.clone())];
+                Ok(direct_evaluation(sections, solution, Shown::Nothing, opts))
+            }
+            (Some(name), _) => Err(format!(
+                "{name} cannot stand for several functions; write the call without `{name} :=` \
+                 to define {}",
+                functions.join(" and ")
+            )),
+        };
+    }
+    if matches!(&solver_expr, Expr::Call { name, .. } if name.eq_ignore_ascii_case("odesolve")) {
+        let value = guess_env
             .eval(&solver_expr)
             .map_err(|error| format!("odesolve error: {error}"))?;
-        let result_text = match &value {
-            Value::Function(function) => {
-                format!("solution({})", function.params.join(", "))
+        let shown = match (&assigned, &value) {
+            (Some(_), _) => Shown::Nothing,
+            (None, Value::Function(function)) => {
+                Shown::Functions(vec![format!("solution({})", function.params.join(", "))])
             }
-            other => format_value(other, opts),
+            (None, value) => Shown::Value(value.clone()),
         };
-        let solution: Vec<(String, Value)> = ode_solution_name
-            .into_iter()
-            .map(|name| (name, value.clone()))
-            .collect();
-        return Ok(SolveBlockEvaluation {
-            sections,
-            solution,
-            result_text,
-            converged: true,
-            iterations: 0,
-            result: SolveResult {
-                solution: Vec::new(),
-                objective: None,
-                residual_norm: 0.0,
-                constraint_violation: 0.0,
-                converged: true,
-                iterations: 0,
-            },
-        });
+        let solution = assigned.into_iter().map(|name| (name, value.clone()));
+        return Ok(direct_evaluation(sections, solution.collect(), shown, opts));
     }
     let all_guess_names: Vec<String> = guess_map.iter().map(|(name, _)| name.clone()).collect();
     let (solver_kind, variable_names, objective) =
@@ -392,21 +591,24 @@ pub fn evaluate_solve_block(
         ordered_guesses.push(SolveGuess::new(name.clone(), value.clone()));
     }
 
-    let solve_constraints: Vec<SolveConstraint> = constraints
+    let solve_constraints = constraints
         .into_iter()
-        .map(|parsed| capture_constraint(env, &variable_names, parsed))
-        .collect();
+        .map(|region| {
+            let parsed = parse_constraint(region)?;
+            Ok(capture_constraint(&guess_env, &variable_names, parsed))
+        })
+        .collect::<Result<Vec<SolveConstraint>, String>>()?;
 
     let call = match solver_kind.as_str() {
         "find" => SolveCall::Find,
         "minerr" => SolveCall::Minerr,
         "minimize" => SolveCall::Minimize(capture_objective(
-            env,
+            &guess_env,
             &variable_names,
             objective.ok_or_else(|| "Minimize requires an objective expression".to_string())?,
         )),
         "maximize" => SolveCall::Maximize(capture_objective(
-            env,
+            &guess_env,
             &variable_names,
             objective.ok_or_else(|| "Maximize requires an objective expression".to_string())?,
         )),
@@ -414,26 +616,29 @@ pub fn evaluate_solve_block(
     };
     let spec = SolveBlockSpec::new(ordered_guesses, solve_constraints, call);
     let result = solve_block(&spec, env.tol(), env.ctol()).map_err(|error| error.to_string())?;
-    let solution: Vec<(String, Value)> = variable_names
+    let mut solution: Vec<(String, Value)> = variable_names
         .iter()
         .cloned()
         .zip(result.solution.iter().cloned())
         .collect();
-    let result_text = if solution.len() == 1 {
-        format_value(&solution[0].1, opts)
-    } else {
-        solution
-            .iter()
-            .map(|(name, value)| format!("{name} = {}", format_value(value, opts)))
-            .collect::<Vec<_>>()
-            .join(", ")
+    let shown = match assigned {
+        Some(name) => {
+            let value = match result.solution.as_slice() {
+                [value] => value.clone(),
+                values => Value::vector(values.to_vec()).map_err(|error| error.to_string())?,
+            };
+            solution.push((name, value));
+            Shown::Nothing
+        }
+        None => Shown::Values(solution.clone()),
     };
     let converged = result.converged;
     let iterations = result.iterations;
     Ok(SolveBlockEvaluation {
         sections,
         solution,
-        result_text,
+        result_text: shown.text(opts),
+        shown,
         converged,
         iterations,
         result,
@@ -470,6 +675,8 @@ mod tests {
                 optimize: false,
                 display_unit: None,
                 result_format: None,
+                math_format: mathcrab_document::MathFormat::default(),
+                tag: None,
             },
         }
     }

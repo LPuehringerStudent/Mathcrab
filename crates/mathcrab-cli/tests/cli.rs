@@ -1135,6 +1135,8 @@ fn run_evaluates_embedded_math_inside_collapsed_areas_and_reports_errors() {
         optimize: false,
         display_unit: None,
         result_format: None,
+        math_format: mathcrab_document::MathFormat::default(),
+        tag: None,
     };
     worksheet.add(
         Position { x: 0.0, y: 0.0 },

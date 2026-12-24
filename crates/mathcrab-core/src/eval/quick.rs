@@ -334,7 +334,7 @@ impl Environment {
             Expr::Compare { op, lhs, rhs } => {
                 let a = self.quick_real(lhs, ctx)?;
                 let b = self.quick_real(rhs, ctx)?;
-                Some(compare_reals(*op, a, b))
+                Some(compare_reals(*op, a, b, self.rules.exact_comparisons))
             }
             Expr::Logical { op, lhs, rhs } => match (op, self.quick_bool(lhs, ctx)?) {
                 (LogicalOp::And, false) => Some(false),

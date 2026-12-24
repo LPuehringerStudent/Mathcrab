@@ -136,6 +136,33 @@ impl UnitSystemSetting {
         }
     }
 
+    /// Base units for `dim` where they differ from SI: how much one of them is
+    /// in SI, and its text such as `lbm·ft·s^-2`.
+    pub fn base_units(self, dim: Dimension) -> Option<(f64, String)> {
+        let (length, mass, temperature) = match self {
+            Self::Si | Self::Custom | Self::None => return None,
+            // Only a scale that starts at absolute zero can be multiplied.
+            Self::Us => ("ft", "lbm", "°R"),
+            Self::Cgs => ("cm", "g", "K"),
+        };
+        let mut factor = 1.0;
+        let mut parts = Vec::new();
+        let symbols = [length, mass, "s", "A", temperature, "mol", "cd"];
+        for (symbol, exponent) in symbols.into_iter().zip(dim.0) {
+            if exponent == 0 {
+                continue;
+            }
+            factor *= mathcrab_core::lookup_unit(symbol)?
+                .value
+                .powi(exponent.into());
+            parts.push(match exponent {
+                1 => symbol.to_owned(),
+                _ => format!("{symbol}^{exponent}"),
+            });
+        }
+        Some((factor, parts.join("·")))
+    }
+
     /// True when results need display-unit conversion for this selection.
     pub const fn converts_display_units(self) -> bool {
         matches!(self, Self::Us | Self::Cgs)
@@ -227,6 +254,72 @@ pub fn format_result_for_unit_system(
     Ok(format_value(value, opts))
 }
 
+/// A calculation setting of the worksheet that is on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalculationOption {
+    /// Numbers that differ only by rounding count as equal.
+    ApproximateEquality,
+    /// Matrices that are nearly singular cannot be inverted.
+    StrictSingularity,
+    /// Positions in text start at `ORIGIN`, like those in vectors.
+    TextFromOrigin,
+    /// Symbolic results replace units and constants by their values.
+    SymbolicUnits,
+}
+
+impl CalculationOption {
+    /// Name shown in the Ribbon and in the undo history.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ApproximateEquality => "Approximate equality",
+            Self::StrictSingularity => "Strict singularity",
+            Self::TextFromOrigin => "Text positions from ORIGIN",
+            Self::SymbolicUnits => "Unit values in symbolics",
+        }
+    }
+
+    /// What the option does, in one sentence.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::ApproximateEquality => {
+                "Comparisons and rounding ignore tiny rounding errors, so that 0.1 + 0.2 = 0.3 is true"
+            }
+            Self::StrictSingularity => {
+                "Report an error when a matrix is nearly singular and its inverse unreliable"
+            }
+            Self::TextFromOrigin => {
+                "search and substr count the characters from ORIGIN instead of 0"
+            }
+            Self::SymbolicUnits => {
+                "Replace units and constants by their values: 1 km + 1 m → 1001·m"
+            }
+        }
+    }
+
+    /// Whether the option is on.
+    pub fn get(self, settings: &CalculationSettings) -> bool {
+        match self {
+            Self::ApproximateEquality => !settings.exact_boolean,
+            Self::StrictSingularity => settings.strict_singularity_check,
+            Self::TextFromOrigin => settings.strings_use_origin,
+            Self::SymbolicUnits => settings.units_in_symbolics || settings.constants_in_symbolics,
+        }
+    }
+
+    /// Switch the option on or off.
+    pub fn set(self, settings: &mut CalculationSettings, on: bool) {
+        match self {
+            Self::ApproximateEquality => settings.exact_boolean = !on,
+            Self::StrictSingularity => settings.strict_singularity_check = on,
+            Self::TextFromOrigin => settings.strings_use_origin = on,
+            Self::SymbolicUnits => {
+                settings.units_in_symbolics = on;
+                settings.constants_in_symbolics = on;
+            }
+        }
+    }
+}
+
 /// True when two calculation settings produce the same evaluation results.
 ///
 /// `auto_recalculate` only controls *when* evaluation runs, so toggling Auto
@@ -241,19 +334,10 @@ pub fn same_evaluation_settings(left: &CalculationSettings, right: &CalculationS
         && left.random_seed == right.random_seed
         && left.strict_singularity_check == right.strict_singularity_check
         && left.exact_boolean == right.exact_boolean
+        && left.strings_use_origin == right.strings_use_origin
         && left.units_in_symbolics == right.units_in_symbolics
         && left.constants_in_symbolics == right.constants_in_symbolics
         && left.zero_over_zero == right.zero_over_zero
-}
-
-/// Parse a tolerance value for UI entry, returning `None` for non-finite or
-/// non-numeric text.
-pub fn parse_tolerance(text: &str) -> Option<f64> {
-    text.trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite())
-        .map(|value| value.clamp(0.0, 1.0))
 }
 
 /// Clamp a user-entered tolerance to the Prime settings bounds `0..=1`.
@@ -263,37 +347,6 @@ pub fn clamp_tolerance_ui(value: f64) -> f64 {
     } else {
         mathcrab_document::DEFAULT_TOL
     }
-}
-
-/// Format a tolerance for compact ribbon display (`0.001` etc.).
-pub fn format_tolerance(value: f64) -> String {
-    if !value.is_finite() {
-        return "0.001".to_string();
-    }
-    let mut text = format!("{value:.6}");
-    while text.contains('.') && text.ends_with('0') {
-        text.pop();
-    }
-    if text.ends_with('.') {
-        text.pop();
-    }
-    text
-}
-
-/// Short human-readable summary of the calculation settings for tooltips.
-pub fn settings_summary(settings: &CalculationSettings) -> String {
-    format!(
-        "ORIGIN={} · TOL={} · CTOL={} · seed={} · auto={}",
-        settings.origin,
-        format_tolerance(settings.tol),
-        format_tolerance(settings.ctol),
-        settings.random_seed,
-        if settings.auto_recalculate {
-            "on"
-        } else {
-            "off"
-        }
-    )
 }
 
 /// Human-readable label for an `ORIGIN` value.
@@ -467,17 +520,10 @@ mod tests {
     }
 
     #[test]
-    fn tolerances_parse_clamp_and_format() {
-        assert_eq!(parse_tolerance(" 0.001 "), Some(0.001));
-        assert_eq!(parse_tolerance("-1"), Some(0.0));
-        assert_eq!(parse_tolerance("5"), Some(1.0));
-        assert_eq!(parse_tolerance("NaN"), None);
-        assert_eq!(parse_tolerance("abc"), None);
-        assert_eq!(format_tolerance(0.001), "0.001");
-        assert_eq!(format_tolerance(1.0), "1");
+    fn tolerances_clamp_to_the_prime_bounds() {
+        assert_eq!(clamp_tolerance_ui(1e-20), 1e-20);
+        assert_eq!(clamp_tolerance_ui(-1.0), 0.0);
+        assert_eq!(clamp_tolerance_ui(5.0), 1.0);
         assert_eq!(clamp_tolerance_ui(f64::NAN), mathcrab_document::DEFAULT_TOL);
-        let summary = settings_summary(&CalculationSettings::default());
-        assert!(summary.contains("ORIGIN=0"));
-        assert!(summary.contains("auto=on"));
     }
 }

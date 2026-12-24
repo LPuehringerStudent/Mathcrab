@@ -66,7 +66,7 @@
 //! # }
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek};
@@ -74,32 +74,34 @@ use std::path::Path;
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IntegralAlgorithm,
-    IterationBounds, LimitDirection, LogicalOp, NumericEval, PRIME_OPERATOR, ProgramStep,
-    Statement, SymbolicKeyword, SymbolicSpec, lookup_unit_info,
+    IterationBounds, LimitDirection, LogicalOp, NameLabel, NumericEval, PRIME_OPERATOR,
+    ProgramStep, Statement, SymbolicKeyword, SymbolicSpec, lookup_unit_info, unit_text,
 };
 use mathcrab_plot::{
-    AxisScale, AxisSpec, BackgroundSpec, Color as PlotColor, GridSpec, LegendPosition, LegendSpec,
-    LineStyle as PlotLineStyle, MarkerOrientation, MarkerSpec, PlotKind, SymbolKind, TraceSpec,
-    TraceStyle,
+    AxisScale, AxisSpec, Color as PlotColor, GridSpec, LegendPosition, LegendSpec,
+    LineStyle as PlotLineStyle, MAX_TICK_DECIMALS, MarkerOrientation, MarkerSpec, PlotKind,
+    SymbolKind, TickFormat, TraceSpec, TraceStyle,
 };
 use roxmltree::{Document, Node};
 use zip::ZipArchive;
 
+use crate::MathFormat;
 use crate::richtext::{
     InlineNode, ListKind, MAX_FONT_SIZE_PT, MAX_INDENT_LEVEL, MAX_RICH_TEXT_INLINES_PER_PARAGRAPH,
     MAX_RICH_TEXT_PARAGRAPHS, NamedTextStyle, Paragraph, ParagraphStyle, RichTextDocument,
-    TextAlignment, TextRun, TextRunStyle, TextScript,
+    TextAlignment, TextDefaults, TextRun, TextRunStyle, TextScript,
 };
 use crate::settings::{
     ComplexDisplay, MatrixFormatOverride, NumberStyle, Radix, ResultFormat, ResultFormatOverride,
     TableCoordinate, TableSize, UnitFormatOverride, ZeroOverZeroPolicy,
 };
+use crate::text_styles::{MAX_TEXT_STYLE_NAME_BYTES, MAX_TEXT_STYLES, TextStyle};
 use crate::{
     Area, GridSize, HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRichText,
     HeaderFooterRun, HeaderFooterRunContent, ImageContent, ImageFormat, ImageSource,
-    IncludeWorksheet, Page, PageMargins, PlotAxisExpressions, PlotRegion, Position, Region,
-    RegionKind, Size, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData,
-    UnitSystem, Worksheet,
+    IncludeWorksheet, LinkTarget, POINTS_PER_CM, Page, PageMargins, PlotAxisExpressions,
+    PlotRegion, Position, Region, RegionKind, Size, SolveBlock, SolveBlockChild, SolveBlockRole,
+    TableColumn, TableData, UnitSystem, Worksheet, is_us_paper,
 };
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -119,6 +121,12 @@ const HEADERS_PART: &str = "mathcad/headers.xml";
 /// OPC part holding multi-section footers.
 const FOOTERS_PART: &str = "mathcad/footers.xml";
 
+/// Size of normal text in Mathcad Prime in points.
+const PRIME_TEXT_SIZE: f32 = 11.0;
+
+/// Paper color of a new worksheet in Mathcad Prime.
+const PRIME_PAPER: [u8; 3] = [0xf6, 0xfa, 0xf6];
+
 /// Upper bound on decompressed worksheet XML accepted from an archive.
 const MAX_WORKSHEET_XML_BYTES: u64 = 64 * 1024 * 1024;
 /// Upper bound on a decompressed `*.XamlPackage` part.
@@ -136,8 +144,6 @@ const MAX_PICTURE_BYTES: u64 = 8 * 1024 * 1024;
 /// (96 per inch); worksheet positions use document points (72 per inch).
 /// Reference: `Ptc.Wpf.WpfUtils.DipsToPoints` (`dips / 96 * 72`).
 const POINTS_PER_DIP: f32 = 72.0 / 96.0;
-/// Points per centimetre, used by Prime's metric grid and margins.
-const POINTS_PER_CM: f32 = 72.0 / 2.54;
 /// Prime's standard margin on US paper (1 in).
 const US_STANDARD_MARGIN_PT: f32 = 72.0;
 
@@ -359,6 +365,7 @@ fn read_mcdx_impl<R: Read + Seek>(reader: R, lenient: bool) -> Result<ImportRepo
     let mut archive = ZipArchive::new(reader).map_err(McdxError::Zip)?;
     let part_name = find_worksheet_part(&archive)?;
     let xml = read_worksheet_xml(&mut archive, &part_name)?;
+    let xml = mark_labels(xml)?;
     let mut parts = McdxParts::new(&mut archive)?;
     let document = Document::parse(&xml).map_err(McdxError::Xml)?;
     let root = document.root_element();
@@ -369,6 +376,7 @@ fn read_mcdx_impl<R: Read + Seek>(reader: R, lenient: bool) -> Result<ImportRepo
         )));
     }
     let mut worksheet = Worksheet::new("");
+    worksheet.result_format = ResultFormat::default();
     let mut warnings = Vec::new();
     let mut regions_found = false;
     for child in root.children() {
@@ -386,6 +394,7 @@ fn read_mcdx_impl<R: Read + Seek>(reader: R, lenient: bool) -> Result<ImportRepo
 
     import_calculation_settings(&mut worksheet, &mut parts, &mut warnings)?;
     import_presentation_settings(&mut worksheet, &mut parts, &mut warnings)?;
+    worksheet.settle_imported_text_styles();
     import_header_footer_parts(&mut worksheet, &mut parts, &mut warnings)?;
     paginate_imported_regions(&mut worksheet, &mut warnings);
     if lenient {
@@ -396,6 +405,104 @@ fn read_mcdx_impl<R: Read + Seek>(reader: R, lenient: bool) -> Result<ImportRepo
         worksheet,
         warnings,
     })
+}
+
+/// Write the labels that matter into the names of a worksheet part.
+///
+/// Prime tells names apart by their label, and stores one with every name. The
+/// names where that makes a difference get a [`NameLabel`]: units and constants
+/// spelled like something else in the worksheet, and everything defined as
+/// neither variable nor function. Labels Prime worked out itself
+/// (`label-is-contextual`) follow from the worksheet again.
+fn mark_labels(xml: String) -> Result<String, McdxError> {
+    let document = Document::parse(&xml).map_err(McdxError::Xml)?;
+    let mut names = Vec::new();
+    // Names used as a variable or function, and those defined as something else.
+    let mut ordinary = HashSet::new();
+    let mut special = HashSet::new();
+    for node in document.descendants() {
+        if !node.is_element() || local_name(node) != "id" {
+            continue;
+        }
+        let Some(text) = node.first_child().filter(Node::is_text) else {
+            continue;
+        };
+        let name = text.text().unwrap_or_default().trim();
+        if name.is_empty() {
+            continue;
+        }
+        let label = explicit_label(node);
+        if label.is_none_or(NameLabel::names_definition) {
+            ordinary.insert(name);
+        } else if is_definition_target(node) {
+            special.insert(name);
+        }
+        if let Some(label) = label {
+            names.push((name, label, text.range()));
+        }
+    }
+    let mut marks = Vec::new();
+    for (name, label, range) in names {
+        let matters = if label.names_definition() {
+            special.contains(name)
+        } else {
+            special.contains(name)
+                || ordinary.contains(name) && matches!(label, NameLabel::Unit | NameLabel::Constant)
+        };
+        if matters && mathcrab_core::is_valid_identifier(name) {
+            // In front of white space around the name, if there is any.
+            let end = range.start + xml[range.clone()].trim_end().len();
+            marks.push((end, label.mark()));
+        }
+    }
+    drop(document);
+    if marks.is_empty() {
+        return Ok(xml);
+    }
+    let mut marked = String::with_capacity(xml.len() + marks.len() * 3);
+    let mut copied = 0;
+    for (end, mark) in marks {
+        marked.push_str(&xml[copied..end]);
+        marked.push(mark);
+        copied = end;
+    }
+    marked.push_str(&xml[copied..]);
+    Ok(marked)
+}
+
+/// Label stored with a name, unless Prime found it from the context.
+fn explicit_label(node: Node<'_, '_>) -> Option<NameLabel> {
+    if attr_local(node, "label-is-contextual") == Some("true") {
+        return None;
+    }
+    let label = attr_local(node, "labels").or_else(|| attr_local(node, "label"))?;
+    // Several labels mean that any of them will do.
+    Some(match label.trim().to_ascii_uppercase().as_str() {
+        "VARIABLE" => NameLabel::Variable,
+        "UNIT" => NameLabel::Unit,
+        "CONSTANT" => NameLabel::Constant,
+        "FUNCTION" => NameLabel::Function,
+        "SYSTEM" => NameLabel::System,
+        _ => return None,
+    })
+}
+
+/// Whether a name is what a definition defines.
+fn is_definition_target(id: Node<'_, '_>) -> bool {
+    let is_first = |node: Node<'_, '_>| {
+        node.prev_siblings()
+            .skip(1)
+            .all(|sibling| !sibling.is_element())
+    };
+    let mut node = id;
+    while let Some(parent) = node.parent().filter(|_| is_first(node)) {
+        match local_name(parent) {
+            "define" | "globalDefine" => return true,
+            "function" | "apply" => node = parent,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Upper bound on pages created while splitting continuous coordinates.
@@ -450,20 +557,6 @@ fn paginate_imported_regions(worksheet: &mut Worksheet, warnings: &mut Vec<McdxW
             format!("regions beyond page {MAX_IMPORTED_PAGES} were moved to the last page"),
         );
     }
-}
-
-/// Whether `page` is one of Prime's US paper sizes (Letter, Legal, Ledger).
-fn is_us_paper(page: Page) -> bool {
-    let (short, long) = if page.width <= page.height {
-        (page.width, page.height)
-    } else {
-        (page.height, page.width)
-    };
-    [(612.0, 792.0), (612.0, 1008.0), (792.0, 1224.0)]
-        .iter()
-        .any(|(width, height): &(f32, f32)| {
-            (short - width).abs() < 1.0 && (long - height).abs() < 1.0
-        })
 }
 
 /// Where Prime's header/footer body starts inside its band.
@@ -947,6 +1040,8 @@ impl Default for XamlContext {
 
 #[derive(Default)]
 struct XamlCollector {
+    /// `Background` of the outermost `FlowDocument`/`Section`.
+    background: Option<String>,
     paragraphs: Vec<Paragraph>,
     current: Option<Paragraph>,
     /// Paragraph/character positions of one-space `Run` placeholders that
@@ -998,8 +1093,10 @@ impl XamlCollector {
 
     fn finish(mut self) -> ParsedText {
         self.flush();
+        let mut document = RichTextDocument::new(self.paragraphs);
+        document.background = self.background;
         ParsedText {
-            document: RichTextDocument::new(self.paragraphs),
+            document,
             placeholders: self.placeholders,
         }
     }
@@ -1104,8 +1201,11 @@ fn parse_named_text_style(raw: &str) -> Option<NamedTextStyle> {
         "heading1" => Some(NamedTextStyle::Heading1),
         "heading2" => Some(NamedTextStyle::Heading2),
         "heading3" => Some(NamedTextStyle::Heading3),
-        "normal" | "body" | "subtitle" => Some(NamedTextStyle::Normal),
-        _ => None,
+        "subtitle" => Some(NamedTextStyle::Subtitle),
+        "normal" | "body" => Some(NamedTextStyle::Normal),
+        "" => None,
+        // Styles added by the worksheet are named by their key.
+        _ => Some(NamedTextStyle::from_name(raw)),
     }
 }
 
@@ -1166,6 +1266,10 @@ fn parse_xaml_block(
             collector.flush();
             let mut block_ctx = ctx.clone();
             apply_xaml_style_attrs(node, &mut block_ctx.style);
+            if depth == 0 {
+                // The color of the block itself, not of its letters.
+                collector.background = block_ctx.style.highlight.take();
+            }
             if let Some(raw) = attr_ci(node, "TextAlignment")
                 && let Some(alignment) = parse_text_alignment(raw)
                 && alignment != TextAlignment::Left
@@ -1399,11 +1503,15 @@ fn parse_xaml_inline_element(
             let url = attr_ci(node, "NavigateUri")
                 .or_else(|| attr_ci(node, "navigate-uri"))
                 .map(str::trim)
-                .filter(|value| !value.is_empty() && !value.chars().any(char::is_whitespace));
+                .filter(|value| !value.is_empty())
+                .map(|value| match value.chars().any(char::is_whitespace) {
+                    true => LinkTarget::parse(value).to_address(),
+                    false => value.to_string(),
+                });
             let mut runs = Vec::new();
             collect_xaml_hyperlink_runs(node, &style, depth + 1, label, &mut runs)?;
             if let Some(url) = url.filter(|url| is_safe_hyperlink_url(url)) {
-                collector.push_hyperlink(url.to_string(), runs, &child_ctx);
+                collector.push_hyperlink(url, runs, &child_ctx);
             } else {
                 for run in runs {
                     collector.push_run(&run.text, &run.style, &child_ctx);
@@ -1722,7 +1830,7 @@ fn extract_xaml_package_rich(package: &[u8], target: &str) -> Result<ParsedText,
 /// or embedded math and can therefore be represented losslessly as plain
 /// [`RegionKind::Text`] for backwards-compatible v0 output.
 fn rich_document_is_plain(document: &RichTextDocument) -> bool {
-    if !document.has_no_embedded_math() {
+    if document.background.is_some() || !document.has_no_embedded_math() {
         return false;
     }
     document.paragraphs.iter().all(|paragraph| {
@@ -1936,12 +2044,16 @@ fn remove_placeholder_space_at(paragraph: &mut Paragraph, offset_chars: usize) -
 struct MathRegionMeta {
     optimize: bool,
     disable_calc: Option<bool>,
+    display_unit: Option<String>,
     result_format: Option<ResultFormatOverride>,
+    math_format: MathFormat,
 }
 
 fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), McdxError> {
     let mut expression_node = None;
     let mut result_format = None;
+    let mut math_format = MathFormat::default();
+    let mut display_unit = None;
     for child in node.children() {
         if !child.is_element() {
             continue;
@@ -1950,7 +2062,7 @@ fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), 
             "resultFormat" => {
                 result_format = Some(parse_result_format_override_node(child));
             }
-            "formattingOverride" => {}
+            "formattingOverride" => math_format = parse_math_format(child),
             name => {
                 if expression_node.replace(child).is_some() {
                     return Err(McdxError::Invalid(format!(
@@ -1968,6 +2080,9 @@ fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), 
         "globalDefine" => parse_global_define(expression_node, 0)?,
         "symEval" | "eval" => {
             let (expr, tail) = parse_evaluation(expression_node, 0)?;
+            if tail.symbolic.is_none() {
+                display_unit = tail.numeric.as_ref().and_then(NumericEval::unit_text);
+            }
             with_tail(Statement::Evaluate(expr), tail)
         }
         _ => Statement::Evaluate(parse_expr(expression_node, 0)?),
@@ -1975,7 +2090,9 @@ fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), 
     let meta = MathRegionMeta {
         optimize: parse_bool_attr(node, "optimize").unwrap_or(false),
         disable_calc: parse_bool_attr(node, "disable-calc"),
+        display_unit,
         result_format,
+        math_format,
     };
     Ok((statement, meta))
 }
@@ -2031,9 +2148,19 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
                 McdxError::Invalid("define target apply has no callee".to_string())
             })?;
             if local_name(callee) != "id" {
-                return Err(McdxError::Unsupported {
-                    element: local_name(callee).to_string(),
-                });
+                // Elements or a column of an array.
+                let elements = parse_expr(target, depth + 1)?;
+                if elements.element_target().is_none() {
+                    return Err(McdxError::Unsupported {
+                        element: local_name(callee).to_string(),
+                    });
+                }
+                let (expr, tail) = parse_evaluation(value, depth + 1)?;
+                let statement = Statement::DefineElements {
+                    target: elements,
+                    expr,
+                };
+                return Ok(with_tail(statement, tail));
             }
             let name = definition_name(&parse_id(callee)?);
             let mut params = Vec::new();
@@ -2140,13 +2267,18 @@ fn parse_function_define(
     ))
 }
 
-/// Symbolic evaluation behind an expression, with the numeric one chained to it.
-type EvaluationTail = Option<(SymbolicSpec, Option<NumericEval>)>;
+/// The symbolic evaluation behind an expression and the numeric one after it.
+#[derive(Default)]
+struct EvaluationTail {
+    symbolic: Option<SymbolicSpec>,
+    numeric: Option<NumericEval>,
+}
 
 fn with_tail(base: Statement, tail: EvaluationTail) -> Statement {
-    match tail {
-        Some((symbolic, numeric)) => base.with_symbolic(symbolic, numeric),
-        None => base,
+    match (tail.symbolic, tail.numeric) {
+        (Some(symbolic), numeric) => base.with_symbolic(symbolic, numeric),
+        (None, Some(numeric)) => base.with_shown_value(numeric),
+        (None, None) => base,
     }
 }
 
@@ -2156,27 +2288,45 @@ fn parse_evaluation(node: Node<'_, '_>, depth: usize) -> Result<(Expr, Evaluatio
     match local_name(node) {
         "symEval" => {
             let (expr, symbolic) = parse_sym_eval(node, depth)?;
-            Ok((expr, Some((symbolic, None))))
+            let tail = EvaluationTail {
+                symbolic: Some(symbolic),
+                numeric: None,
+            };
+            Ok((expr, tail))
         }
         "eval" => {
             let mut children = node.children().filter(Node::is_element);
-            let Some(inner) = children
-                .clone()
-                .find(|child| local_name(*child) == "symEval")
-            else {
-                return Ok((parse_eval(node, depth)?, None));
+            let unit = parse_unit_override(node, depth)?;
+            let numeric = Some(NumericEval { unit });
+            let Some(inner) = children.find(|child| local_name(*child) == "symEval") else {
+                let tail = EvaluationTail {
+                    symbolic: None,
+                    numeric,
+                };
+                return Ok((parse_eval(node, depth)?, tail));
             };
-            let unit = children
-                .find(|child| local_name(*child) == "unitOverride")
-                .and_then(|unit| unit.children().find(Node::is_element))
-                .filter(|unit| local_name(*unit) != "placeholder")
-                .map(|unit| parse_expr(unit, depth + 1))
-                .transpose()?;
             let (expr, symbolic) = parse_sym_eval(inner, depth + 1)?;
-            Ok((expr, Some((symbolic, Some(NumericEval { unit })))))
+            let tail = EvaluationTail {
+                symbolic: Some(symbolic),
+                numeric,
+            };
+            Ok((expr, tail))
         }
-        _ => Ok((parse_expr(node, depth)?, None)),
+        _ => Ok((parse_expr(node, depth)?, EvaluationTail::default())),
     }
+}
+
+/// The unit chosen for the result of an `eval` element, if any.
+fn parse_unit_override(node: Node<'_, '_>, depth: usize) -> Result<Option<Expr>, McdxError> {
+    let unit = node
+        .children()
+        .filter(Node::is_element)
+        .find(|child| local_name(*child) == "unitOverride")
+        .and_then(|unit| unit.children().find(Node::is_element))
+        .filter(|unit| local_name(*unit) != "placeholder")
+        .map(|unit| parse_expr(unit, depth + 1))
+        .transpose()?;
+    Ok(unit.filter(|unit| unit_text(unit).is_some()))
 }
 
 fn parse_sym_eval(node: Node<'_, '_>, depth: usize) -> Result<(Expr, SymbolicSpec), McdxError> {
@@ -2348,7 +2498,7 @@ fn parse_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         "for" | "while" | "tryCatch" | "return" | "break" | "continue" | "localDefine" => {
             parse_single_program_step_expr(node, depth)
         }
-        "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "polyroots" => {
+        "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "Pdesolve" | "polyroots" => {
             parse_solver_expr(node, depth)
         }
         other => unsupported_element_err(other),
@@ -2751,7 +2901,9 @@ fn parse_solver_call(
 fn normalize_solver_name(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
-        "find" | "minimize" | "maximize" | "minerr" | "odesolve" | "polyroots" => lower,
+        "find" | "minimize" | "maximize" | "minerr" | "odesolve" | "pdesolve" | "polyroots" => {
+            lower
+        }
         _ => name.to_string(),
     }
 }
@@ -2760,7 +2912,7 @@ fn normalize_call_name(name: &str) -> String {
     let trimmed = name.trim();
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
-        "odesolve" | "polyroots" => lower,
+        "odesolve" | "pdesolve" | "polyroots" => lower,
         _ => trimmed.to_string(),
     }
 }
@@ -2809,7 +2961,7 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         "id" => parse_id_apply(operator_node, &operands, depth),
         "functionDerivative" => parse_function_derivative_apply(operator_node, operator),
         "apply" => parse_nested_apply(operator_node, operator, &operands, depth),
-        "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "polyroots" => {
+        "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "Pdesolve" | "polyroots" => {
             parse_solver_call(operator_node, &operands, depth)
         }
         other => unsupported_element_err(other),
@@ -4029,7 +4181,21 @@ fn parse_id(node: Node<'_, '_>) -> Result<String, McdxError> {
     if name.is_empty() {
         return Err(McdxError::Invalid("empty <id>".to_string()));
     }
-    Ok(name.to_string())
+    Ok(with_literal_subscript(name))
+}
+
+/// Prime writes a literal subscript between two `₊`: `F₊max₊`.
+fn with_literal_subscript(name: &str) -> String {
+    let parts: Vec<&str> = name.split('₊').collect();
+    let [base, subscript, ""] = parts[..] else {
+        return name.to_string();
+    };
+    let dotted = format!("{base}.{subscript}");
+    if mathcrab_core::function_doc(&dotted).is_some_and(|doc| doc.name == dotted) {
+        dotted
+    } else {
+        format!("{base}_{subscript}")
+    }
 }
 
 /// Characters Prime accepts inside a compound unit name such as `km/h`.
@@ -4227,8 +4393,11 @@ fn import_calculation_settings<R: Read + Seek>(
                 if let Some(value) = parse_bool_attr(child, "matrix-strict-singularity-check") {
                     calc.strict_singularity_check = value;
                 }
-                if let Some(value) = parse_bool_attr(child, "exact-boolean") {
-                    calc.exact_boolean = value;
+                // Without the attribute Mathcad compares with a tolerance, unlike
+                // in a new worksheet, which has it set.
+                calc.exact_boolean = parse_bool_attr(child, "exact-boolean").unwrap_or(false);
+                if let Some(value) = parse_bool_attr(child, "strings-use-origin") {
+                    calc.strings_use_origin = value;
                 }
                 if let Some(value) = parse_bool_attr(child, "units-in-symbolics") {
                     calc.units_in_symbolics = value;
@@ -4244,7 +4413,6 @@ fn import_calculation_settings<R: Read + Seek>(
                 }
                 worksheet.calculation = calc;
                 for (attr, key) in [
-                    ("strings-use-origin", "strings_use_origin"),
                     ("bin-oct-hex-mode", "bin_oct_hex_mode"),
                     ("optimize-expressions", "optimize_expressions"),
                 ] {
@@ -4349,6 +4517,187 @@ fn import_calculation_settings<R: Read + Seek>(
     Ok(())
 }
 
+/// Name of the style Prime keeps the look of new text blocks in.
+const CONTENT_TEXT_STYLE: &str = "areaLayoutStyle";
+
+/// Math font Prime ships and uses unless another one is chosen.
+const PRIME_MATH_FAMILY: &str = "Mathcad UniMath Prime";
+
+/// Family name without the path Prime puts before the fonts it ships.
+fn font_family_name(raw: &str) -> Option<String> {
+    let family = raw.rsplit('#').next().unwrap_or(raw).trim();
+    (!family.is_empty()
+        && !family.eq_ignore_ascii_case("inherit")
+        && family.len() <= MAX_FONT_FAMILY_BYTES_CAP
+        && !family.chars().any(char::is_control))
+    .then(|| family.to_string())
+}
+
+fn font_size_in_points(raw: &str) -> Option<f32> {
+    let size = raw.trim().parse::<f32>().ok()?;
+    (size.is_finite() && size > 0.0 && size <= MAX_FONT_SIZE_PT).then_some(size)
+}
+
+/// Prime stores its automatic color as opaque black.
+fn chosen_ink(raw: &str) -> Option<String> {
+    normalize_color(raw)
+        .filter(|color| !matches!(color.to_ascii_lowercase().as_str(), "#ff000000" | "#000000"))
+}
+
+/// Read the attributes of a `formatting` or `formattingOverride` element.
+fn parse_math_format(node: Node<'_, '_>) -> MathFormat {
+    MathFormat {
+        font_family: attr_local(node, "FontFamily").and_then(font_family_name),
+        font_size: attr_local(node, "FontSize").and_then(font_size_in_points),
+        bold: parse_bool_attr(node, "Bold"),
+        italic: parse_bool_attr(node, "Italic"),
+        underline: parse_bool_attr(node, "Underline"),
+        color: attr_local(node, "ForegroundColor").and_then(normalize_color),
+        highlight: attr_local(node, "BackgroundColor").and_then(normalize_color),
+    }
+}
+
+/// The worksheet's format without what Prime writes for its own defaults.
+fn worksheet_math_format(mut format: MathFormat) -> MathFormat {
+    format.font_family = format
+        .font_family
+        .filter(|family| family != PRIME_MATH_FAMILY);
+    for flag in [&mut format.bold, &mut format.italic, &mut format.underline] {
+        *flag = flag.filter(|on| *on);
+    }
+    format.color = format.color.as_deref().and_then(chosen_ink);
+    format
+}
+
+/// Read the look of new text blocks from its `textStyle` element, whose font
+/// size is in points.
+fn parse_text_defaults(node: Node<'_, '_>) -> TextDefaults {
+    let is = |name: &str, value: &str| {
+        attr_local(node, name).is_some_and(|raw| raw.trim().eq_ignore_ascii_case(value))
+    };
+    let decorated = |name: &str| {
+        node.descendants()
+            .any(|part| parse_bool_attr(part, name) == Some(true))
+    };
+    let color = attr_local(node, "foreground").and_then(chosen_ink);
+    let font_family = attr_local(node, "font-family").and_then(font_family_name);
+    let weight = attr_local(node, "font-weight")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    TextDefaults {
+        style: TextRunStyle {
+            font_family,
+            font_size: attr_local(node, "font-size").and_then(font_size_in_points),
+            bold: ["bold", "heavy", "black"]
+                .iter()
+                .any(|name| weight.contains(name)),
+            italic: is("font-style", "Italic") || is("font-style", "Oblique"),
+            underline: decorated("underline"),
+            strikethrough: decorated("strikethrough"),
+            script: TextScript::Normal,
+            color,
+            highlight: None,
+        },
+        background: attr_local(node, "background").and_then(normalize_color),
+    }
+}
+
+/// Text styles that only describe how blocks without a style look.
+const LAYOUT_TEXT_STYLES: [&str; 3] =
+    [CONTENT_TEXT_STYLE, "headerLayoutStyle", "footerLayoutStyle"];
+
+fn text_style_key<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    attr_local(node, "style-key").or_else(|| attr_local(node, "name"))
+}
+
+/// Read the named styles below the `textRendering` element.
+fn import_text_styles(worksheet: &mut Worksheet, rendering: Node<'_, '_>) {
+    let nodes: Vec<Node<'_, '_>> = rendering
+        .descendants()
+        .filter(|node| local_name(*node) == "textStyle")
+        .filter(|node| text_style_key(*node).is_some_and(|key| !LAYOUT_TEXT_STYLES.contains(&key)))
+        .take(MAX_TEXT_STYLES)
+        .collect();
+    for node in &nodes {
+        let Some(id) = text_style_key(*node).and_then(parse_named_text_style) else {
+            continue;
+        };
+        let mut style = TextStyle::built_in(NamedTextStyle::Normal);
+        style.id = id;
+        // The styles this one is based on, starting with the most general.
+        let mut chain = vec![*node];
+        while let Some(base) = attr_local(chain[chain.len() - 1], "based-on-key")
+            .and_then(|key| {
+                nodes
+                    .iter()
+                    .find(|node| text_style_key(**node) == Some(key))
+            })
+            .filter(|base| !chain.contains(base))
+        {
+            chain.push(*base);
+        }
+        for node in chain.into_iter().rev() {
+            apply_text_style_attrs(node, &mut style);
+        }
+        style.format.font_size.get_or_insert(PRIME_TEXT_SIZE);
+        style.name = match id.custom_id() {
+            Some(_) => attr_local(*node, "name")
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            None => TextStyle::built_in(id).name,
+        };
+        if style.name.is_empty()
+            || style.name.len() > MAX_TEXT_STYLE_NAME_BYTES
+            || worksheet.text_styles.is_name_taken(&style.name, Some(id))
+        {
+            style.name = worksheet.text_styles.free_name("Style");
+        }
+        worksheet.text_styles.insert(style);
+    }
+}
+
+/// Take over what a `textStyle` element says about a style.
+fn apply_text_style_attrs(node: Node<'_, '_>, style: &mut TextStyle) {
+    let look = parse_text_defaults(node);
+    let has = |name: &str| attr_local(node, name).is_some();
+    let format = &mut style.format;
+    if look.style.font_family.is_some() {
+        format.font_family = look.style.font_family;
+    }
+    if look.style.font_size.is_some() {
+        format.font_size = look.style.font_size;
+    }
+    if has("font-weight") {
+        format.bold = look.style.bold;
+    }
+    if has("font-style") {
+        format.italic = look.style.italic;
+    }
+    if (node.descendants()).any(|part| local_name(part).eq_ignore_ascii_case("textDecorations")) {
+        format.underline = look.style.underline;
+        format.strikethrough = look.style.strikethrough;
+    }
+    if has("foreground") {
+        format.color = look.style.color;
+    }
+    if has("background") {
+        format.highlight = look.background;
+    }
+    if let Some(alignment) = attr_local(node, "text-align").and_then(parse_text_alignment) {
+        style.alignment = alignment;
+    }
+    if let Some(marker) = attr_local(node, "marker-style") {
+        style.list_kind = match marker.trim().to_ascii_lowercase().as_str() {
+            "none" | "" => ListKind::None,
+            "decimal" | "lowerlatin" | "upperlatin" | "lowerroman" | "upperroman" => {
+                ListKind::Numbered
+            }
+            _ => ListKind::Bullet,
+        };
+    }
+}
+
 fn import_presentation_settings<R: Read + Seek>(
     worksheet: &mut Worksheet,
     parts: &mut McdxParts<'_, R>,
@@ -4385,6 +4734,9 @@ fn import_presentation_settings<R: Read + Seek>(
     for child in root.children().filter(Node::is_element) {
         match local_name(child) {
             "pageModel" => {
+                if let Some(enabled) = parse_bool_attr(child, "spell-check-enabled") {
+                    worksheet.spelling.enabled = enabled;
+                }
                 let paper = attr_local(child, "paper-code").unwrap_or("Letter");
                 let orientation = attr_local(child, "orientation").unwrap_or("Portrait");
                 let width_attr = parse_f64_attr(child, "page-width").filter(|value| *value > 0.0);
@@ -4446,6 +4798,15 @@ fn import_presentation_settings<R: Read + Seek>(
                 if let Some(value) = parse_bool_attr(child, "show-hf-grid") {
                     presentation.show_hf_grid = value;
                 }
+                presentation.show_major_grid =
+                    parse_bool_attr(child, "useMajorGridLines").unwrap_or(false);
+                if let Some(color) = attr_local(child, "page-background-color")
+                    .and_then(crate::PagePresentation::parse_background)
+                {
+                    // Prime writes its standard paper into every file. It is
+                    // the plain page, which also follows the theme here.
+                    presentation.background = Some(color).filter(|color| *color != PRIME_PAPER);
+                }
                 worksheet.page_presentation = presentation;
 
                 if let Some(value) = attr_local(child, "starting-page-number")
@@ -4482,7 +4843,26 @@ fn import_presentation_settings<R: Read + Seek>(
                     }
                 }
             }
+            "textRendering" => {
+                worksheet.spelling.language = attr_local(child, "ProofingLanguage")
+                    .filter(|tag| crate::SpellingSettings::is_language_tag(tag))
+                    .map(str::to_owned);
+                if let Some(style) = child.descendants().find(|node| {
+                    local_name(*node) == "textStyle"
+                        && attr_local(*node, "style-key").or_else(|| attr_local(*node, "name"))
+                            == Some(CONTENT_TEXT_STYLE)
+                }) {
+                    worksheet.text_defaults = parse_text_defaults(style);
+                }
+                import_text_styles(worksheet, child);
+            }
             "mathRendering" => {
+                if let Some(formatting) = child
+                    .children()
+                    .find(|grandchild| local_name(*grandchild) == "formatting")
+                {
+                    worksheet.math_format = worksheet_math_format(parse_math_format(formatting));
+                }
                 if let Some(results) = child
                     .children()
                     .filter(Node::is_element)
@@ -4924,6 +5304,15 @@ fn parse_field_text<R: Read + Seek>(
 fn header_footer_contents_from_text_document(
     document: &RichTextDocument,
 ) -> Vec<HeaderFooterContent> {
+    // Header and footer items have no background of their own.
+    let mut document = document.clone();
+    if let Some(background) = document.background.take() {
+        for inline in document.paragraphs.iter_mut().flat_map(|p| &mut p.inlines) {
+            if let InlineNode::Run { style, .. } = inline {
+                style.highlight.get_or_insert_with(|| background.clone());
+            }
+        }
+    }
     let paragraph_formatted = |paragraph: &Paragraph| -> bool {
         if paragraph.style.alignment != TextAlignment::Left
             || paragraph.style.list_kind != ListKind::None
@@ -5162,7 +5551,10 @@ struct RegionFlags {
     disable_calc: bool,
     show_border: bool,
     optimize: bool,
+    display_unit: Option<String>,
     result_format: Option<ResultFormatOverride>,
+    math_format: MathFormat,
+    tag: Option<String>,
 }
 
 struct ParsedRegion {
@@ -5234,8 +5626,10 @@ fn build_parsed_region(
         disable_calc: flags.disable_calc,
         show_border: flags.show_border,
         optimize: flags.optimize,
-        display_unit: None,
+        display_unit: flags.display_unit.clone(),
         result_format: flags.result_format.clone(),
+        math_format: flags.math_format.clone(),
+        tag: flags.tag.clone(),
     };
     Ok(ParsedRegion { region, size })
 }
@@ -5294,8 +5688,18 @@ fn base_region_flags(region: Node<'_, '_>) -> RegionFlags {
         disable_calc: parse_bool_attr(region, "disable-calc").unwrap_or(false),
         show_border: parse_bool_attr(region, "show-border").unwrap_or(false),
         optimize: false,
+        display_unit: None,
         result_format: None,
+        math_format: MathFormat::default(),
+        tag: attr_local(region, "tag").and_then(imported_tag),
     }
+}
+
+/// Tag of a block as Prime saved it, shortened to what a tag can be.
+fn imported_tag(tag: &str) -> Option<String> {
+    let shown = tag.trim().chars().filter(|ch| !ch.is_control());
+    let tag: String = shown.take(crate::links::MAX_TAG_CHARS).collect();
+    Some(tag).filter(|tag| !tag.is_empty())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5331,13 +5735,9 @@ fn dispatch_region_content<R: Read + Seek>(
         "spec-table" => handle_region_spec_table(
             child, region, position, size, region_id, worksheet, warnings, depth,
         ),
-        "pageBreak" => Ok(vec![build_parsed_region(
-            worksheet,
-            &base_region_flags(region),
-            position,
-            size,
-            RegionKind::PageBreak,
-        )?]),
+        // The stored positions already include the space a break makes, so the
+        // content after it lands on the right page without it.
+        "pageBreak" => Ok(Vec::new()),
         "picture" => handle_region_picture(
             child, region, position, size, region_id, worksheet, parts, warnings,
         ),
@@ -5393,6 +5793,8 @@ fn handle_region_math(
             let mut flags = base_region_flags(region);
             flags.optimize = meta.optimize;
             flags.result_format = meta.result_format;
+            flags.math_format = meta.math_format;
+            flags.display_unit = meta.display_unit;
             if let Some(disable) = meta.disable_calc {
                 flags.disable_calc = disable;
             }
@@ -5961,9 +6363,19 @@ fn parse_text_document_from_node<R: Read + Seek>(
 ) -> Result<ParsedText, McdxError> {
     if let Some(item_idref) = attr_local(text_node, "item-idref")
         && !item_idref.trim().is_empty()
-        && let Some(document) = parts.flow_document_rich(part, item_idref.trim())?
+        && let Some(mut parsed) = parts.flow_document_rich(part, item_idref.trim())?
     {
-        return Ok(document);
+        // Prime writes the look of the whole block to an empty `FlowDocument`
+        // beside the packaged content, which cannot hold a background.
+        if let Some(background) = text_node
+            .children()
+            .find(|child| child.is_element() && local_name(*child) == "FlowDocument")
+            .and_then(|flow| attr_ci(flow, "Background"))
+            .and_then(normalize_color)
+        {
+            parsed.document.background = Some(background);
+        }
+        return Ok(parsed);
     }
     let mut collector = XamlCollector::default();
     let ctx = XamlContext::default();
@@ -6114,7 +6526,7 @@ fn parse_reference_content(
         last.push_str(".mcrab");
     }
     let path = segments.join("/");
-    Ok(Ok(IncludeWorksheet { path }))
+    Ok(Ok(IncludeWorksheet { path, copy: None }))
 }
 
 fn parse_spec_table_content(
@@ -6358,11 +6770,13 @@ fn parse_solveblock_content<R: Read + Seek>(
             )?;
             for item in parsed.drain(..) {
                 let role = explicit_role.unwrap_or_else(|| match &item.region.kind {
-                    RegionKind::Math(Statement::Define { .. }) => SolveBlockRole::Guess,
+                    RegionKind::Math(
+                        Statement::Define { .. } | Statement::DefineElements { .. },
+                    ) => SolveBlockRole::Guess,
                     RegionKind::Math(Statement::Evaluate(Expr::Call { name, .. }))
                         if matches!(
                             name.to_ascii_lowercase().as_str(),
-                            "find" | "minimize" | "maximize" | "minerr" | "odesolve"
+                            "find" | "minimize" | "maximize" | "minerr" | "odesolve" | "pdesolve"
                         ) =>
                     {
                         SolveBlockRole::Solver
@@ -6455,7 +6869,6 @@ fn parse_plot_content<R: Read + Seek>(
         ));
     };
     let show_axis_expressions = parse_bool_attr(plot_node, "show-axis-expressions").unwrap_or(true);
-    let background_type = attr_local(plot_node, "background-type").unwrap_or("paper");
     let title = parse_plot_title(kind_node, parts, warnings, region_id, depth)?;
     let legend = parse_plot_legend(kind_node);
 
@@ -6530,6 +6943,7 @@ fn parse_plot_content<R: Read + Seek>(
                     line_style: style.line_style,
                     thickness: style.thickness,
                     symbol: style.symbol,
+                    points: style.points,
                     symbol_size: style.symbol_size,
                     color: style.color.unwrap_or_else(|| PlotColor::palette(index)),
                     x_axis: 0,
@@ -6541,7 +6955,6 @@ fn parse_plot_content<R: Read + Seek>(
             }
             region.plot.gridlines = build_grid_spec(primary_x, primary_y);
             region.plot.markers = combine_markers(primary_x, primary_y);
-            region.plot.background = background_for_type(background_type);
             region.plot.legend = legend;
             Ok(Some(region))
         }
@@ -6608,6 +7021,7 @@ fn parse_plot_content<R: Read + Seek>(
                     line_style: style.line_style,
                     thickness: style.thickness,
                     symbol: style.symbol,
+                    points: style.points,
                     symbol_size: style.symbol_size,
                     color: style.color.unwrap_or_else(|| PlotColor::palette(index)),
                     x_axis: 0,
@@ -6619,7 +7033,6 @@ fn parse_plot_content<R: Read + Seek>(
             }
             region.plot.gridlines = build_grid_spec(primary_angular, primary_radial);
             region.plot.markers = combine_markers(primary_angular, primary_radial);
-            region.plot.background = background_for_type(background_type);
             region.plot.legend = legend;
             Ok(Some(region))
         }
@@ -6724,6 +7137,7 @@ fn parse_plot_content<R: Read + Seek>(
                     line_style: style.line_style,
                     thickness: style.thickness,
                     symbol: style.symbol,
+                    points: style.points,
                     symbol_size: style.symbol_size,
                     color: style.color.unwrap_or_else(|| PlotColor::palette(index)),
                     x_axis: 0,
@@ -6735,7 +7149,6 @@ fn parse_plot_content<R: Read + Seek>(
             }
             region.plot.gridlines = build_grid_spec(x_axes.first(), y_axes.first());
             region.plot.markers = combine_markers(x_axes.first(), y_axes.first());
-            region.plot.background = background_for_type(background_type);
             region.plot.legend = legend;
             Ok(Some(region))
         }
@@ -6925,11 +7338,31 @@ fn parse_plot_axis(node: Node<'_, '_>, depth: usize) -> Result<ParsedPlotAxis, M
     let equations = parse_plot_equations(node, depth)?;
     let mut grid_lines = None;
     let mut grid_color = None;
-    if let Some(axis_grid) = find_child_local(node, "axisGrid")
-        && let Some(lines) = find_child_local(axis_grid, "gridLines")
-    {
-        grid_lines = parse_bool_attr(lines, "display");
-        grid_color = attr_local(lines, "color").and_then(parse_plot_color);
+    if let Some(axis_grid) = find_child_local(node, "axisGrid") {
+        // Mathcad leaves the attribute out for everything that is hidden.
+        let shown = |name| {
+            find_child_local(axis_grid, name)
+                .map(|child| parse_bool_attr(child, "display").unwrap_or(false))
+        };
+        grid_lines = shown("gridLines");
+        grid_color = find_child_local(axis_grid, "gridLines")
+            .and_then(|lines| attr_local(lines, "color"))
+            .and_then(parse_plot_color);
+        spec.show_ticks = shown("tickMarks").unwrap_or(true);
+        spec.show_tick_values = shown("gridLabels").unwrap_or(true);
+    }
+    if let Some(number_format) = find_child_local(node, "numberFormat") {
+        let mut format = ResultFormat::default();
+        apply_result_format_node(number_format, &mut format);
+        spec.tick_format = match format.number_style {
+            NumberStyle::Decimal => TickFormat::Decimal,
+            NumberStyle::Scientific => TickFormat::Scientific,
+            NumberStyle::Engineering => TickFormat::Engineering,
+            _ => TickFormat::Automatic,
+        };
+        if spec.tick_format != TickFormat::Automatic && format.show_trailing_zeros {
+            spec.tick_decimals = Some(format.precision.min(MAX_TICK_DECIMALS));
+        }
     }
     let mut markers = Vec::new();
     if let Some(markers_node) = find_child_local(node, "markers") {
@@ -7054,6 +7487,11 @@ fn statement_to_source(statement: &Statement) -> Option<String> {
     match statement {
         Statement::Evaluate(expr) => Some(expr_to_source(expr)),
         Statement::Define { name, expr } => Some(format!("{name} := {}", expr_to_source(expr))),
+        Statement::DefineElements { target, expr } => Some(format!(
+            "{} := {}",
+            expr_to_source(target),
+            expr_to_source(expr)
+        )),
         Statement::GlobalDefine { name, expr } => {
             Some(format!("{name} ≡ {}", expr_to_source(expr)))
         }
@@ -7063,7 +7501,9 @@ fn statement_to_source(statement: &Statement) -> Option<String> {
             expr_to_source(body)
         )),
         Statement::SymbolicEval { expr, .. } => Some(expr_to_source(expr)),
-        Statement::SymbolicChain { base, .. } => statement_to_source(base),
+        Statement::SymbolicChain { base, .. } | Statement::ShownDefinition { base, .. } => {
+            statement_to_source(base)
+        }
     }
 }
 
@@ -7375,6 +7815,7 @@ struct TraceStyleInfo {
     symbol: SymbolKind,
     symbol_size: f64,
     color: Option<PlotColor>,
+    points: Option<usize>,
 }
 
 impl TraceStyleInfo {
@@ -7384,16 +7825,17 @@ impl TraceStyleInfo {
             style: TraceStyle::Lines,
             line_style: PlotLineStyle::Solid,
             thickness: 1.0,
-            symbol: SymbolKind::Circle,
+            symbol: SymbolKind::None,
             symbol_size: 3.0,
             color: Some(PlotColor::palette(index)),
+            points: None,
         }
     }
 }
 
 fn parse_plot_trace_styles(
     kind_node: Node<'_, '_>,
-    _kind: PlotKind,
+    kind: PlotKind,
 ) -> Result<Vec<TraceStyleInfo>, McdxError> {
     let mut styles = Vec::new();
     let Some(traces_node) = find_child_local(kind_node, "traces") else {
@@ -7406,35 +7848,25 @@ fn parse_plot_trace_styles(
         let mut info = TraceStyleInfo::default_for(styles.len());
         if let Some(style_node) = find_child_local(trace, "traceStyle") {
             let style_text = element_text(style_node).trim().to_ascii_lowercase();
-            let symbol = attr_local(style_node, "symbol")
-                .map(parse_plot_symbol)
-                .unwrap_or(SymbolKind::Circle);
-            let has_symbol = attr_local(style_node, "symbol")
-                .is_some_and(|value| !value.trim().eq_ignore_ascii_case("none"));
             info.style = match style_text.as_str() {
-                "columns" | "bars" | "boxes" => TraceStyle::Bar,
+                "columns" => TraceStyle::Column,
+                "bars" => TraceStyle::Bar,
+                "boxes" => TraceStyle::Box,
+                "errors" => TraceStyle::Error,
                 "stems" => TraceStyle::Stem,
-                "effects" => TraceStyle::Lines,
-                "lines" | "" => {
-                    if has_symbol {
-                        TraceStyle::LinesAndPoints
-                    } else {
-                        TraceStyle::Lines
-                    }
-                }
-                "curve" | "surface" | "waterfall" => TraceStyle::Lines,
+                "effects" => TraceStyle::Effects,
+                "waterfall" => TraceStyle::Waterfall,
                 _ => TraceStyle::Lines,
             };
-            if has_symbol {
-                info.symbol = symbol;
-                if let Some(weight) = parse_f64_attr(style_node, "symbol-weight")
-                    && weight.is_finite()
-                    && weight > 0.0
-                {
-                    info.symbol_size = weight.clamp(0.5, 9.0) * 2.0;
-                }
-            } else if info.style == TraceStyle::Points {
-                info.symbol = symbol;
+            info.symbol = attr_local(style_node, "symbol")
+                .map(parse_plot_symbol)
+                .unwrap_or_default();
+            if let Some(weight) = parse_f64_attr(style_node, "symbol-weight")
+                && info.symbol != SymbolKind::None
+                && weight.is_finite()
+                && weight > 0.0
+            {
+                info.symbol_size = weight.clamp(0.5, 9.0) * 2.0;
             }
             info.line_style = attr_local(style_node, "line-style")
                 .map(parse_plot_line_style)
@@ -7447,6 +7879,16 @@ fn parse_plot_trace_styles(
                 info.color.get_or_insert(text);
             }
         }
+        // The usual numbers of points are left out, so that Mathcrab chooses
+        // the points where the curve needs them.
+        let usual = if kind == PlotKind::Xy || kind == PlotKind::Polar {
+            500
+        } else {
+            41
+        };
+        info.points = attr_local(trace, "num-of-points")
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|points| *points >= 2 && *points != usual);
         if let Some(label) = find_child_local(trace, "traceLabel") {
             let text = element_text(label).trim().to_string();
             if !text.is_empty() {
@@ -7507,7 +7949,11 @@ fn parse_plot_line_style(raw: &str) -> PlotLineStyle {
         .filter(|ch| !ch.is_whitespace() && *ch != '-' && *ch != '_')
         .flat_map(char::to_lowercase)
         .collect();
-    if normalized.contains("dashdot") {
+    if normalized == "none" {
+        PlotLineStyle::None
+    } else if normalized.contains("dashdotdot") {
+        PlotLineStyle::DashDotDot
+    } else if normalized.contains("dashdot") {
         PlotLineStyle::DashDot
     } else if normalized.contains("dash") {
         PlotLineStyle::Dashed
@@ -7522,10 +7968,17 @@ fn parse_plot_symbol(raw: &str) -> SymbolKind {
     match raw.trim().to_ascii_lowercase().as_str() {
         "x" => SymbolKind::Cross,
         "plus" => SymbolKind::Plus,
-        "rectangle" | "filledrectangle" | "box" => SymbolKind::Square,
-        "rhombus" | "filledrhombus" => SymbolKind::Diamond,
-        "triangle" | "filledtriangle" => SymbolKind::Triangle,
-        _ => SymbolKind::Circle,
+        "point" | "filledcircle" => SymbolKind::Circle,
+        "filledrectangle" | "box" => SymbolKind::Square,
+        "filledrhombus" => SymbolKind::Diamond,
+        "filledtriangle" => SymbolKind::Triangle,
+        "filledstar" => SymbolKind::Star,
+        "circle" => SymbolKind::HollowCircle,
+        "rectangle" => SymbolKind::HollowSquare,
+        "rhombus" => SymbolKind::HollowDiamond,
+        "triangle" => SymbolKind::HollowTriangle,
+        "star" => SymbolKind::HollowStar,
+        _ => SymbolKind::None,
     }
 }
 
@@ -7558,16 +8011,6 @@ fn combine_markers(
     markers
 }
 
-fn background_for_type(background_type: &str) -> BackgroundSpec {
-    let color = match background_type.trim().to_ascii_lowercase().as_str() {
-        "white" => PlotColor::WHITE,
-        "transparent" => PlotColor::WHITE,
-        "paper" | "" => PlotColor::rgb(246, 250, 246),
-        _ => PlotColor::WHITE,
-    };
-    BackgroundSpec { color }
-}
-
 fn parse_plot_legend(kind_node: Node<'_, '_>) -> LegendSpec {
     let mut legend = LegendSpec::default();
     let Some(legend_node) = find_child_local(kind_node, "legend") else {
@@ -7584,4 +8027,17 @@ fn parse_plot_legend(kind_node: Node<'_, '_>) -> LegendSpec {
         };
     }
     legend
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_literal_subscript;
+
+    #[test]
+    fn literal_subscripts_of_functions_and_variables() {
+        assert_eq!(with_literal_subscript("J0₊sc₊"), "J0.sc");
+        assert_eq!(with_literal_subscript("clear₊sym₊"), "clear.sym");
+        assert_eq!(with_literal_subscript("F₊max₊"), "F_max");
+        assert_eq!(with_literal_subscript("F"), "F");
+    }
 }
