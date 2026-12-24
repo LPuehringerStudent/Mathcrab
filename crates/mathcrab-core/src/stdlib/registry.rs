@@ -506,6 +506,54 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
     ),
     // Calculus
     FunctionDoc::new(
+        "discontPoints",
+        Calculus,
+        "discontPoints(F, x, [a, b])",
+        "Points where F is not continuous, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "globalExtrema",
+        Calculus,
+        "globalExtrema(F, x, [a, b])",
+        "Lowest and highest values of F with their points, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "globalMaxima",
+        Calculus,
+        "globalMaxima(F, x, [a, b])",
+        "Highest value of F with its points, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "globalMinima",
+        Calculus,
+        "globalMinima(F, x, [a, b])",
+        "Lowest value of F with its points, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "isContinuous",
+        Calculus,
+        "isContinuous(F, x, [a, b])",
+        "1 if F has no point where it is not continuous, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "localExtrema",
+        Calculus,
+        "localExtrema(F, x, [a, b])",
+        "Local minima and maxima of F with their points, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "localMaxima",
+        Calculus,
+        "localMaxima(F, x, [a, b])",
+        "Local maxima of F with their points, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
+        "localMinima",
+        Calculus,
+        "localMinima(F, x, [a, b])",
+        "Local minima of F with their points, for symbolic evaluation.",
+    ),
+    FunctionDoc::new(
         "deriv",
         Calculus,
         "deriv(f, x, [n])",

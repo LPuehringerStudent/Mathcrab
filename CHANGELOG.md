@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Function analysis in symbolic evaluation: `discontPoints` and `isContinuous`,
+  and `localMinima`, `localMaxima`, `localExtrema`, `globalMinima`,
+  `globalMaxima` and `globalExtrema`, on the whole range or on an interval. With
+  `fully` the points of a periodic function are families with `_n` (#216).
+- `solve` handles `3·sin(x) + 4·cos(x) = 2` and equations in which every term has
+  the same exponential, and `(√13)^3` is shortened to `13·√13`.
 - Curve fitting with confidence limits: `LeastSquaresFit`, `confidence`,
   `rationalfit` and `rationalfitnp`, and splines that find their own knots:
   `Spline2`, `Binterp` and `DWS` (#216).

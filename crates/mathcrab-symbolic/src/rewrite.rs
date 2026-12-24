@@ -586,6 +586,27 @@ impl RewriteRule for RadicalRule {
                         conditions: Vec::new(),
                     }));
                 }
+                // sqrt(13)^3 = 13*sqrt(13)
+                if let SymbolicExpr::Exact(value) = exponent.as_ref()
+                    && let SymbolicExpr::Call {
+                        function: SymbolicFunction::Builtin(BuiltinFunction::Sqrt),
+                        args,
+                    } = base.as_ref()
+                    && let [SymbolicExpr::Exact(inside)] = args.as_slice()
+                    && inside.is_positive()
+                    && let Some(power) = value.as_integer()
+                    && power > 2
+                    && let Ok(half) = i32::try_from(power / 2)
+                {
+                    let outside = inside.pow_i32(half, context.budget)?;
+                    return Ok(Some(RewriteResult {
+                        expr: SymbolicExpr::Mul(vec![
+                            SymbolicExpr::Exact(outside),
+                            (**base).clone(),
+                        ]),
+                        conditions: Vec::new(),
+                    }));
+                }
                 Ok(None)
             }
             _ => Ok(None),
