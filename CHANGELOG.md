@@ -326,6 +326,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place (#196).
 
 ### Changed
+- Blocks can no longer be in the page margins, only headers and footers. Moving,
+  resizing, pasting and inserting stop at the margin. Math that gets too wide
+  while typing moves to the left and then gets a smaller font, text wraps, and
+  images, tables and plots become smaller. A block that grows over the end of a
+  page goes on the next one.
+- A worksheet or template whose blocks reach into the margins opens with margins
+  that hold them. The left and right margins are always equal then, and the
+  content moves along by less than a grid square to stay on the lines. Top and
+  bottom are fitted separately.
 - `²`, `³` and the other superscript digits type a power in math, like `^2`. When
   the digit is deleted, the empty exponent stays for another value.
 - Empty cells are `NaN` in `READEXCEL`, as in Mathcad, instead of 0 (#211).
@@ -390,6 +399,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Dragging the corner of an image no longer makes it grow much faster than the
+  pointer moves.
+- Tables no longer get 8 pt smaller when their resizing starts.
 - HTML files no longer show the position of plain text blocks as text.
 - A vector from a function and one written as `[1; 2]` can be added, subtracted,
   multiplied and divided: `sort(v) - v` works, and `[1; 2]·[3; 4]` is the dot

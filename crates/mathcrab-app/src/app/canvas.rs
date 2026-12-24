@@ -153,6 +153,50 @@ impl MathcrabApp {
     /// next page if there is no room left. Call it before the undo step is
     /// recorded, so that both are one step.
     pub(super) fn settle_new_block(&mut self, id: u64) {
+        self.settle_block(id, true);
+    }
+
+    /// Send blocks to the next page that have grown over the bottom margin and
+    /// would cover the block above them if they were only moved up. Returns
+    /// whether there were any.
+    pub(super) fn move_overflow_to_next_page(&mut self) -> bool {
+        let layout = &self.sheet.layout;
+        let covers = |a: DocRect, b: DocRect| {
+            a.x + 1.0 < b.right()
+                && b.x + 1.0 < a.right()
+                && a.y + 1.0 < b.bottom()
+                && b.y + 1.0 < a.bottom()
+        };
+        let rect = |id: u64| {
+            let at = layout.placement(id)?;
+            Some((
+                at.page,
+                DocRect::new(at.pos.x, at.pos.y, at.bounds.width, at.bounds.height),
+            ))
+        };
+        let overflowing: Vec<u64> = (layout.moved_inside.iter())
+            .filter(|(_, shift)| shift.y < -1.0)
+            .map(|(&id, _)| id)
+            .filter(|&id| {
+                let Some((page, own)) = rect(id) else {
+                    return false;
+                };
+                own.height <= self.page_grid(page).rect().height
+                    && (self.document.worksheet.regions().iter())
+                        .filter(|other| other.id != id && other.pos.y < own.bottom())
+                        .filter_map(|other| rect(other.id))
+                        .any(|(other_page, other)| other_page == page && covers(own, other))
+            })
+            .collect();
+        for &id in &overflowing {
+            self.settle_block(id, false);
+        }
+        !overflowing.is_empty()
+    }
+
+    /// See [`Self::settle_new_block`]. With `up`, a block that is too close to
+    /// the end of the page may also move up into free space.
+    fn settle_block(&mut self, id: u64, up: bool) {
         self.structure_revision = self.structure_revision.wrapping_add(1);
         self.sync_sheet_if_needed();
         let boxes = |page: usize| -> Vec<(u64, DocRect)> {
@@ -213,7 +257,7 @@ impl MathcrabApp {
             let top = if page == start { own.y } else { grid.origin.y };
             let free = grid.free_row(top, bottom, own, &taken).or_else(|| {
                 // Too close to the end of the page: move up as far as needed.
-                (page == start && area.is_none())
+                (up && page == start && area.is_none())
                     .then(|| grid.free_row_above(top, bottom, own, &taken))
                     .flatten()
             });
@@ -465,6 +509,7 @@ impl MathcrabApp {
         if !moved.iter().any(|region| region.id == id) {
             moved = moved_regions(worksheet, &[id], bounds);
         }
+        self.start_where_drawn(&mut moved);
         let regions: Vec<DraggedRegion> = moved
             .into_iter()
             .filter_map(|moved| {
@@ -500,6 +545,29 @@ impl MathcrabApp {
             prune_on_exit,
         });
         true
+    }
+
+    /// Let blocks that are kept out of a margin start from where they are drawn
+    /// instead of where they are stored.
+    fn start_where_drawn(&self, regions: &mut [MovedRegion]) {
+        for region in regions {
+            if let Some(shift) = self.sheet.layout.moved_inside.get(&region.id) {
+                region.start.x += shift.x;
+                region.start.y += shift.y;
+            }
+        }
+    }
+
+    /// Largest size a block can get without reaching into a margin.
+    pub(super) fn room_to_resize(&self, id: u64) -> crate::domain::Size {
+        let Some(placement) = self.sheet.layout.placement(id) else {
+            return crate::writing_area::Room::UNLIMITED.size;
+        };
+        let area = crate::writing_area::writing_area(&self.document.worksheet, placement.page);
+        crate::domain::Size {
+            width: area.right() - placement.pos.x,
+            height: area.bottom() - placement.pos.y,
+        }
     }
 
     /// Let the dragged regions follow the pointer.
@@ -656,7 +724,7 @@ impl MathcrabApp {
             x: (corner.x - origin.x).max(0.0),
             y: (corner.y - origin.y).max(0.0),
         };
-        let pos = clamp_moved_position(&self.document.worksheet, page, raw, region.moved.bounds);
+        let pos = clamp_position_to_page(&self.document.worksheet, page, raw, region.moved.bounds);
         let new_id =
             document_regions::detach_area_child(&mut self.document.worksheet, id, page, pos)?;
         if !self.editor.duplicate_region_source(id, new_id) {
@@ -742,9 +810,10 @@ impl MathcrabApp {
         self.finish_editing();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
-        let regions = moved_regions(&self.document.worksheet, ids, |id| {
+        let mut regions = moved_regions(&self.document.worksheet, ids, |id| {
             self.selected_region_bounds(id)
         });
+        self.start_where_drawn(&mut regions);
         if !nudge_regions(&mut self.document.worksheet, &regions, dx, dy) {
             return false;
         }

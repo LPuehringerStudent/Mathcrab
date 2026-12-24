@@ -52,17 +52,17 @@ impl Folder {
     }
 }
 
-/// A worksheet with one definition, a wide margin and seven decimals.
+/// A worksheet with one definition, wide side margins and seven decimals.
 fn sheet() -> Worksheet {
     let mut sheet = Worksheet::new("Company sheet");
     let statement = mathcrab_parser::parse_statement("rate := 7").unwrap();
-    sheet.add(Position { x: 90.0, y: 90.0 }, RegionKind::Math(statement));
+    sheet.add(Position { x: 110.0, y: 90.0 }, RegionKind::Math(statement));
     sheet.settings.precision = 7;
     sheet.page_margins = Some(PageMargins {
         top: 72.0,
-        right: 72.0,
+        right: 97.2,
         bottom: 72.0,
-        left: 100.0,
+        left: 97.2,
     });
     sheet
 }
@@ -98,7 +98,7 @@ fn is_from_template(app: &MathcrabApp) -> bool {
         && sheet.settings.precision == 7
         && sheet
             .page_margins
-            .is_some_and(|margins| margins.left == 100.0)
+            .is_some_and(|margins| (margins.left - 97.2).abs() < 0.01)
 }
 
 #[test]

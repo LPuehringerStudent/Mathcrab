@@ -30,6 +30,7 @@ use crate::include_sheets::{self, IncludeStatus};
 use crate::page_setup::Margins;
 use crate::render_bridge::Rect;
 use crate::solve_block_ui::{SolveBlockEvaluation, SolveBlockSections, collect_sections};
+use crate::writing_area::{Room, area_width, scaled_into};
 
 /// Header band height of a collapsible area in points.
 pub const AREA_HEADER_HEIGHT_PT: f32 = 22.0;
@@ -185,6 +186,11 @@ pub struct DocumentLayout {
     pub solve_blocks: BTreeMap<u64, SolveBlockVisual>,
     /// Region ids disabled from calculation (including descendants).
     pub disabled: BTreeSet<u64>,
+    /// Margins the blocks are kept between.
+    pub margins: Margins,
+    /// Blocks that would reach into a margin where they are stored, and how
+    /// far they are drawn from there.
+    pub moved_inside: BTreeMap<u64, Position>,
 }
 
 impl DocumentLayout {
@@ -455,13 +461,30 @@ impl DocumentRegionDisplay {
 /// bounds from [`crate::domain`]). Missing entries use deterministic defaults.
 /// Collapsed areas pull below regions upward by `expanded_height -
 /// collapsed_height`; expanding restores stored positions. Hidden children stay
-/// in the evaluation order of the document model.
+/// in the evaluation order of the document model. Nothing reaches into the
+/// margins.
 pub fn compute_layout(
     worksheet: &Worksheet,
     measured: &BTreeMap<u64, DisplaySize>,
     margins: Margins,
 ) -> DocumentLayout {
-    let mut layout = DocumentLayout::default();
+    let mut layout = stored_layout(worksheet, measured, margins, true);
+    crate::writing_area::keep_inside(worksheet, &mut layout, margins);
+    layout
+}
+
+/// The layout with every block exactly where it is stored, even in a margin.
+/// With `limited`, blocks larger than the writing area are made smaller.
+pub fn stored_layout(
+    worksheet: &Worksheet,
+    measured: &BTreeMap<u64, DisplaySize>,
+    margins: Margins,
+    limited: bool,
+) -> DocumentLayout {
+    let mut layout = DocumentLayout {
+        margins,
+        ..DocumentLayout::default()
+    };
     collect_disabled(worksheet.regions(), false, &mut layout.disabled);
 
     for page_index in 0..worksheet.pages.len() {
@@ -469,6 +492,15 @@ pub fn compute_layout(
             .pages
             .get(page_index)
             .map_or(612.0, |page| page.width.max(1.0));
+        let room = if limited {
+            let area = margins.writing_area(worksheet.pages[page_index]);
+            DisplaySize {
+                width: area.width,
+                height: area.height,
+            }
+        } else {
+            Room::UNLIMITED.size
+        };
         let mut top_level: Vec<&Region> = worksheet
             .regions()
             .iter()
@@ -507,6 +539,11 @@ pub fn compute_layout(
                         page_index,
                         page_width,
                         margins,
+                        DisplaySize {
+                            width: area_width(visual_pos.x, page_width - margins.right, room.width)
+                                - AREA_CHILD_INDENT_PT,
+                            height: room.height - AREA_HEADER_HEIGHT_PT,
+                        },
                         &mut max_bottom,
                     );
                     let expanded_height = area
@@ -609,6 +646,7 @@ pub fn compute_layout(
                             width: content.display_width.max(MIN_IMAGE_SIZE_PT),
                             height: content.display_height.max(MIN_IMAGE_SIZE_PT),
                         });
+                    let bounds = scaled_into(bounds, room);
                     layout.placements.insert(
                         region.id,
                         RegionPlacement {
@@ -623,7 +661,7 @@ pub fn compute_layout(
                     );
                 }
                 RegionKind::Table(table) => {
-                    let bounds = table_bounds(worksheet, region.id, table);
+                    let bounds = table_bounds(worksheet, region.id, table).limited_to(room);
                     layout.placements.insert(
                         region.id,
                         RegionPlacement {
@@ -646,7 +684,7 @@ pub fn compute_layout(
                             page: page_index,
                             pos: visual_pos,
                             bounds: DisplaySize {
-                                width: 380.0,
+                                width: 380.0_f32.min(room.width),
                                 height: 38.0,
                             },
                             hidden: false,
@@ -712,6 +750,7 @@ fn layout_area_children(
     page: usize,
     page_width: f32,
     margins: Margins,
+    room: DisplaySize,
     max_bottom: &mut f32,
 ) {
     let mut ordered: Vec<&Region> = children.iter().collect();
@@ -754,6 +793,11 @@ fn layout_area_children(
                     page,
                     page_width,
                     margins,
+                    DisplaySize {
+                        width: area_width(visual_pos.x, page_width - margins.right, room.width)
+                            - AREA_CHILD_INDENT_PT,
+                        height: room.height - AREA_HEADER_HEIGHT_PT,
+                    },
                     &mut nested_bottom,
                 );
                 let expanded_height = area
@@ -812,6 +856,7 @@ fn layout_area_children(
                     width: content.display_width.max(MIN_IMAGE_SIZE_PT),
                     height: content.display_height.max(MIN_IMAGE_SIZE_PT),
                 };
+                let bounds = scaled_into(bounds, room);
                 placements.push(RegionPlacement {
                     id: child.id,
                     parent: Some(parent_id),
@@ -824,7 +869,7 @@ fn layout_area_children(
                 *max_bottom = max_bottom.max(local_pos.y + bounds.height);
             }
             RegionKind::Table(table) => {
-                let bounds = table_bounds(worksheet, child.id, table);
+                let bounds = table_bounds(worksheet, child.id, table).limited_to(room);
                 placements.push(RegionPlacement {
                     id: child.id,
                     parent: Some(parent_id),
@@ -872,7 +917,7 @@ fn layout_area_children(
                     page,
                     pos: visual_pos,
                     bounds: DisplaySize {
-                        width: 380.0,
+                        width: 380.0_f32.min(room.width),
                         height: 38.0,
                     },
                     hidden,
@@ -1782,6 +1827,18 @@ pub fn is_solve_block_child(worksheet: &Worksheet, region_id: u64) -> bool {
 /// Resize an image region, preserving aspect ratio when its content requests
 /// it. Returns `true` when the stored size changed.
 pub fn resize_image_by(worksheet: &mut Worksheet, id: u64, dw: f32, dh: f32) -> bool {
+    resize_image_from(worksheet, id, None, (dw, dh), Room::UNLIMITED.size)
+}
+
+/// Resize an image to `start` (its present size by default) plus a delta, but
+/// no larger than `room`.
+pub fn resize_image_from(
+    worksheet: &mut Worksheet,
+    id: u64,
+    start: Option<DisplaySize>,
+    (dw, dh): (f32, f32),
+    room: DisplaySize,
+) -> bool {
     if !dw.is_finite() || !dh.is_finite() {
         return false;
     }
@@ -1791,14 +1848,13 @@ pub fn resize_image_by(worksheet: &mut Worksheet, id: u64, dw: f32, dh: f32) -> 
     let RegionKind::Image(content) = &region.kind else {
         return false;
     };
-    let base_width = worksheet
-        .region_size(id)
-        .map_or(content.display_width, |size| size.width)
-        .max(MIN_IMAGE_SIZE_PT);
-    let base_height = worksheet
-        .region_size(id)
-        .map_or(content.display_height, |size| size.height)
-        .max(MIN_IMAGE_SIZE_PT);
+    let stored = worksheet.region_size(id);
+    let start = start.unwrap_or_else(|| DisplaySize {
+        width: stored.map_or(content.display_width, |size| size.width),
+        height: stored.map_or(content.display_height, |size| size.height),
+    });
+    let base_width = start.width.max(MIN_IMAGE_SIZE_PT);
+    let base_height = start.height.max(MIN_IMAGE_SIZE_PT);
     let aspect = if content.display_width > 0.0 && content.display_height > 0.0 {
         content.display_width / content.display_height
     } else {
@@ -1829,9 +1885,18 @@ pub fn resize_image_by(worksheet: &mut Worksheet, id: u64, dw: f32, dh: f32) -> 
                 (base_height + dh).max(MIN_IMAGE_SIZE_PT),
             )
         };
-    let size = Size {
+    let wanted = DisplaySize {
         width: new_width,
         height: new_height,
+    };
+    let limited = if content.preserve_aspect_ratio {
+        scaled_into(wanted, room)
+    } else {
+        wanted.limited_to(room)
+    };
+    let size = Size {
+        width: limited.width,
+        height: limited.height,
     };
     if worksheet.region_size(id) == Some(size) {
         return false;

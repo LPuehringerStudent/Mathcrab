@@ -24,6 +24,8 @@ pub struct DisplayCache {
     symbolic: HashMap<u64, SymbolicEntry>,
     text: HashMap<u64, TextEntry>,
     plots: HashMap<u64, PlotEntry>,
+    /// Results of blocks that were made smaller to fit on the page.
+    fitted: Option<Box<DisplayCache>>,
 }
 
 /// A copied engine starts with an empty cache: background jobs and tab
@@ -90,6 +92,15 @@ impl DisplayCache {
         self.symbolic.retain(|id, _| keep(*id));
         self.text.retain(|id, _| keep(*id));
         self.plots.retain(|id, _| keep(*id));
+        if let Some(fitted) = &mut self.fitted {
+            fitted.retain(keep);
+        }
+    }
+
+    /// Cache for blocks that are typeset a second time in a smaller size. The
+    /// results for their full size stay here.
+    pub(crate) fn fitted(&mut self) -> &mut Self {
+        self.fitted.get_or_insert_default()
     }
 
     /// Typeset layout of a math region; `typeset` receives the unit predicate.

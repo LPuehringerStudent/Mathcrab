@@ -1730,6 +1730,10 @@ pub struct Worksheet {
     /// Margins stored with the document; `None` (omitted from canonical
     /// output) means the consumer's page setup applies.
     pub page_margins: Option<PageMargins>,
+    /// Whether the blocks have already been checked against the margins. A
+    /// file without this mark may have blocks in its margins; its margins are
+    /// made smaller when it is opened instead of moving them.
+    pub margins_fitted: bool,
     /// Look of new text blocks; omitted from canonical output when default.
     pub text_defaults: TextDefaults,
     /// Named looks of paragraphs that the worksheet changes or adds. Use
@@ -1758,6 +1762,7 @@ impl Default for Worksheet {
             header_footer: HeaderFooterSet::default(),
             page_presentation: PagePresentation::default(),
             page_margins: None,
+            margins_fitted: false,
             text_defaults: TextDefaults::default(),
             spelling: SpellingSettings::default(),
             text_styles: TextStyles::default(),

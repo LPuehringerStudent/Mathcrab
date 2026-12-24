@@ -10,14 +10,28 @@ use egui_kittest::kittest::Queryable;
 use mathcrab_app::app::{GRID_PT, MathcrabApp};
 use mathcrab_app::page_setup::{PageOrientation, PageSetup, PageSize};
 use mathcrab_app::startup::StartupOptions;
-use mathcrab_document::{Position, RegionKind, Worksheet, to_mcrab_string};
+use mathcrab_document::{PageMargins, Position, RegionKind, Worksheet, to_mcrab_string};
 use mathcrab_parser::parse_statement;
 
 type Ui = Harness<'static, MathcrabApp>;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
+/// Open a worksheet whose margins are settled, so that nothing is adjusted.
+/// Its grid lines are at multiples of a square.
 fn open(ws: &Worksheet) -> (Ui, PathBuf) {
+    let mut ws = ws.clone();
+    if !ws.regions().is_empty() {
+        ws.margins_fitted = true;
+        ws.page_margins = Some(PageMargins {
+            right: 79.2,
+            ..PageMargins::uniform(72.0)
+        });
+    }
+    open_file(&ws)
+}
+
+fn open_file(ws: &Worksheet) -> (Ui, PathBuf) {
     let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("mathcrab-canvas-{}-{id}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -533,16 +547,22 @@ fn clicks_steps_and_drags_share_the_squares_of_every_paper() {
 }
 
 #[test]
-fn opening_a_file_moves_nothing_and_keeps_its_margins() {
+fn opening_a_file_gives_equal_side_margins_and_keeps_blocks_on_the_lines() {
     let mut ws = Worksheet::new("Old file");
     let id = math(&mut ws, 100.8, 86.4, "x");
-    let (harness, dir) = open(&ws);
-    assert_eq!(pos(&harness, id), Position { x: 100.8, y: 86.4 });
-    assert_eq!(harness.state().document().worksheet.page_margins, None);
-    // One-inch margins hold 32.5 squares: the half one is not drawn, and the
-    // blocks of the file still sit on the lines.
+    let beside = math(&mut ws, 217.0, 86.4, "y");
+    let (harness, dir) = open_file(&ws);
+    // One-inch margins hold 32.5 squares. The half one is split between both
+    // sides, and all blocks move along, so they still sit on the lines.
+    let margins = harness.state().document().worksheet.page_margins.unwrap();
+    assert_eq!(margins.left, margins.right);
+    assert!((margins.left - 68.4).abs() < 0.01, "{margins:?}");
+    assert_eq!((margins.top, margins.bottom), (72.0, 72.0));
+    assert!(near(pos(&harness, id), Position { x: 97.2, y: 86.4 }));
+    assert!(near(pos(&harness, beside), Position { x: 213.4, y: 86.4 }));
+    assert!(!harness.state().document().dirty);
     let grid = harness.state().page_grid(0);
-    assert_eq!((grid.columns, grid.rows), (32, 45));
+    assert_eq!((grid.columns, grid.rows), (33, 45));
     assert!(on_drawn_grid(&harness, pos(&harness, id)));
     let _ = fs::remove_dir_all(dir);
 }
