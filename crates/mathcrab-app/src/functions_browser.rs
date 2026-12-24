@@ -41,6 +41,8 @@ pub enum FunctionBrowserGroup {
     FourierSignal,
     /// Design and use of digital filters.
     DigitalFilters,
+    /// Filters, edges, shapes, histograms and colors of images.
+    ImageProcessing,
     /// Financial functions.
     Finance,
     /// String functions.
@@ -69,6 +71,7 @@ impl FunctionBrowserGroup {
         Self::DifferentialEquations,
         Self::FourierSignal,
         Self::DigitalFilters,
+        Self::ImageProcessing,
         Self::Finance,
         Self::String,
         Self::FileAccess,
@@ -92,6 +95,7 @@ impl FunctionBrowserGroup {
             Self::DifferentialEquations => "Differential Equations",
             Self::FourierSignal => "Fourier/Signal",
             Self::DigitalFilters => "Digital Filters",
+            Self::ImageProcessing => "Image Processing",
             Self::Finance => "Finance",
             Self::String => "String",
             Self::FileAccess => "File Access",
@@ -125,6 +129,7 @@ impl FunctionBrowserGroup {
             Self::DifferentialEquations => &[FunctionCategory::DifferentialEquations],
             Self::FourierSignal => &[FunctionCategory::Signal],
             Self::DigitalFilters => &[FunctionCategory::Filters],
+            Self::ImageProcessing => &[FunctionCategory::ImageProcessing],
             Self::Finance => &[FunctionCategory::Finance],
             Self::String => &[FunctionCategory::String],
             Self::FileAccess => &[FunctionCategory::FileAccess],

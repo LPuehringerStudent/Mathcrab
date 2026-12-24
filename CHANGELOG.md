@@ -8,6 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Image processing, under "Image Processing" in the functions (#220):
+  - edges: `sobel`, `prewitt`, `roberts`, `freichen`, `kirsch`, `robinson3`,
+    `robinson5`, `compgrad`, `rowgrad`, `colgrad` and `canny`
+  - filters: `centsmooth`, `getnoise`, `quantfilt`, `wiener2d`, and `funconv`,
+    `funcdeconv`, `matconv` and `matdeconv` for frequencies
+  - morphology: `erode`, `dilate`, `open`, `close`, the same for grayscale,
+    `thin` and `skeleton`
+  - objects: `concomp`, `cnvxhull`, `distform`, `moment_invariant`,
+    `shape_features` and `reg_grow`
+  - brightness: histograms, `equalize`, `binarize`, `threshold`, `clip`, `scale`,
+    `invertimage`, `funmap`, `levelmap` and `addnoise`
+  - geometry and combinations: `rotate`, `zoom`, `translate`, `horzflip`,
+    `vertflip`, `center`, `putregion`, `blend`, `mask`, `and` and `or`
+  - colors: conversions between RGB, HLS, HSV, YIQ, YCbCr and gray, and
+    `extract`, `replace` and `subcolor` for packed images
+- Files for images: `READBMP`, `READRGB`, `READ_RED`, `READ_HLS`, `READ_HSV` and
+  their relatives, `WRITEBMP`, `WRITERGB`, `WRITE_HLS` and `WRITE_HSV`.
+  `READ_IMAGE` also reads JPEG, GIF, TIFF, TGA and PPM files (#220).
 - Design of experiments, under "Design of Experiments" in the functions (#219):
   - designs: `fullfact`, `fractfact` (with `fractruns`, `fractresol` and
     `fractalias`), `plackettburman`, `boxbehnken`, `boxwilson`, `taguchi`,

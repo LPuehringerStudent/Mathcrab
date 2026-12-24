@@ -1,12 +1,13 @@
-//! `READFILE`, `WRITEFILE` and the functions for binary and WAV files.
+//! `READFILE`, `WRITEFILE` and the functions for binary, WAV and image files.
 
 use mathcrab_io::{
-    BinaryReadOptions, BinaryType, CellValue, Columns, ExcelSheet, IoError, IoPolicy, Matrix, Span,
-    TableOptions,
+    BinaryReadOptions, BinaryType, CellValue, Columns, ExcelSheet, GrayImage, IoError, IoPolicy,
+    Matrix, RgbImage, Span, TableOptions,
 };
 
 use crate::error::ValueError;
 use crate::eval::{io_matrix_to_value, value_to_io_matrix};
+use crate::stdlib::image::{ColorSpace, Image, from_rgb, to_rgb};
 use crate::stdlib::util::{
     nonnegative_integer, one_arg, real_f64, real_integer, string_ref, two_args, wrong_arity,
 };
@@ -26,9 +27,132 @@ pub(crate) fn dispatch(
         "getwavinfo" => wav_info(policy, args),
         "readwav" => read_wav(policy, args),
         "writewav" => write_wav(policy, args),
-        _ => return None,
+        "read_image" | "readimage" => read_gray("READ_IMAGE", policy, args),
+        "readbmp" => read_gray("READBMP", policy, args),
+        "writebmp" => write_gray(policy, args),
+        _ => return color_image(policy, name, args),
     };
     Some(result)
+}
+
+/// `READRGB`, `WRITERGB` and their relatives for other colour systems.
+fn color_image(policy: &IoPolicy, name: &str, args: &[Value]) -> Option<Result<Value, ValueError>> {
+    use ColorSpace::{Hls, Hsv};
+    // The colour system, and one channel if only that is wanted.
+    let (space, channel) = match name {
+        "readrgb" => (None, None),
+        "read_red" => (None, Some(0)),
+        "read_green" => (None, Some(1)),
+        "read_blue" => (None, Some(2)),
+        "read_hls" => (Some(Hls), None),
+        "read_hue" => (Some(Hls), Some(0)),
+        "read_light" => (Some(Hls), Some(1)),
+        "read_hls_sat" => (Some(Hls), Some(2)),
+        "read_hsv" => (Some(Hsv), None),
+        "read_hsv_sat" => (Some(Hsv), Some(1)),
+        "read_value" => (Some(Hsv), Some(2)),
+        "writergb" => return Some(write_color("WRITERGB", policy, args, None)),
+        "write_hls" => return Some(write_color("WRITE_HLS", policy, args, Some(Hls))),
+        "write_hsv" => return Some(write_color("WRITE_HSV", policy, args, Some(Hsv))),
+        _ => return None,
+    };
+    let name = name.to_ascii_uppercase();
+    Some(read_color(&name, policy, args, space, channel))
+}
+
+fn read_gray(name: &str, policy: &IoPolicy, args: &[Value]) -> Result<Value, ValueError> {
+    let path = string_ref(one_arg(name, args)?)?;
+    let image = mathcrab_io::read_image(policy, path).map_err(failed(name))?;
+    let pixels = image.pixels.iter().map(|&pixel| f64::from(pixel));
+    Image::from_pixels(
+        image.height as usize,
+        image.width as usize,
+        pixels.collect(),
+    )
+    .matrix()
+}
+
+/// The pixels of a grayscale image as bytes.
+fn bytes(image: &Image) -> Result<Vec<u8>, ValueError> {
+    let byte = |&pixel: &f64| {
+        if (0.0..=255.0).contains(&pixel) {
+            Ok(pixel.round() as u8)
+        } else {
+            Err(invalid("the values must be from 0 to 255"))
+        }
+    };
+    image.pixels().iter().map(byte).collect()
+}
+
+fn pixel_count(count: usize) -> Result<u32, ValueError> {
+    u32::try_from(count).map_err(|_| invalid("the image is too large"))
+}
+
+fn write_gray(policy: &IoPolicy, args: &[Value]) -> Result<Value, ValueError> {
+    const NAME: &str = "WRITEBMP";
+    let (path, value) = two_args(NAME, args)?;
+    let (path, image) = (string_ref(path)?, Image::new(value)?);
+    let (rows, cols) = image.size();
+    let image = GrayImage::new(pixel_count(cols)?, pixel_count(rows)?, bytes(&image)?)
+        .map_err(failed(NAME))?;
+    mathcrab_io::write_gray(policy, path, &image).map_err(failed(NAME))?;
+    Ok(value.clone())
+}
+
+fn read_color(
+    name: &str,
+    policy: &IoPolicy,
+    args: &[Value],
+    space: Option<ColorSpace>,
+    channel: Option<usize>,
+) -> Result<Value, ValueError> {
+    let path = string_ref(one_arg(name, args)?)?;
+    let image = mathcrab_io::read_rgb(policy, path).map_err(failed(name))?;
+    let (rows, cols) = (image.height as usize, image.width as usize);
+    let channels = channel.map_or(0..3, |channel| channel..channel + 1);
+    let width = cols * channels.len();
+    let mut pixels = vec![0.0; rows * width];
+    for (index, color) in image.pixels.as_chunks::<3>().0.iter().enumerate() {
+        let mut color = color.map(f64::from);
+        if let Some(space) = space {
+            color = from_rgb(space, color);
+        }
+        let (row, col) = (index / cols, index % cols);
+        for (place, channel) in channels.clone().enumerate() {
+            pixels[row * width + place * cols + col] = color[channel];
+        }
+    }
+    Image::from_pixels(rows, width, pixels).matrix()
+}
+
+fn write_color(
+    name: &str,
+    policy: &IoPolicy,
+    args: &[Value],
+    space: Option<ColorSpace>,
+) -> Result<Value, ValueError> {
+    let (path, value) = two_args(name, args)?;
+    let (path, image) = (string_ref(path)?, Image::new(value)?);
+    let (rows, width) = image.size();
+    if !width.is_multiple_of(3) {
+        return Err(invalid(
+            "a colour image has three matrices side by side, so its number of columns is a multiple of 3",
+        ));
+    }
+    let cols = width / 3;
+    let pixels = image.pixels();
+    let mut colors = Vec::with_capacity(pixels.len());
+    for row in pixels.chunks_exact(width) {
+        for col in 0..cols {
+            let color = [row[col], row[cols + col], row[2 * cols + col]];
+            colors.extend(space.map_or(color, |space| to_rgb(space, color)));
+        }
+    }
+    let samples = bytes(&Image::from_pixels(rows, width, colors))?;
+    let image =
+        RgbImage::new(pixel_count(cols)?, pixel_count(rows)?, samples).map_err(failed(name))?;
+    mathcrab_io::write_rgb(policy, path, &image).map_err(failed(name))?;
+    Ok(value.clone())
 }
 
 fn failed(name: &str) -> impl Fn(IoError) -> ValueError {
