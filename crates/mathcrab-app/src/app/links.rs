@@ -4,8 +4,11 @@
 use mathcrab_document::{LinkTarget, Region, TagError};
 
 use super::chrome::{MenuRow, Tool, segmented};
-use super::dialogs::{dialog, dialog_buttons, dialog_field, dialog_heading, dialog_note};
+use super::dialogs::{
+    dialog, dialog_buttons, dialog_field, dialog_heading, dialog_list, dialog_note,
+};
 use super::*;
+use crate::domain::is_worksheet_file;
 use crate::rich_text_editor::HyperlinkOperation;
 
 const WIDTH: f32 = 420.0;
@@ -170,45 +173,24 @@ fn tag_list(
     tags: &[TagChoice],
     chosen: &mut String,
 ) -> bool {
-    let palette = Palette::for_theme(ui.visuals().dark_mode);
     let mut done = false;
-    let frame = egui::Frame::new()
-        .fill(palette.field)
-        .stroke(Stroke::new(1.0, palette.field_border))
-        .corner_radius(5.0)
-        .inner_margin(4.0);
-    frame.show(ui, |ui| {
-        egui::ScrollArea::vertical()
-            .max_height(LIST_HEIGHT)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let mut row = |label: &str, block: &str, tag: &str| {
-                        let row = MenuRow::choice(label, chosen == tag).example(block);
-                        let response = ui.add(row);
-                        if response.clicked() {
-                            tag.clone_into(chosen);
-                        }
-                        done |= response.double_clicked();
-                    };
-                    if let Some(first) = first {
-                        row(first, "", "");
-                    }
-                    for choice in tags {
-                        row(&choice.tag, &choice.block, &choice.tag);
-                    }
-                });
-            });
+    dialog_list(ui, WIDTH, LIST_HEIGHT, |ui| {
+        let mut row = |label: &str, block: &str, tag: &str| {
+            let row = MenuRow::choice(label, chosen == tag).example(block);
+            let response = ui.add(row);
+            if response.clicked() {
+                tag.clone_into(chosen);
+            }
+            done |= response.double_clicked();
+        };
+        if let Some(first) = first {
+            row(first, "", "");
+        }
+        for choice in tags {
+            row(&choice.tag, &choice.block, &choice.tag);
+        }
     });
     done
-}
-
-fn is_worksheet(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("mcrab") || extension.eq_ignore_ascii_case("mcdx")
-    })
 }
 
 impl MathcrabApp {
@@ -261,7 +243,7 @@ impl MathcrabApp {
         if state.kind == LinkKind::File && state.file_tags.0 != state.path {
             let found = self
                 .linked_path(state.path.trim())
-                .filter(|path| is_worksheet(path) && path.is_file())
+                .filter(|path| is_worksheet_file(path) && path.is_file())
                 .and_then(|path| load_document(&path).ok())
                 .map(|document| TagChoice::all(&document.worksheet));
             state.file_tags = (state.path.clone(), found.unwrap_or_default());
@@ -457,7 +439,7 @@ impl MathcrabApp {
             self.status_error = Some(format!("There is no file {}", path.display()));
             return;
         }
-        if is_worksheet(&path) {
+        if is_worksheet_file(&path) {
             let same = |other: &Path| {
                 other == path
                     || matches!(

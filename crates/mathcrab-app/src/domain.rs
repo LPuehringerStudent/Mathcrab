@@ -197,6 +197,23 @@ impl Document {
     }
 }
 
+/// Whether the file is a Mathcad worksheet or template, going by its extension.
+pub fn is_mathcad_file(path: &Path) -> bool {
+    has_extension(path, &["mcdx", "mctx"])
+}
+
+/// Whether the file is a worksheet or template, ours or Mathcad's.
+pub fn is_worksheet_file(path: &Path) -> bool {
+    has_extension(path, &crate::templates::TEMPLATE_SOURCES)
+}
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension().is_some_and(|extension| {
+        let mut known = extensions.iter();
+        known.any(|known| extension.eq_ignore_ascii_case(known))
+    })
+}
+
 /// Load and validate a `.mcrab` or `.mcdx` file into a clean [`Document`].
 ///
 /// `.mcdx` files are imported as unsaved documents (`path = None`) carrying any
@@ -204,11 +221,7 @@ impl Document {
 /// return a [`DocumentError`] with no partially populated document.
 pub fn load_document(path: impl AsRef<Path>) -> Result<Document, DocumentError> {
     let path = path.as_ref();
-    let is_mcdx = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("mcdx"));
-    if is_mcdx {
+    if is_mathcad_file(path) {
         return match read_mcdx_path_with_report(path) {
             Ok(report) => {
                 let mut worksheet = report.worksheet;

@@ -1178,6 +1178,8 @@ impl MathcrabApp {
             | A::Open
             | A::Save
             | A::SaveAs
+            | A::NewFromTemplate
+            | A::SaveAsTemplate
             | A::ExportPdfAll
             | A::ExportPdfCurrent
             | A::ExportHtml

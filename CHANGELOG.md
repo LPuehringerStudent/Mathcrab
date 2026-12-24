@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Templates: "New from template…" and "Save as template…" in the File menu. A new
+  worksheet gets everything in the template (page setup, headers, styles,
+  settings and blocks) and never changes its file. One template can be used for
+  every new worksheet. Mathcad templates (`.mctx`) work as well (#209).
 - Tags: "Add tag…" in the right-click menu of a block, or "Tag" on the Text tab,
   gives it a name that links in text can lead to. Two blocks cannot have the same
   tag, and links follow a renamed one. Tags are saved, read from Mathcad
