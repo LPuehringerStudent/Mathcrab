@@ -2181,7 +2181,7 @@ fn draw_document_region(
                 y + header_height * 0.68,
                 &title,
                 9.0,
-                true,
+                false,
                 colors.text,
             )?;
         }
@@ -2254,7 +2254,8 @@ fn draw_document_region(
                     colors.separator,
                 );
             }
-            let font_size = row_height.clamp(6.0, 9.0) * 0.72;
+            // The size on the canvas, or less in very low rows.
+            let font_size = (row_height * 0.72).clamp(4.0, 8.5);
             for (col, column) in table.columns.iter().enumerate() {
                 let cx = x + col as f32 * col_width + 3.0;
                 draw_text_line(
@@ -2265,7 +2266,7 @@ fn draw_document_region(
                     y + row_height * 0.68,
                     &column.name,
                     font_size,
-                    true,
+                    false,
                     colors.text,
                 )?;
                 draw_text_line(
@@ -2349,7 +2350,7 @@ fn draw_document_region(
                         text: label,
                         font_size: 8.5,
                         italic: false,
-                        bold: true,
+                        bold: false,
                         muted: false,
                         rotation_deg: -90.0,
                         math: false,
