@@ -1583,10 +1583,8 @@ fn value_to_scalar_opt(
             context: format!("trace {} {context}", trace.saturating_add(1)),
             message: err.to_string(),
         }),
-        Value::Undefined => Err(PlotError::Evaluation {
-            context: format!("trace {} {context}", trace.saturating_add(1)),
-            message: "undefined value".to_string(),
-        }),
+        // Missing data leaves a gap.
+        Value::Undefined => Ok(None),
     }
 }
 

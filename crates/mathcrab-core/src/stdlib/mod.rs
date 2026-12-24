@@ -63,7 +63,9 @@ pub(crate) fn dispatch(
     origin: i64,
     rng: &AtomicU64,
 ) -> Option<Result<Value, ValueError>> {
-    if let Some(sentinel) = util::sentinel_arg(args) {
+    if !crate::eval::accepts_missing_values(name)
+        && let Some(sentinel) = util::sentinel_arg(args)
+    {
         return Some(Ok(sentinel));
     }
     if let Some(result) = trig::dispatch(name, args) {

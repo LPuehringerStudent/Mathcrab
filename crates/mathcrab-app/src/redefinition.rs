@@ -49,7 +49,7 @@ impl Redefinition {
     pub fn of_built_in(name: &str) -> Option<Self> {
         match name {
             "ORIGIN" | "TOL" | "CTOL" => Some(Self::BuiltInVariable),
-            "π" | "pi" | "e" | "γ" | "Catalan" | "∞" | "infinity" => {
+            "π" | "pi" | "e" | "γ" | "Catalan" | "NaN" | "undefined" | "∞" | "infinity" => {
                 Some(Self::BuiltInConstant)
             }
             _ if mathcrab_render::is_builtin_function(name) => Some(Self::BuiltInFunction),

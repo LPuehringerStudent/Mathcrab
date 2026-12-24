@@ -857,10 +857,6 @@ fn scalar_parts(value: &Value) -> Result<Option<Scalar3>, PlotError> {
             context: "3D trace".to_string(),
             message: error.to_string(),
         }),
-        Value::Undefined => Err(PlotError::Evaluation {
-            context: "3D trace".to_string(),
-            message: "undefined value".to_string(),
-        }),
         _ => Ok(None),
     }
 }

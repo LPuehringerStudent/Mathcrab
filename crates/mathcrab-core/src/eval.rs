@@ -47,7 +47,7 @@ use crate::solvers::{self, SolveBlockSpec, SolveResult};
 use crate::stdlib::function_doc;
 use crate::value::{
     FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, Matrix, QuantityValue, RangeValue, RealWalk,
-    Value, ValueKind, is_scalar_element,
+    Value, ValueKind, is_array_element, is_scalar_element,
 };
 use compiled::{CompiledLoop, LoopEnd, Sampler};
 pub use differential_block::{Equation, is_differential_block_call};
@@ -803,11 +803,11 @@ impl Environment {
                     }),
                 })
             }
-            Expr::Vector(elements) => match self.eval_sequence(elements, ctx)? {
+            Expr::Vector(elements) => match self.eval_elements(elements, ctx)? {
                 EvaluatedSequence::Values(values) => Value::vector(values),
                 EvaluatedSequence::Sentinel(sentinel) => Ok(*sentinel),
             },
-            Expr::Matrix { rows, cols, data } => match self.eval_sequence(data, ctx)? {
+            Expr::Matrix { rows, cols, data } => match self.eval_elements(data, ctx)? {
                 EvaluatedSequence::Values(values) => Value::matrix(*rows, *cols, values),
                 EvaluatedSequence::Sentinel(sentinel) => Ok(*sentinel),
             },
@@ -1110,7 +1110,7 @@ impl Environment {
     }
 
     fn eval_vector(&self, elements: &[Expr], ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
-        match self.eval_sequence(elements, ctx)? {
+        match self.eval_elements(elements, ctx)? {
             EvaluatedSequence::Values(values) => Value::vector(values),
             EvaluatedSequence::Sentinel(sentinel) => Ok(*sentinel),
         }
@@ -1123,20 +1123,36 @@ impl Environment {
         data: &[Expr],
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
-        match self.eval_sequence(data, ctx)? {
+        match self.eval_elements(data, ctx)? {
             EvaluatedSequence::Values(values) => Value::matrix(rows, cols, values),
             EvaluatedSequence::Sentinel(sentinel) => Ok(*sentinel),
         }
     }
 
+    /// Values of arguments that have to be there: a missing one makes the
+    /// whole result missing.
     fn eval_sequence(
+        &self,
+        exprs: &[Expr],
+        ctx: &EvalContext<'_>,
+    ) -> Result<EvaluatedSequence, ValueError> {
+        let sequence = self.eval_elements(exprs, ctx)?;
+        if let EvaluatedSequence::Values(values) = &sequence
+            && values.iter().any(|value| matches!(value, Value::Undefined))
+        {
+            return Ok(EvaluatedSequence::Sentinel(Box::new(Value::Undefined)));
+        }
+        Ok(sequence)
+    }
+
+    /// Values of array elements or arguments, which may be missing.
+    fn eval_elements(
         &self,
         exprs: &[Expr],
         ctx: &EvalContext<'_>,
     ) -> Result<EvaluatedSequence, ValueError> {
         let mut values = Vec::with_capacity(exprs.len());
         let mut first_error: Option<Box<Value>> = None;
-        let mut has_undefined = false;
         for expr in exprs {
             match self.eval_in(expr, ctx)? {
                 value @ Value::Error(_) => {
@@ -1144,15 +1160,11 @@ impl Environment {
                         first_error = Some(Box::new(value));
                     }
                 }
-                Value::Undefined => has_undefined = true,
                 value => values.push(value),
             }
         }
         if let Some(error) = first_error {
             return Ok(EvaluatedSequence::Sentinel(error));
-        }
-        if has_undefined {
-            return Ok(EvaluatedSequence::Sentinel(Box::new(Value::Undefined)));
         }
         Ok(EvaluatedSequence::Values(values))
     }
@@ -1237,6 +1249,15 @@ impl Environment {
         for index in indices {
             index_values.push(self.eval_in(index, ctx)?);
         }
+        // A matrix of one column is a vector as well.
+        if let ([index @ Value::Number(_)], Operand::Ref(Value::Matrix(matrix))) =
+            (&index_values[..], &target)
+            && matrix.cols == 1
+        {
+            validate_matrix(matrix)?;
+            let index = checked_index(index, "index", matrix.rows, self.origin)?;
+            return Ok(Operand::borrowed(&matrix.data[index]));
+        }
         if let ([row, col], Operand::Ref(Value::Matrix(matrix))) = (&index_values[..], &target)
             && matches!((row, col), (Value::Number(_), Value::Number(_)))
         {
@@ -1276,6 +1297,10 @@ impl Environment {
             }
             Value::Matrix(matrix) => {
                 validate_matrix(&matrix)?;
+                if let ([index], 1) = (index_values, matrix.cols) {
+                    let index = checked_index(index, "index", matrix.rows, self.origin)?;
+                    return Ok(matrix.data[index].clone());
+                }
                 if index_values.len() != 2 {
                     return Err(ValueError::InvalidArgument(format!(
                         "matrix indexing expects 2 indices, got {}",
@@ -1540,14 +1565,19 @@ impl Environment {
             // passed without copying it.
             let value = self.eval_operand(arg, ctx)?.into_cow();
             return match sentinel_single(&value) {
-                Some(sentinel) => Ok(sentinel),
-                None => self.dispatch_builtin(name, &lowered, std::slice::from_ref(&*value), ctx),
+                Some(sentinel) if !accepts_missing_values(&lowered) => Ok(sentinel),
+                _ => self.dispatch_builtin(name, &lowered, std::slice::from_ref(&*value), ctx),
             };
         }
         let values = match self.eval_call_args(args, ctx)? {
             EvaluatedSequence::Values(values) => values,
             EvaluatedSequence::Sentinel(sentinel) => return Ok(*sentinel),
         };
+        if !accepts_missing_values(&lowered)
+            && let Some(sentinel) = sentinel_many(&values)
+        {
+            return Ok(sentinel);
+        }
         self.dispatch_builtin(name, &lowered, &values, ctx)
     }
 
@@ -1558,8 +1588,8 @@ impl Environment {
         ctx: &EvalContext<'_>,
     ) -> Result<EvaluatedSequence, ValueError> {
         // Builtin and user calls both evaluate arguments eagerly left-to-right
-        // and propagate worksheet sentinels Error-before-Undefined.
-        self.eval_sequence(args, ctx)
+        // and propagate errors.
+        self.eval_elements(args, ctx)
     }
 
     #[inline(never)]
@@ -1921,7 +1951,11 @@ impl Environment {
             Err(mismatch @ ValueError::TypeMismatch { .. }) if args.iter().any(is_column) => {
                 let columns = crate::stdlib::columns_as_vectors(args);
                 match self.dispatch_array_builtin(original, name, &columns, ctx) {
-                    Err(ValueError::TypeMismatch { .. }) => Err(mismatch),
+                    // It wants a matrix after all.
+                    Err(ValueError::TypeMismatch {
+                        found: ValueKind::Vector,
+                        ..
+                    }) => Err(mismatch),
                     result => result,
                 }
             }
@@ -4187,7 +4221,10 @@ fn builtin_sigma_sum_product(
     match value {
         Value::Vector(items) => {
             for item in items {
-                if !matches!(item, Value::Number(_) | Value::Quantity(_)) {
+                if !matches!(
+                    item,
+                    Value::Number(_) | Value::Quantity(_) | Value::Undefined
+                ) {
                     return Err(ValueError::TypeMismatch {
                         expected: "a number or quantity",
                         found: item.kind(),
@@ -4200,7 +4237,10 @@ fn builtin_sigma_sum_product(
         Value::Matrix(matrix) => {
             validate_matrix(matrix)?;
             for item in &matrix.data {
-                if !matches!(item, Value::Number(_) | Value::Quantity(_)) {
+                if !matches!(
+                    item,
+                    Value::Number(_) | Value::Quantity(_) | Value::Undefined
+                ) {
                     return Err(ValueError::TypeMismatch {
                         expected: "a number or quantity",
                         found: item.kind(),
@@ -4393,6 +4433,24 @@ fn builtin_name(name: &str) -> Result<&str, ValueError> {
     }
 }
 
+/// Whether a builtin, given by its lowercase name, works with a missing value
+/// (`NaN`) as an argument. All others then have a missing result.
+pub(crate) fn accepts_missing_values(name: &str) -> bool {
+    matches!(
+        name,
+        "isnan"
+            | "isscalar"
+            | "isarray"
+            | "isstring"
+            | "isrange"
+            | "isfunction"
+            | "augment"
+            | "stack"
+            | "readfile"
+            | "readexcel"
+    )
+}
+
 /// Lowercase spelling used for builtin dispatch.
 fn lowercase_name(name: &str) -> Cow<'_, str> {
     if name.ends_with("_sc") {
@@ -4480,6 +4538,7 @@ fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {
         "γ" => return Number::real(std::f64::consts::EULER_GAMMA).map(Value::Number),
         "Catalan" => return Number::real(0.915_965_594_177_219).map(Value::Number),
         "∞" | "infinity" => return Number::real(INFINITE_BOUND_THRESHOLD).map(Value::Number),
+        "NaN" | "undefined" => return Ok(Value::Undefined),
         "i" | "j" => return Number::complex(0.0, 1.0).map(Value::Number),
         "ℤ" => return Ok(Value::String("the integers".into())),
         "ℝ" => return Ok(Value::String("the real numbers".into())),
@@ -4513,6 +4572,7 @@ fn constant_or_unit_kind(name: &str) -> Option<ValueKind> {
         "pi" | "π" | "e" | "γ" | "Catalan" | "∞" | "infinity" | "i" | "j" => {
             Some(ValueKind::Number)
         }
+        "NaN" | "undefined" => Some(ValueKind::Undefined),
         "ℤ" | "ℝ" | "ℚ" | "ℂ" => Some(ValueKind::String),
         _ => lookup_unit_scale(name).map(|(_, dim)| {
             if dim.is_dimensionless() {
@@ -5636,7 +5696,7 @@ fn assignment_offset(
 /// Assign one element of an existing array, growing it with zeros on demand.
 ///
 /// `scalar_elements` states that every current element is a valid scalar and is
-/// set once that has been established. Nothing is modified on error.
+/// updated for the new element. Nothing is modified on error.
 fn assign_indexed_value(
     target: &mut Value,
     scalar_elements: &mut bool,
@@ -5658,8 +5718,7 @@ fn assign_indexed_value(
             if items.len().max(required) > MAX_MATRIX_LEN {
                 return Err(array_limit_error());
             }
-            check_scalar_elements(items, offset, &value, *scalar_elements, "vector")?;
-            *scalar_elements = true;
+            *scalar_elements = check_elements(items, offset, &value, *scalar_elements, "vector")?;
             if required > items.len() {
                 let fill = zero_fill_for(items.first(), &value);
                 items.resize(required, fill);
@@ -5668,15 +5727,21 @@ fn assign_indexed_value(
             Ok(())
         }
         Value::Matrix(matrix) => {
-            if indices.len() != 2 {
-                return Err(ValueError::InvalidArgument(format!(
-                    "matrix indexing expects 2 indices, got {}",
-                    indices.len()
-                )));
-            }
+            let (raw_row, raw_col) = match indices {
+                [row, col] => (
+                    assignment_index(row, "row")?,
+                    assignment_index(col, "column")?,
+                ),
+                // A matrix of one column is a vector as well.
+                [index] if matrix.cols == 1 => (assignment_index(index, "index")?, origin),
+                _ => {
+                    return Err(ValueError::InvalidArgument(format!(
+                        "matrix indexing expects 2 indices, got {}",
+                        indices.len()
+                    )));
+                }
+            };
             validate_matrix(matrix)?;
-            let raw_row = assignment_index(&indices[0], "row")?;
-            let raw_col = assignment_index(&indices[1], "column")?;
             let row = assignment_offset(raw_row, origin, "row", matrix.rows)?;
             let col = assignment_offset(raw_col, origin, "column", matrix.cols)?;
             let required_rows = row.checked_add(1).ok_or_else(array_limit_error)?;
@@ -5692,8 +5757,8 @@ fn assign_indexed_value(
             } else {
                 usize::MAX
             };
-            check_scalar_elements(&matrix.data, replaced, &value, *scalar_elements, "matrix")?;
-            *scalar_elements = true;
+            *scalar_elements =
+                check_elements(&matrix.data, replaced, &value, *scalar_elements, "matrix")?;
             if total != matrix.data.len() {
                 let fill = zero_fill_for(matrix.data.first(), &value);
                 let mut data = Vec::with_capacity(total);
@@ -5715,26 +5780,30 @@ fn assign_indexed_value(
     }
 }
 
-/// Arrays hold scalars only: check the assigned element and, unless already
-/// known, every element that is not being replaced.
-fn check_scalar_elements(
+/// Check the assigned element and, unless all are known to be scalars, every
+/// element that is not being replaced. Returns whether all are scalars.
+fn check_elements(
     items: &[Value],
     replaced: usize,
     value: &Value,
-    known: bool,
+    scalars: bool,
     kind: &str,
-) -> Result<(), ValueError> {
-    let valid = is_scalar_element(value)
-        && (known
+) -> Result<bool, ValueError> {
+    let others_are = |is_valid: fn(&Value) -> bool| {
+        scalars
             || items
                 .iter()
                 .enumerate()
-                .all(|(index, item)| index == replaced || is_scalar_element(item)));
-    if valid {
-        return Ok(());
+                .all(|(index, item)| index == replaced || is_valid(item))
+    };
+    if is_scalar_element(value) && others_are(is_scalar_element) {
+        return Ok(true);
+    }
+    if is_array_element(value) && others_are(is_array_element) {
+        return Ok(false);
     }
     Err(ValueError::InvalidArgument(format!(
-        "{kind} elements must be numbers, quantities, booleans or strings"
+        "{kind} elements must be numbers, quantities, booleans, strings or arrays"
     )))
 }
 
@@ -5955,7 +6024,10 @@ fn builtin_sum_product(name: &str, args: &[Value], product: bool) -> Result<Valu
     match value {
         Value::Vector(items) => {
             for item in items {
-                if !matches!(item, Value::Number(_) | Value::Quantity(_)) {
+                if !matches!(
+                    item,
+                    Value::Number(_) | Value::Quantity(_) | Value::Undefined
+                ) {
                     return Err(ValueError::TypeMismatch {
                         expected: "a number or quantity",
                         found: item.kind(),

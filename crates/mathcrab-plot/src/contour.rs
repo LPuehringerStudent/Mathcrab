@@ -822,10 +822,7 @@ fn scalar_parts(value: &Value) -> Result<Option<(f64, Dimension)>, PlotError> {
             context: "contour expression".to_string(),
             message: error.to_string(),
         }),
-        Value::Undefined => Err(PlotError::Evaluation {
-            context: "contour expression".to_string(),
-            message: "undefined value".to_string(),
-        }),
+        Value::Undefined => Ok(None),
         other => Err(PlotError::NonScalar {
             trace: 0,
             context: match other.kind() {
@@ -1120,10 +1117,7 @@ fn real_matrix_value(value: &Value, context: &str) -> Result<f64, PlotError> {
             context: context.to_string(),
             message: error.to_string(),
         }),
-        Value::Undefined => Err(PlotError::Evaluation {
-            context: context.to_string(),
-            message: "undefined matrix element".to_string(),
-        }),
+        Value::Undefined => Ok(f64::NAN),
         other => Err(PlotError::NonScalar {
             trace: 0,
             context: match other.kind() {

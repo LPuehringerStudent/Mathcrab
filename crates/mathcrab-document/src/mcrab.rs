@@ -2014,7 +2014,7 @@ fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, Mcra
     };
     let result_format = match object.get("result_format") {
         Some(value) => parse_result_format(value, &JsonPath::Root("settings.result_format"))?,
-        None => ResultFormat::default(),
+        None => ResultFormat::for_new_worksheets(),
     };
     let page_presentation = match object.get("page_presentation") {
         Some(value) => {
@@ -7041,7 +7041,7 @@ impl CanonicalWriter {
                 &JsonPath::Root("settings.calculation"),
             )?;
         }
-        if worksheet.result_format != ResultFormat::default() {
+        if worksheet.result_format != ResultFormat::for_new_worksheets() {
             self.out.push_str(",\n");
             self.push_indent(2);
             self.out.push_str("\"result_format\": ");

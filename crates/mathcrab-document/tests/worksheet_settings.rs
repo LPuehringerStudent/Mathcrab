@@ -117,7 +117,7 @@ fn prime12_defaults_are_exact() {
 
     let worksheet = Worksheet::new("defaults");
     assert_eq!(worksheet.calculation, CalculationSettings::default());
-    assert_eq!(worksheet.result_format, ResultFormat::default());
+    assert_eq!(worksheet.result_format, ResultFormat::for_new_worksheets());
     assert_eq!(worksheet.settings, Settings::default());
 }
 
@@ -327,7 +327,7 @@ fn defaults_round_trip_with_unchanged_v0_canonical_output() {
     let loaded = from_mcrab_bytes(canonical.as_bytes()).unwrap();
     assert_eq!(loaded, worksheet);
     assert_eq!(loaded.calculation, CalculationSettings::default());
-    assert_eq!(loaded.result_format, ResultFormat::default());
+    assert_eq!(loaded.result_format, ResultFormat::for_new_worksheets());
 
     let legacy = json!({
         "format": "mathcrab.worksheet",
@@ -345,7 +345,7 @@ fn defaults_round_trip_with_unchanged_v0_canonical_output() {
     });
     let loaded = parse_doc(&legacy).unwrap();
     assert_eq!(loaded.calculation, CalculationSettings::default());
-    assert_eq!(loaded.result_format, ResultFormat::default());
+    assert_eq!(loaded.result_format, ResultFormat::for_new_worksheets());
     let region = loaded.region(0).unwrap();
     assert!(!region.disable_calc);
     assert!(!region.show_border);
