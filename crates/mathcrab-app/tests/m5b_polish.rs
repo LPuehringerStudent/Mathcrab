@@ -181,7 +181,7 @@ fn page_setup_preferences_drive_blank_added_pages_and_pdf_export() {
         harness
             .state()
             .status_notice()
-            .is_some_and(|notice| notice.contains("Exported 2 page(s)"))
+            .is_some_and(|notice| notice.contains("Exported 2 pages"))
     );
 
     // Reloading from disk preserves page setup, theme and reduce-motion.
@@ -767,7 +767,7 @@ fn keyboard_only_walkthrough_creates_edits_moves_resizes_pages_saves_and_exports
         harness
             .state()
             .status_notice()
-            .is_some_and(|notice| notice.contains("Exported 2 page(s)"))
+            .is_some_and(|notice| notice.contains("Exported 2 pages"))
     );
     let bytes = fs::read(&output).expect("keyboard-exported PDF");
     assert!(bytes.starts_with(b"%PDF-"));

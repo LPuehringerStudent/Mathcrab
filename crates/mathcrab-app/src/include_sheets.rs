@@ -16,6 +16,7 @@ use mathcrab_document::{
 };
 
 use crate::controls::control_definition;
+use crate::document_io::plain_io_reason;
 use crate::document_regions::table_column_statements;
 use crate::session::linear_source_for_statement;
 use crate::symbolic_bridge::SymbolicPass;
@@ -116,13 +117,13 @@ impl IncludeStatus {
             }
             Self::Disabled => "Skipped in the calculation".to_string(),
             Self::Missing { path, message } => {
-                format!("Include missing ({path}): {message}")
+                format!("Cannot find {path}: {message}")
             }
             Self::Cycle { chain } => {
-                format!("Recursive include detected: {}", chain.join(" -> "))
+                format!("The files include each other: {}", chain.join(" → "))
             }
             Self::Invalid { path, message } => {
-                format!("Include invalid ({path}): {message}")
+                format!("Cannot use {path}: {message}")
             }
         }
     }
@@ -312,8 +313,7 @@ fn read_include_files(
         return IncludeResolution {
             status: IncludeStatus::Invalid {
                 path: include_path.to_string(),
-                message: "worksheet folder is unavailable for relative include resolution"
-                    .to_string(),
+                message: "save this worksheet first, the file is looked up next to it".to_string(),
             },
             definitions: Vec::new(),
         };
@@ -340,7 +340,7 @@ fn read_include_files(
             return IncludeResolution {
                 status: IncludeStatus::Missing {
                     path: include_path.to_string(),
-                    message: error.to_string(),
+                    message: plain_io_reason(&error.to_string()),
                 },
                 definitions: Vec::new(),
             };
@@ -350,7 +350,7 @@ fn read_include_files(
         return IncludeResolution {
             status: IncludeStatus::Invalid {
                 path: include_path.to_string(),
-                message: "include path resolves outside the worksheet folder".to_string(),
+                message: "the file is outside of the folder of this worksheet".to_string(),
             },
             definitions: Vec::new(),
         };
@@ -425,14 +425,12 @@ fn collect_included_file(
     let worksheet = match read_mcrab_path(canonical) {
         Ok(worksheet) => worksheet,
         Err(McrabError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(IncludeFailure::Missing(format!(
-                "file does not exist: {error}"
-            )));
+            return Err(IncludeFailure::Missing(plain_io_reason(&error.to_string())));
         }
         Err(error) => return Err(IncludeFailure::Invalid(error.to_string())),
     };
     let content = std::fs::read(canonical)
-        .map_err(|error| IncludeFailure::Missing(format!("file cannot be read: {error}")))?;
+        .map_err(|error| IncludeFailure::Missing(plain_io_reason(&error.to_string())))?;
     let relative = canonical.strip_prefix(root_dir).unwrap_or(canonical);
     let relative = relative.to_string_lossy().replace('\\', "/");
     files.push(IncludedFile::new(relative, &content));

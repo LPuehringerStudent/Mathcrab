@@ -794,10 +794,6 @@ pub enum RibbonAction {
     SetNumberFormat(NumberFormatStyle),
     /// Set display precision (clamped to `1..=15`).
     SetPrecision(usize),
-    /// Toggle automatic SI derived-unit simplification (e.g. `m·kg·s^-2` → `N`).
-    ToggleSimplifyUnits,
-    /// Toggle Unicode superscript exponents in formatted unit suffixes.
-    ToggleUnicodeExponents,
     /// Toggle visibility of the worksheet page layout grid.
     ToggleShowGrid,
     /// Append a new page to the worksheet.

@@ -429,6 +429,22 @@ pub fn remove_all_recovery(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The reason of a failed file operation without the number that the operating
+/// system adds: `No such file or directory (os error 2)`.
+pub(crate) fn plain_io_reason(reason: &str) -> String {
+    let Some((text, code)) = reason
+        .strip_suffix(')')
+        .and_then(|rest| rest.rsplit_once(" (os error "))
+    else {
+        return reason.to_owned();
+    };
+    if code == "2" && !text.contains(": ") {
+        "the file was not found".to_owned()
+    } else {
+        text.trim_end_matches('.').to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,5 +575,20 @@ mod tests {
             autosave_dir_for_preferences(Path::new("prefs.conf")),
             Some(PathBuf::from("recovery"))
         );
+    }
+
+    #[test]
+    fn reasons_have_no_system_error_numbers() {
+        for (reason, plain) in [
+            (
+                "No such file or directory (os error 2)",
+                "the file was not found",
+            ),
+            ("Permission denied (os error 13)", "Permission denied"),
+            ("Access is denied. (os error 5)", "Access is denied"),
+            ("not a worksheet", "not a worksheet"),
+        ] {
+            assert_eq!(plain_io_reason(reason), plain);
+        }
     }
 }

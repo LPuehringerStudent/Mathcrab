@@ -81,24 +81,24 @@ impl FunctionBrowserGroup {
     /// Human-readable dropdown label.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Trig => "Trig",
+            Self::Trig => "Trigonometry",
             Self::Hyperbolic => "Hyperbolic",
-            Self::SpecialBessel => "Special/Bessel",
+            Self::SpecialBessel => "Special and Bessel",
             Self::Calculus => "Calculus",
-            Self::MatrixVector => "Matrix/Vector",
+            Self::MatrixVector => "Matrix and vector",
             Self::Statistics => "Statistics",
-            Self::DataAnalysis => "Data Analysis",
+            Self::DataAnalysis => "Data analysis",
             Self::Probability => "Probability",
-            Self::CurveFitting => "Curve Fitting",
-            Self::DesignOfExperiments => "Design of Experiments",
+            Self::CurveFitting => "Curve fitting",
+            Self::DesignOfExperiments => "Design of experiments",
             Self::Solving => "Solving",
-            Self::DifferentialEquations => "Differential Equations",
-            Self::FourierSignal => "Fourier/Signal",
-            Self::DigitalFilters => "Digital Filters",
-            Self::ImageProcessing => "Image Processing",
+            Self::DifferentialEquations => "Differential equations",
+            Self::FourierSignal => "Fourier and signal",
+            Self::DigitalFilters => "Digital filters",
+            Self::ImageProcessing => "Image processing",
             Self::Finance => "Finance",
-            Self::String => "String",
-            Self::FileAccess => "File Access",
+            Self::String => "Text",
+            Self::FileAccess => "File access",
             Self::General => "General",
         }
     }
@@ -378,21 +378,21 @@ mod tests {
             .map(|group| group.label())
             .collect();
         for required in [
-            "Trig",
+            "Trigonometry",
             "Hyperbolic",
-            "Special/Bessel",
+            "Special and Bessel",
             "Calculus",
-            "Matrix/Vector",
+            "Matrix and vector",
             "Statistics",
-            "Data Analysis",
+            "Data analysis",
             "Probability",
-            "Curve Fitting",
+            "Curve fitting",
             "Solving",
-            "Differential Equations",
-            "Fourier/Signal",
+            "Differential equations",
+            "Fourier and signal",
             "Finance",
-            "String",
-            "File Access",
+            "Text",
+            "File access",
         ] {
             assert!(labels.contains(&required), "missing category {required}");
         }

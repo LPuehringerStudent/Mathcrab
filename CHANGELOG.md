@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Image processing, under "Image Processing" in the functions (#220):
+- Image processing, under "Image processing" in the functions (#220):
   - edges: `sobel`, `prewitt`, `roberts`, `freichen`, `kirsch`, `robinson3`,
     `robinson5`, `compgrad`, `rowgrad`, `colgrad` and `canny`
   - filters: `centsmooth`, `getnoise`, `quantfilt`, `wiener2d`, and `funconv`,
@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Files for images: `READBMP`, `READRGB`, `READ_RED`, `READ_HLS`, `READ_HSV` and
   their relatives, `WRITEBMP`, `WRITERGB`, `WRITE_HLS` and `WRITE_HSV`.
   `READ_IMAGE` also reads JPEG, GIF, TIFF, TGA and PPM files (#220).
-- Design of experiments, under "Design of Experiments" in the functions (#219):
+- Design of experiments, under "Design of experiments" in the functions (#219):
   - designs: `fullfact`, `fractfact` (with `fractruns`, `fractresol` and
     `fractalias`), `plackettburman`, `boxbehnken`, `boxwilson`, `taguchi`,
     `mtaguchi`, and `block`, `foldover`, `randomize` and `doelabel` to change them
@@ -355,6 +355,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place (#196).
 
 ### Changed
+- Opening a worksheet that is open already shows its tab instead of a second
+  copy (#221).
 - Blocks can no longer be in the page margins, only headers and footers. Moving,
   resizing, pasting and inserting stop at the margin. Math that gets too wide
   while typing moves to the left and then gets a smaller font, text wraps, and
@@ -428,6 +430,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Messages about files say what is wrong in plain words, without system error
+  numbers, and count correctly ("1 page") (#221).
 - Text in a result keeps its spaces and is no longer partly drawn as a unit
   (`"(-) Avg"`) (#219).
 - Dragging the corner of an image no longer makes it grow much faster than the

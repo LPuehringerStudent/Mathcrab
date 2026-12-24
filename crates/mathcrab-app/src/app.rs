@@ -1564,6 +1564,21 @@ impl MathcrabApp {
         }
     }
 
+    /// The tab in which `path` is open.
+    fn tab_of_file(&self, path: &Path) -> Option<usize> {
+        let wanted = path.canonicalize().ok()?;
+        (0..self.workspace.len()).find(|&index| {
+            let document = if index == self.workspace.active_index() {
+                Some(&self.document)
+            } else {
+                self.workspace.tab(index).map(|tab| &tab.document)
+            };
+            document
+                .and_then(|document| document.path.as_ref()?.canonicalize().ok())
+                .is_some_and(|open| open == wanted)
+        })
+    }
+
     /// Switch to an existing document tab, preserving independent state.
     pub fn switch_to_tab(&mut self, index: usize) -> bool {
         if index >= self.workspace.len() || index == self.workspace.active_index() {
@@ -2401,8 +2416,16 @@ impl MathcrabApp {
     ///
     /// Returns `true` when the document loaded; errors are stored in
     /// [`Self::status_error`] for the status bar instead of panicking.
+    ///
+    /// A file that is open already is not opened again: its tab is shown.
     pub fn open_path(&mut self, path: impl AsRef<Path>) -> bool {
         let path = path.as_ref();
+        if let Some(tab) = self.tab_of_file(path) {
+            self.switch_to_tab(tab);
+            self.status_error = None;
+            self.status_notice = Some(format!("{} is already open", self.document.display_name()));
+            return true;
+        }
         match load_document(path) {
             Ok(document) => {
                 let is_mcdx = is_mathcad_file(path);
@@ -2425,8 +2448,8 @@ impl MathcrabApp {
                     if !warnings.is_empty() {
                         let _ = write!(
                             notice,
-                            " with {} conversion warning(s): {}",
-                            warnings.len(),
+                            " with {}: {}",
+                            document_regions::counted(warnings.len(), "conversion warning"),
                             warnings[0]
                         );
                         if warnings.len() > 1 {
@@ -2676,8 +2699,8 @@ impl MathcrabApp {
             Ok(report) => {
                 self.status_error = None;
                 self.status_notice = Some(format!(
-                    "Exported {} page(s) to {}",
-                    report.page_count,
+                    "Exported {} to {}",
+                    document_regions::counted(report.page_count, "page"),
                     path.display()
                 ));
                 true
@@ -2940,8 +2963,8 @@ impl MathcrabApp {
                 match crate::platform::print_file(&path) {
                     Ok(()) => {
                         self.status_notice = Some(format!(
-                            "Sent {} page(s) to the system print queue: {}",
-                            report.page_count,
+                            "Sent {} to the system print queue: {}",
+                            document_regions::counted(report.page_count, "page"),
                             path.display()
                         ));
                         true
@@ -7211,14 +7234,6 @@ impl MathcrabApp {
             RibbonAction::SetPrecision(precision) => {
                 self.ribbon_state.set_precision(precision);
                 self.document.worksheet.settings.precision = self.ribbon_state.precision as u8;
-                self.structure_revision = self.structure_revision.wrapping_add(1);
-            }
-            RibbonAction::ToggleSimplifyUnits => {
-                self.ribbon_state.simplify_units = !self.ribbon_state.simplify_units;
-                self.structure_revision = self.structure_revision.wrapping_add(1);
-            }
-            RibbonAction::ToggleUnicodeExponents => {
-                self.ribbon_state.unicode_exponents = !self.ribbon_state.unicode_exponents;
                 self.structure_revision = self.structure_revision.wrapping_add(1);
             }
             RibbonAction::ToggleShowGrid => {
@@ -12489,6 +12504,7 @@ fn file_error(verb: &str, path: &Path, error: &impl std::fmt::Display) -> String
     let reason = reason
         .strip_prefix("i/o error while accessing .mcrab: ")
         .unwrap_or(reason);
+    let reason = crate::document_io::plain_io_reason(reason);
     format!("Failed to {verb} {path}: {reason}")
 }
 

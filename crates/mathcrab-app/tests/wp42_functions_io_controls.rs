@@ -342,7 +342,7 @@ fn input_output_ribbon_reads_csv_include_reload_and_cycle_status() {
     assert!(
         cycle_display
             .accessible_label()
-            .contains("Recursive include")
+            .contains("files include each other")
     );
     assert!(matches!(
         cycle_display.kind,
