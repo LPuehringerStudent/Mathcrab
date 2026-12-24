@@ -64,7 +64,7 @@ fn stem(name: &str) -> &str {
 
 fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
     let (sum, count) = values.fold((0.0, 0_usize), |(sum, count), x| (sum + x, count + 1));
-    (count > 0).then(|| sum / count as f64)
+    (count > 0).then_some(sum / count as f64)
 }
 
 impl Experiment {
@@ -146,7 +146,7 @@ impl Experiment {
             sums[cell].0 += x;
             sums[cell].1 += 1;
         }
-        let average = |&(sum, count): &(f64, usize)| (count > 0).then(|| sum / count as f64);
+        let average = |&(sum, count): &(f64, usize)| (count > 0).then_some(sum / count as f64);
         Ok(sums.iter().map(average).collect())
     }
 

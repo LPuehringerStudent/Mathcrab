@@ -755,7 +755,7 @@ fn variance_table(
     // With several results for each run, the residuals are those of the
     // averages, and there is no such ratio.
     let against =
-        (pure_freedom > 0.0 && fit.results.cols == 1).then(|| (pure / pure_freedom, pure_freedom));
+        (pure_freedom > 0.0 && fit.results.cols == 1).then_some((pure / pure_freedom, pure_freedom));
     rows.push(source("Lack of Fit", lack, lack_freedom, against)?);
     rows.push(source("Pure Error", pure, pure_freedom, None)?);
     let mut total = source("Total", statistics.total, total_freedom, None)?;
