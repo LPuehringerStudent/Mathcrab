@@ -26,9 +26,9 @@ type ComplexArray = (ArrayShape, Vec<C64>);
 type SpectralTriple = (Vec<f64>, Vec<f64>, Vec<C64>);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct C64 {
-    re: f64,
-    im: f64,
+pub(super) struct C64 {
+    pub(super) re: f64,
+    pub(super) im: f64,
 }
 
 impl C64 {
@@ -63,7 +63,7 @@ impl C64 {
         self.mul(other.conj()).scale(1.0 / other.abs2())
     }
 
-    fn scale(self, factor: f64) -> Self {
+    pub(super) fn scale(self, factor: f64) -> Self {
         Self::new(self.re * factor, self.im * factor)
     }
 
@@ -177,7 +177,12 @@ fn dft_1d(input: &[C64], sign: f64) -> Result<Vec<C64>, ValueError> {
     Ok(out)
 }
 
-fn dft_2d(data: &mut [C64], rows: usize, cols: usize, sign: f64) -> Result<(), ValueError> {
+pub(super) fn dft_2d(
+    data: &mut [C64],
+    rows: usize,
+    cols: usize,
+    sign: f64,
+) -> Result<(), ValueError> {
     let mut row = vec![C64::zero(); cols];
     for r in 0..rows {
         row.copy_from_slice(&data[r * cols..(r + 1) * cols]);

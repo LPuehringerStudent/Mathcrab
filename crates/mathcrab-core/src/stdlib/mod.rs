@@ -19,6 +19,7 @@ mod finance;
 pub(crate) mod fitting;
 mod format;
 pub(crate) mod hypergeometric;
+pub(crate) mod image;
 pub(crate) mod integral_functions;
 pub(crate) mod interpolation;
 pub(crate) mod least_squares;

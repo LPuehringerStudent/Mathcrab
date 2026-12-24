@@ -15,8 +15,9 @@ authors.workspace = true
 roxmltree = "0.21.3"
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # Reused at the exact version already present in the workspace lockfile.
-# Only PNG and BMP codecs are enabled; no GUI or rayon features are pulled in.
-image = { version = "0.25.10", default-features = false, features = ["png", "bmp"] }
+# Only the image formats that Mathcad reads, and PNG; no GUI or rayon features
+# are pulled in.
+image = { version = "0.25.10", default-features = false, features = ["png", "bmp", "jpeg", "gif", "tiff", "tga", "pnm"] }
 
 [lints]
 workspace = true
