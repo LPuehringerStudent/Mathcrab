@@ -176,6 +176,10 @@ impl MathcrabApp {
                 Some(RegionKind::Control(control)) => Some(control.hide_name),
                 _ => None,
             },
+            include: match region.map(|region| &region.kind) {
+                Some(RegionKind::Include(include)) => Some(include.copy.is_some()),
+                _ => None,
+            },
             plot: region.is_some_and(|region| matches!(region.kind, RegionKind::Plot(_))),
             tagged: self.tag_target().map(|region| region.tag.is_some()),
             link: self.menu_link.is_some() && target != ContextTarget::Page,

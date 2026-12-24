@@ -726,6 +726,39 @@ pub struct SolveBlock {
 pub struct IncludeWorksheet {
     /// Safe relative path to the included `.mcrab` file.
     pub path: String,
+    /// Definitions kept in this worksheet, used instead of the file.
+    pub copy: Option<IncludeCopy>,
+}
+
+/// What an included worksheet defined when its copy was made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IncludeCopy {
+    /// The definitions in calculation order.
+    pub definitions: Vec<Statement>,
+    /// The file and all files that it includes.
+    pub files: Vec<IncludedFile>,
+}
+
+/// A file that a copy was made from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncludedFile {
+    /// Path relative to the folder of the worksheet, with `/` between parts.
+    pub path: String,
+    /// Fingerprint of the content, to notice changes.
+    pub hash: u64,
+}
+
+impl IncludedFile {
+    /// Remember a file with this content.
+    pub fn new(path: String, content: &[u8]) -> Self {
+        // FNV-1a; it has to stay the same because worksheets store it.
+        let hash = content
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        Self { path, hash }
+    }
 }
 
 /// Maximum number of rows a control offers to choose.

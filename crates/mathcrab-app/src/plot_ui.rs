@@ -646,11 +646,8 @@ pub fn walk_plot_scopes(
                 }
             }
             RegionKind::Include(include) => {
-                let resolution = crate::include_sheets::resolve_include(
-                    base_dir,
-                    &include.path,
-                    region.disable_calc,
-                );
+                let resolution =
+                    crate::include_sheets::resolve_include(base_dir, include, region.disable_calc);
                 for (_, statement) in resolution.definitions {
                     let _ = env.exec(&statement);
                 }

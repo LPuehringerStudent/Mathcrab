@@ -135,6 +135,7 @@ fn every_kind() -> Vec<(&'static str, RegionKind)> {
             "include",
             RegionKind::Include(IncludeWorksheet {
                 path: "other.mcrab".into(),
+                copy: None,
             }),
         ),
         (

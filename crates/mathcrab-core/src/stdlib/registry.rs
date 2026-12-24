@@ -3371,8 +3371,8 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
     FunctionDoc::new(
         "READEXCEL",
         FileAccess,
-        "READEXCEL(file, [sheet_or_range])",
-        "Read a worksheet or A1 range from an .xlsx workbook as a matrix.",
+        "READEXCEL(file, [range], [emptyfill], [blankrows])",
+        "Read a sheet or range such as \"Sheet1!A1:C10\" of an .xlsx file as a matrix. Empty cells are NaN or emptyfill; blankrows is \"read\", \"skip\" or \"stop\".",
     ),
     FunctionDoc::new(
         "READFILE",

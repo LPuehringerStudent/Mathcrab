@@ -23,7 +23,7 @@
 //!   (`{"background":...?,"paragraphs":[...]}` with paragraph styles, runs, hyperlinks, and
 //!   embedded math statements), `collapsed`/`height`/`locked`/`children` for
 //!   areas, `source`/`display_*` for images, `columns`/`rows` for tables,
-//!   `children` for solve blocks, `path` for includes, and the full plot model
+//!   `children` for solve blocks, `path` for includes (with an optional `copy` of the definitions), and the full plot model
 //!   (`plot_kind`, `title`, `x_expression`, axis styles/limits, traces,
 //!   markers, gridlines, background, legend and inline axis expressions) for
 //!   `plot`; page breaks have no payload).
@@ -171,11 +171,11 @@ use crate::{
     Area, ChoiceColumn, ChoiceRow, ChoiceStyle, ControlKind, ControlRegion, GridSize,
     HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRichText,
     HeaderFooterRun, HeaderFooterRunContent, HeaderFooterSet, ImageContent, ImageFormat,
-    ImageSource, IncludeWorksheet, MAX_CONTROL_COLUMNS, MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS,
-    MAX_CONTROL_TEXT_LEN, Metadata, Page, PageMargins, PagePresentation, PageViewMode,
-    PlotAxisExpressions, PlotRegion, Position, Region, RegionKind, Settings, Size,
-    SliderOrientation, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData,
-    UnitSystem, Worksheet,
+    ImageSource, IncludeCopy, IncludeWorksheet, IncludedFile, MAX_CONTROL_COLUMNS,
+    MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS, MAX_CONTROL_TEXT_LEN, Metadata, Page, PageMargins,
+    PagePresentation, PageViewMode, PlotAxisExpressions, PlotRegion, Position, Region, RegionKind,
+    Settings, Size, SliderOrientation, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn,
+    TableData, UnitSystem, Worksheet,
 };
 
 /// Literal value of the top-level `format` field.
@@ -683,7 +683,21 @@ fn resolve_worksheet_includes(
                     Some("mcrab"),
                 )?;
                 let target = base_dir.join(&include.path);
-                let canonical = std::fs::canonicalize(&target).map_err(McrabError::Io)?;
+                let canonical = match (std::fs::canonicalize(&target), &include.copy) {
+                    (Ok(canonical), None) => canonical,
+                    (Err(error), None) => return Err(McrabError::Io(error)),
+                    (_, Some(copy)) => {
+                        let definitions = copy.definitions.iter().cloned();
+                        out.extend(definitions.map(|statement| ResolvedRegion {
+                            source_path: Some(target.clone()),
+                            region: Region {
+                                kind: RegionKind::Math(statement),
+                                ..region.clone()
+                            },
+                        }));
+                        continue;
+                    }
+                };
                 if chain.iter().any(|entry| entry == &canonical) {
                     let mut cycle: Vec<String> = chain
                         .iter()
@@ -3520,9 +3534,16 @@ fn parse_region_body(
             let include_path = child_path(path, "path");
             let reference = require_string(object, "path", path)?.to_string();
             validate_include_data(&reference, &include_path)?;
+            let copy = object
+                .get("copy")
+                .map(|copy| parse_include_copy(copy, &child_path(path, "copy")))
+                .transpose()?;
             (
-                &["path"][..],
-                RegionKind::Include(IncludeWorksheet { path: reference }),
+                &["path", "copy"][..],
+                RegionKind::Include(IncludeWorksheet {
+                    path: reference,
+                    copy,
+                }),
             )
         }
         "control" => {
@@ -5466,6 +5487,57 @@ fn parse_text_run_style(
     })
 }
 
+fn parse_include_copy(value: &JsonValue, path: &JsonPath<'_>) -> Result<IncludeCopy, McrabError> {
+    let list = |key: &str| {
+        let object = expect_object(value, path)?;
+        require_field(object, key, path)?
+            .as_array()
+            .ok_or_else(|| validation(child_path(path, key), "expected an array"))
+    };
+    check_unknown_fields(expect_object(value, path)?, &["definitions", "files"], path)?;
+    let definitions_path = child_path(path, "definitions");
+    let definitions = list("definitions")?;
+    if definitions.len() > MAX_REGIONS {
+        return Err(validation(definitions_path, "too many definitions"));
+    }
+    let definitions = definitions
+        .iter()
+        .enumerate()
+        .map(|(index, value)| parse_statement(value, &index_path(&definitions_path, index)))
+        .collect::<Result<_, _>>()?;
+    let files_path = child_path(path, "files");
+    let files = list("files")?
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let path = index_path(&files_path, index);
+            let object = expect_object(value, &path)?;
+            check_unknown_fields(object, &["path", "hash"], &path)?;
+            let hash = require_string(object, "hash", &path)?;
+            Ok(IncludedFile {
+                path: require_string(object, "path", &path)?.to_string(),
+                hash: u64::from_str_radix(hash, 16)
+                    .map_err(|_| validation(child_path(&path, "hash"), "expected a hash"))?,
+            })
+        })
+        .collect::<Result<Vec<_>, McrabError>>()?;
+    let copy = IncludeCopy { definitions, files };
+    validate_include_copy(&copy, path)?;
+    Ok(copy)
+}
+
+fn validate_include_copy(copy: &IncludeCopy, path: &JsonPath<'_>) -> Result<(), McrabError> {
+    let files_path = child_path(path, "files");
+    if copy.definitions.len() > MAX_REGIONS || copy.files.len() > MAX_REGIONS {
+        return Err(validation(files_path, "the copy is too large"));
+    }
+    for (index, file) in copy.files.iter().enumerate() {
+        let path = index_path(&files_path, index);
+        validate_include_data(&file.path, &child_path(&path, "path"))?;
+    }
+    Ok(())
+}
+
 fn parse_statement(value: &JsonValue, path: &JsonPath<'_>) -> Result<Statement, McrabError> {
     let object = expect_object(value, path)?;
     let kind_path = child_path(path, "kind");
@@ -6860,6 +6932,9 @@ fn validate_region_model(
         }
         RegionKind::Include(include) => {
             validate_include_data(&include.path, &child_path(path, "path"))?;
+            if let Some(copy) = &include.copy {
+                validate_include_copy(copy, &child_path(path, "copy"))?;
+            }
         }
         RegionKind::Control(control) => {
             validate_control_region(control, &child_path(path, "control"))?;
@@ -7889,6 +7964,10 @@ impl CanonicalWriter {
                 self.push_indent(field_indent);
                 self.out.push_str("\"path\": ");
                 self.push_json_string(&include.path, &child_path(path, "path"))?;
+                if let Some(copy) = &include.copy {
+                    self.out.push_str(",\n");
+                    self.write_include_copy(copy, field_indent, json_depth, path)?;
+                }
                 self.out.push('\n');
             }
             RegionKind::Control(control) => {
@@ -9447,6 +9526,47 @@ impl CanonicalWriter {
         self.separate_field(&mut first, field_indent);
         self.out.push_str("\"preserve_aspect_ratio\": ");
         self.push_bool(image.preserve_aspect_ratio);
+        Ok(())
+    }
+
+    fn write_include_copy(
+        &mut self,
+        copy: &IncludeCopy,
+        indent: usize,
+        json_depth: usize,
+        path: &JsonPath<'_>,
+    ) -> Result<(), McrabError> {
+        let path = child_path(path, "copy");
+        self.push_indent(indent);
+        self.out.push_str("\"copy\": {\n");
+        self.push_indent(indent + 2);
+        self.out.push_str("\"files\": [\n");
+        let files_path = child_path(&path, "files");
+        for (index, file) in copy.files.iter().enumerate() {
+            self.push_indent(indent + 4);
+            self.out.push_str("{ \"path\": ");
+            self.push_json_string(&file.path, &index_path(&files_path, index))?;
+            self.out
+                .push_str(&format!(", \"hash\": \"{:016x}\" }}", file.hash));
+            let last = index + 1 == copy.files.len();
+            self.out.push_str(if last { "\n" } else { ",\n" });
+        }
+        self.push_indent(indent + 2);
+        self.out.push_str("],\n");
+        self.push_indent(indent + 2);
+        self.out.push_str("\"definitions\": [\n");
+        let definitions_path = child_path(&path, "definitions");
+        for (index, statement) in copy.definitions.iter().enumerate() {
+            self.push_indent(indent + 4);
+            let path = index_path(&definitions_path, index);
+            self.write_statement(statement, indent + 4, json_depth + 3, &path)?;
+            let last = index + 1 == copy.definitions.len();
+            self.out.push_str(if last { "\n" } else { ",\n" });
+        }
+        self.push_indent(indent + 2);
+        self.out.push_str("]\n");
+        self.push_indent(indent);
+        self.out.push('}');
         Ok(())
     }
 

@@ -312,6 +312,7 @@ fn every_shortcut_in_the_menus_does_what_its_row_does() {
             area: None,
             symbolic: None,
             control: None,
+            include: Some(false),
             plot: true,
             tagged: Some(false),
             link: false,

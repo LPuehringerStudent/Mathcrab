@@ -681,6 +681,7 @@ mod tests {
                 area: None,
                 symbolic: None,
                 control: Some(false),
+                include: Some(false),
                 plot: true,
                 tagged: Some(false),
                 link: true,

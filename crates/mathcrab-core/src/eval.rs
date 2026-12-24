@@ -2312,24 +2312,30 @@ impl Environment {
                 Ok(args[1].clone())
             }
             "readexcel" => {
-                if args.is_empty() || args.len() > 2 {
-                    return Err(wrong_arity(original, "1 or 2", args.len()));
+                if args.is_empty() || args.len() > 4 {
+                    return Err(wrong_arity(original, "1 to 4", args.len()));
                 }
                 let path = io_string_arg(original, &args[0])?;
                 let selection = match args.get(1) {
                     Some(value) => io_string_arg(original, value)?.to_string(),
-                    None => {
-                        let sheets =
-                            mathcrab_io::list_excel_sheets(policy, path).map_err(io_error)?;
-                        sheets.into_iter().next().ok_or_else(|| {
-                            ValueError::InvalidArgument(format!(
-                                "{original}: workbook contains no worksheets"
-                            ))
-                        })?
-                    }
+                    None => "[1]".to_string(),
                 };
-                let matrix = mathcrab_io::read_excel(policy, path, &selection).map_err(io_error)?;
-                io_matrix_to_value(&matrix)
+                let mut matrix =
+                    mathcrab_io::read_excel(policy, path, &selection).map_err(io_error)?;
+                match args.get(3).map(|rows| io_string_arg(original, rows)) {
+                    None => {}
+                    Some(rows) => match rows?.to_ascii_lowercase().as_str() {
+                        "read" => {}
+                        "skip" => matrix = without_blank_rows(&matrix, false).map_err(io_error)?,
+                        "stop" => matrix = without_blank_rows(&matrix, true).map_err(io_error)?,
+                        _ => {
+                            return Err(ValueError::InvalidArgument(format!(
+                                "{original}: blank rows must be \"skip\", \"read\" or \"stop\""
+                            )));
+                        }
+                    },
+                }
+                io_matrix_filled(&matrix, args.get(2).unwrap_or(&Value::Undefined))
             }
             "writeexcel" => {
                 if args.len() < 2 || args.len() > 3 {
@@ -6222,6 +6228,33 @@ pub(crate) fn value_to_io_matrix(value: &Value, name: &str) -> Result<IoMatrix, 
 }
 
 pub(crate) fn io_matrix_to_value(matrix: &IoMatrix) -> Result<Value, ValueError> {
+    io_matrix_filled(matrix, &Value::Number(Number::Real(0.0)))
+}
+
+/// The rows with something in them: all, or only those before the first blank
+/// one.
+fn without_blank_rows(matrix: &IoMatrix, stop: bool) -> Result<IoMatrix, mathcrab_io::IoError> {
+    let blank = |row: &usize| {
+        (0..matrix.cols()).all(|col| matrix.get(*row, col).is_none_or(IoCellValue::is_empty))
+    };
+    let rows: Vec<usize> = if stop {
+        (0..matrix.rows()).take_while(|row| !blank(row)).collect()
+    } else {
+        (0..matrix.rows()).filter(|row| !blank(row)).collect()
+    };
+    let mut kept = IoMatrix::new(rows.len(), matrix.cols())?;
+    for (to, from) in rows.into_iter().enumerate() {
+        for col in 0..matrix.cols() {
+            if let Some(cell) = matrix.get(from, col) {
+                kept.set(to, col, cell.clone())?;
+            }
+        }
+    }
+    Ok(kept)
+}
+
+/// The cells as a value, with `empty` in place of empty ones.
+fn io_matrix_filled(matrix: &IoMatrix, empty: &Value) -> Result<Value, ValueError> {
     if matrix.rows() == 0 || matrix.cols() == 0 {
         return Value::vector(Vec::new());
     }
@@ -6229,7 +6262,7 @@ pub(crate) fn io_matrix_to_value(matrix: &IoMatrix) -> Result<Value, ValueError>
     for row in 0..matrix.rows() {
         for col in 0..matrix.cols() {
             let cell = match matrix.get(row, col) {
-                Some(IoCellValue::Empty) | None => Value::Number(Number::Real(0.0)),
+                Some(IoCellValue::Empty) | None => empty.clone(),
                 Some(IoCellValue::Number(x)) => Number::real(*x).map(Value::Number)?,
                 Some(IoCellValue::Text(text)) => Value::String(text.clone()),
                 Some(IoCellValue::Bool(flag)) => Value::Bool(*flag),

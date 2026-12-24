@@ -151,6 +151,7 @@ mod chrome;
 mod context_menu;
 mod control_block;
 mod dialogs;
+mod excel_import;
 mod functions_panel;
 mod header_footer;
 mod header_footer_images;
@@ -698,6 +699,8 @@ const ZOOM_3D_PLOT: &str = "zoom 3D plot";
 
 /// Room between a solve block and what is inserted below it.
 const SOLVE_BLOCK_GAP_PT: f32 = 12.0;
+/// Width of the refresh button at the right end of an included worksheet.
+const INCLUDE_REFRESH_WIDTH: f32 = 26.0;
 
 /// A calculation this fast shows its results at once, without a frame in
 /// which they are missing.
@@ -1210,6 +1213,7 @@ pub struct MathcrabApp {
     find_last_revision: u64,
     find_last_structure_revision: u64,
     link_dialog: Option<links::LinkDialog>,
+    excel_import: Option<excel_import::ExcelImport>,
     new_from_template: Option<templates::NewFromTemplate>,
     save_as_template: Option<templates::SaveAsTemplate>,
     tag_dialog: Option<links::TagDialog>,
@@ -1363,6 +1367,7 @@ impl MathcrabApp {
             find_last_revision: u64::MAX,
             find_last_structure_revision: u64::MAX,
             link_dialog: None,
+            excel_import: None,
             new_from_template: None,
             save_as_template: None,
             tag_dialog: None,
@@ -2136,6 +2141,7 @@ impl MathcrabApp {
         self.workspace.cancel_pending_close();
         self.dialog_focus_pending = false;
         self.link_dialog = None;
+        self.excel_import = None;
         self.new_from_template = None;
         self.save_as_template = None;
         self.tag_dialog = None;
@@ -2164,6 +2170,7 @@ impl MathcrabApp {
             || self.shortcuts_dialog_open
             || self.about_dialog_open
             || self.link_dialog.is_some()
+            || self.excel_import.is_some()
             || self.new_from_template.is_some()
             || self.save_as_template.is_some()
             || self.tag_dialog.is_some()
@@ -2361,6 +2368,7 @@ impl MathcrabApp {
         self.find_last_revision = u64::MAX;
         self.find_last_structure_revision = u64::MAX;
         self.link_dialog = None;
+        self.excel_import = None;
         self.new_from_template = None;
         self.save_as_template = None;
         self.tag_dialog = None;
@@ -4452,20 +4460,7 @@ impl MathcrabApp {
         let variable =
             controls::unique_control_variable(&self.document.worksheet, kind.default_variable());
         let statement = controls::data_import_statement(kind, &relative, &variable);
-        let (page, pos) = self.next_free_insert_position();
-        let before = self.capture_snapshot();
-        let id = self
-            .document
-            .worksheet
-            .add(pos, RegionKind::Math(statement));
-        if page > 0 {
-            self.document.worksheet.set_region_page(id, page);
-        }
-        self.model.set_selection(Some(id));
-        self.current_page = page;
-        self.insertion = None;
-        self.settle_new_block(id);
-        self.finish_structural("insert data import", before);
+        let id = self.insert_data_definition(statement);
         self.status_error = None;
         self.status_notice = Some(format!(
             "Inserted {} definition for {}",
@@ -4475,21 +4470,45 @@ impl MathcrabApp {
         Some(id)
     }
 
+    /// Insert a definition that reads a file and select it.
+    fn insert_data_definition(&mut self, statement: Statement) -> u64 {
+        self.finish_editing();
+        self.flush_editor_journal();
+        let (page, pos) = self.next_free_insert_position();
+        let before = self.capture_snapshot();
+        let sheet = &mut self.document.worksheet;
+        let id = sheet.add(pos, RegionKind::Math(statement));
+        if page > 0 {
+            sheet.set_region_page(id, page);
+        }
+        self.model.set_selection(Some(id));
+        self.current_page = page;
+        self.insertion = None;
+        self.settle_new_block(id);
+        self.finish_structural("insert data import", before);
+        id
+    }
+
     fn insert_data_import_with_dialog(&mut self, kind: DataImportKind) {
+        if let Some(path) = self.pick_data_file(kind) {
+            match kind {
+                DataImportKind::Csv => {
+                    self.insert_data_import_from_path(kind, &path);
+                }
+                DataImportKind::Excel => {
+                    self.open_excel_import(&path);
+                }
+            }
+        }
+    }
+
+    fn pick_data_file(&self, kind: DataImportKind) -> Option<PathBuf> {
         let mut dialog =
             rfd::FileDialog::new().add_filter(kind.function_name(), &[kind.extension()]);
-        if let Some(parent) = self
-            .document
-            .path
-            .as_deref()
-            .and_then(Path::parent)
-            .or_else(|| self.document.path.as_deref().and_then(Path::parent))
-        {
-            dialog = dialog.set_directory(parent);
+        if let Some(folder) = self.document.path.as_deref().and_then(Path::parent) {
+            dialog = dialog.set_directory(folder);
         }
-        if let Some(path) = dialog.pick_file() {
-            self.insert_data_import_from_path(kind, &path);
-        }
+        dialog.pick_file()
     }
 
     /// Insert an Include Worksheet region referencing a `.mcrab` file inside
@@ -4553,11 +4572,114 @@ impl MathcrabApp {
         }
     }
 
-    /// Reload included worksheet definitions and recalculate downstream
-    /// regions from disk.
+    fn selected_include(&self) -> Option<&mathcrab_document::IncludeWorksheet> {
+        let id = self.model.selected_region?;
+        match &document_regions::find_region(&self.document.worksheet, id)?.kind {
+            RegionKind::Include(include) => Some(include),
+            _ => None,
+        }
+    }
+
+    /// Read all included worksheets again, make their copies again, and
+    /// recalculate.
     pub fn reload_includes(&mut self) {
+        let mut includes = Vec::new();
+        for region in self.document.worksheet.evaluation_order() {
+            if let RegionKind::Include(include) = &region.kind
+                && include.copy.is_some()
+            {
+                includes.push((region.id, include.path.clone()));
+            }
+        }
+        let folder = controls::worksheet_base_dir(self.document.path.as_deref());
+        let mut failed = None;
+        let mut copies = Vec::new();
+        for (id, path) in includes {
+            match crate::include_sheets::copy_include(Some(&folder), &path) {
+                Ok(copy) => copies.push((id, copy)),
+                // The copy is what is left of the file, so it is kept.
+                Err(status) => failed = Some(status.summary()),
+            }
+        }
+        self.set_include_copies("refresh include", copies);
         self.force_recalculate();
-        self.status_notice = Some("Reloaded included worksheets".to_string());
+        self.status_error = failed;
+        self.status_notice = Some("Read the included worksheets again".to_string());
+    }
+
+    /// Included worksheet whose refresh button is at a point.
+    fn include_refresh_at(&self, doc_point: Point) -> Option<u64> {
+        let region = (self.sheet.document_regions.iter()).find(|region| {
+            let rect = self.sheet.document_region_rect(region);
+            matches!(region.kind, DocumentRegionKind::Include { .. })
+                && doc_point.x >= rect.x + rect.width - INCLUDE_REFRESH_WIDTH
+                && doc_point.x <= rect.x + rect.width
+                && (rect.y..=rect.y + rect.height).contains(&doc_point.y)
+        })?;
+        Some(region.id)
+    }
+
+    /// Read one included worksheet again.
+    pub fn refresh_include(&mut self, id: u64) -> bool {
+        let region = document_regions::find_region(&self.document.worksheet, id);
+        let Some(RegionKind::Include(include)) = region.map(|region| &region.kind) else {
+            return false;
+        };
+        if include.copy.is_none() {
+            self.force_recalculate();
+            return true;
+        }
+        self.keep_include_copy(id, true)
+    }
+
+    /// Keep a copy of what an included worksheet defines, or read its file
+    /// each time again. Returns whether that worked.
+    pub fn keep_include_copy(&mut self, id: u64, keep: bool) -> bool {
+        let region = document_regions::find_region(&self.document.worksheet, id);
+        let Some(RegionKind::Include(include)) = region.map(|region| &region.kind) else {
+            return false;
+        };
+        if !keep {
+            let before = self.capture_snapshot();
+            let region = document_regions::find_region_mut(&mut self.document.worksheet, id);
+            if let Some(RegionKind::Include(include)) = region.map(|region| &mut region.kind) {
+                include.copy = None;
+            }
+            return self.finish_structural("remove include copy", before);
+        }
+        let folder = controls::worksheet_base_dir(self.document.path.as_deref());
+        match crate::include_sheets::copy_include(Some(&folder), &include.path) {
+            Ok(copy) => {
+                self.set_include_copies("copy include", vec![(id, copy)]);
+                self.status_error = None;
+                true
+            }
+            Err(status) => {
+                self.status_error = Some(status.summary());
+                false
+            }
+        }
+    }
+
+    fn set_include_copies(
+        &mut self,
+        label: &str,
+        copies: Vec<(u64, mathcrab_document::IncludeCopy)>,
+    ) {
+        let before = self.capture_snapshot();
+        let mut changed = false;
+        for (id, copy) in copies {
+            let region = document_regions::find_region_mut(&mut self.document.worksheet, id);
+            if let Some(RegionKind::Include(include)) = region.map(|region| &mut region.kind)
+                && include.copy.as_ref() != Some(&copy)
+            {
+                include.copy = Some(copy);
+                changed = true;
+            }
+        }
+        if changed {
+            self.finish_structural(label, before);
+        }
     }
 
     fn locked_area_blocks(&self, region_id: u64) -> bool {
@@ -7292,6 +7414,25 @@ impl MathcrabApp {
             RibbonAction::InsertIncludeWorksheet => {
                 self.insert_include_with_dialog();
             }
+            RibbonAction::OpenInclude => {
+                if let Some(path) = self.selected_include().map(|include| include.path.clone()) {
+                    let address = mathcrab_document::LinkTarget::File { path, tag: None };
+                    self.follow_link(&address.to_address(), ctx);
+                }
+            }
+            RibbonAction::RefreshInclude => {
+                if let Some(id) = self.model.selected_region {
+                    self.refresh_include(id);
+                }
+            }
+            RibbonAction::ToggleIncludeCopy => {
+                if let (Some(id), Some(include)) =
+                    (self.model.selected_region, self.selected_include())
+                {
+                    let keep = include.copy.is_none();
+                    self.keep_include_copy(id, keep);
+                }
+            }
             RibbonAction::ReloadIncludes => {
                 self.reload_includes();
             }
@@ -8692,6 +8833,7 @@ impl MathcrabApp {
     fn show_dialogs(&mut self, ctx: &egui::Context) {
         self.show_find_panel(ctx);
         self.show_link_dialog(ctx);
+        self.show_excel_import(ctx);
         self.show_new_from_template(ctx);
         self.show_save_as_template(ctx);
         self.show_tag_dialog(ctx);
@@ -9854,7 +9996,13 @@ impl MathcrabApp {
             let extend = click_modifiers.command || click_modifiers.ctrl || click_modifiers.shift;
             let target = self.region_target_at(doc_point, &shaper);
             let mut handled = false;
-            if (click_modifiers.command || click_modifiers.ctrl)
+            if !in_header_footer && let Some(id) = self.include_refresh_at(doc_point) {
+                self.model.set_selection(Some(id));
+                self.refresh_include(id);
+                handled = true;
+            }
+            if !handled
+                && (click_modifiers.command || click_modifiers.ctrl)
                 && !in_header_footer
                 && let Some(address) = self.link_at(doc_point, &shaper_painter)
             {
@@ -10841,6 +10989,8 @@ impl MathcrabApp {
                 self.header_footer_cursor(doc_point)
             } else if selecting {
                 Some(egui::CursorIcon::Text)
+            } else if self.include_refresh_at(doc_point).is_some() {
+                Some(egui::CursorIcon::PointingHand)
             } else if let Some(address) = self.link_at(doc_point, &shaper_painter) {
                 if self.context_menu.is_none() && !response.dragged() {
                     links::show_link_hint(ui, pointer, &address);
@@ -12805,37 +12955,64 @@ fn paint_document_region(
         DocumentRegionKind::Include { path, status } => {
             let border = if status.is_error() {
                 palette.error
+            } else if status.is_outdated() {
+                palette.selection_border
             } else if matches!(status, crate::include_sheets::IncludeStatus::Disabled) {
                 palette.disabled_ink
             } else {
                 palette.area_border
             };
-            painter.rect_filled(screen, 2.0, palette.area_band);
-            painter.rect_stroke(screen, 2.0, Stroke::new(0.8, border), StrokeKind::Inside);
-            painter.text(
-                Pos2::new(screen.min.x + 4.0, screen.min.y + 9.0 * zoom.min(1.2)),
-                egui::Align2::LEFT_CENTER,
-                format!("Included worksheet: {path}"),
-                FontId::proportional((8.5 * zoom).max(6.5)),
-                border,
+            let radius = 4.0 * zoom;
+            painter.rect_filled(screen, radius, palette.area_band);
+            painter.rect_stroke(screen, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+            let left = screen.min.x + 30.0 * zoom;
+            chrome::paint_icon(
+                painter,
+                Icon::Include,
+                Pos2::new(screen.min.x + 15.0 * zoom, screen.center().y),
+                palette.chrome_soft,
+                palette.accent_text,
             );
-            let summary = status.summary();
-            let summary = if summary.chars().count() > 64 {
-                let clipped: String = summary.chars().take(63).collect();
-                format!("{clipped}…")
-            } else {
-                summary
-            };
             painter.text(
-                Pos2::new(screen.min.x + 4.0, screen.max.y - 8.0 * zoom.min(1.2)),
+                Pos2::new(left, screen.min.y + 13.0 * zoom),
                 egui::Align2::LEFT_CENTER,
-                summary,
-                FontId::proportional((7.5 * zoom).max(6.0)),
+                path,
+                chrome::ui_font((9.5 * zoom).max(6.5)),
                 if status.is_error() {
                     palette.error
                 } else {
                     palette.ink
                 },
+            );
+            let summary = status.summary();
+            let summary = if summary.chars().count() > 80 {
+                let clipped: String = summary.chars().take(79).collect();
+                format!("{clipped}…")
+            } else {
+                summary
+            };
+            painter.text(
+                Pos2::new(left, screen.max.y - 11.0 * zoom),
+                egui::Align2::LEFT_CENTER,
+                summary,
+                chrome::ui_font((8.0 * zoom).max(6.0)),
+                if status.is_error() {
+                    palette.error
+                } else if status.is_outdated() {
+                    palette.accent_text
+                } else {
+                    palette.chrome_muted
+                },
+            );
+            chrome::paint_icon(
+                painter,
+                Icon::Reload,
+                Pos2::new(
+                    screen.max.x - INCLUDE_REFRESH_WIDTH / 2.0 * zoom,
+                    screen.center().y,
+                ),
+                palette.chrome_soft,
+                palette.accent_text,
             );
         }
         // Drawn with its interactive parts.

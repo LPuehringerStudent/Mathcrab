@@ -69,6 +69,19 @@ pub fn data_import_statement(kind: DataImportKind, file_name: &str, variable: &s
     }
 }
 
+/// Definition of a range or sheet of an Excel file.
+pub fn excel_import_statement(file_name: &str, selection: &str, variable: &str) -> Statement {
+    let mut statement = data_import_statement(DataImportKind::Excel, file_name, variable);
+    if let Statement::Define {
+        expr: Expr::Call { args, .. },
+        ..
+    } = &mut statement
+    {
+        args.push(Expr::String(selection.to_string()));
+    }
+    statement
+}
+
 /// Linear source shown/inserted for a quick Data Import definition.
 pub fn data_import_source(kind: DataImportKind, file_name: &str, variable: &str) -> String {
     format!(
