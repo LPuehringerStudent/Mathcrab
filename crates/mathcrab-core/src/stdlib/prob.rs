@@ -557,7 +557,7 @@ fn normal_cdf(x: f64, mu: f64, sigma: f64) -> Result<f64, ValueError> {
     require_finite(value)
 }
 
-fn inverse_normal_cdf(p: f64) -> Result<f64, ValueError> {
+pub(crate) fn inverse_normal_cdf(p: f64) -> Result<f64, ValueError> {
     if !(p > 0.0 && p < 1.0) {
         return Err(ValueError::NonFiniteResult);
     }
@@ -910,7 +910,7 @@ fn student_t_cdf(x: f64, df: f64) -> Result<f64, ValueError> {
     require_finite(value)
 }
 
-fn student_t_quantile(p: f64, df: f64) -> Result<f64, ValueError> {
+pub(crate) fn student_t_quantile(p: f64, df: f64) -> Result<f64, ValueError> {
     if !(0.0..=1.0).contains(&p) {
         return Err(ValueError::InvalidArgument(
             "probability must be between 0 and 1".into(),

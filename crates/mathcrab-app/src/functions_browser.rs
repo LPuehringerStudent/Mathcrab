@@ -25,6 +25,8 @@ pub enum FunctionBrowserGroup {
     MatrixVector,
     /// Descriptive statistics.
     Statistics,
+    /// Outliers, missing values, ranks, extrema, and principal components.
+    DataAnalysis,
     /// Probability distributions and sampling.
     Probability,
     /// Curve fitting, interpolation, regression, and smoothing.
@@ -55,6 +57,7 @@ impl FunctionBrowserGroup {
         Self::Calculus,
         Self::MatrixVector,
         Self::Statistics,
+        Self::DataAnalysis,
         Self::Probability,
         Self::CurveFitting,
         Self::Solving,
@@ -75,6 +78,7 @@ impl FunctionBrowserGroup {
             Self::Calculus => "Calculus",
             Self::MatrixVector => "Matrix/Vector",
             Self::Statistics => "Statistics",
+            Self::DataAnalysis => "Data Analysis",
             Self::Probability => "Probability",
             Self::CurveFitting => "Curve Fitting",
             Self::Solving => "Solving",
@@ -105,6 +109,7 @@ impl FunctionBrowserGroup {
                 FunctionCategory::Lookup,
             ],
             Self::Statistics => &[FunctionCategory::Statistics],
+            Self::DataAnalysis => &[FunctionCategory::DataAnalysis],
             Self::Probability => &[FunctionCategory::Probability],
             Self::CurveFitting => &[FunctionCategory::Fitting],
             Self::Solving => &[FunctionCategory::Solving],
@@ -364,6 +369,7 @@ mod tests {
             "Calculus",
             "Matrix/Vector",
             "Statistics",
+            "Data Analysis",
             "Probability",
             "Curve Fitting",
             "Solving",

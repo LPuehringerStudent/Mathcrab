@@ -51,6 +51,8 @@ pub enum FunctionCategory {
     Operator,
     /// Descriptive and graphical statistics.
     Statistics,
+    /// Outliers, missing values, ranks, extrema, and principal components.
+    DataAnalysis,
     /// Probability distributions and random-number generation.
     Probability,
     /// Interpolation, regression, curve fitting, and smoothing.
@@ -89,6 +91,7 @@ impl FunctionCategory {
         Self::Type,
         Self::Operator,
         Self::Statistics,
+        Self::DataAnalysis,
         Self::Probability,
         Self::Fitting,
         Self::Signal,
@@ -121,6 +124,7 @@ impl FunctionCategory {
             Self::Type => "Type",
             Self::Operator => "Operator",
             Self::Statistics => "Statistics",
+            Self::DataAnalysis => "Data Analysis",
             Self::Probability => "Probability",
             Self::Fitting => "Curve Fitting",
             Self::Signal => "Signal Processing",
@@ -201,9 +205,10 @@ pub fn function_doc(name: &str) -> Option<&'static FunctionDoc> {
 }
 
 use FunctionCategory::{
-    Arithmetic, Array, Bessel, Calculus, Complex, DifferentialEquations, Exponential, FileAccess,
-    Finance, Fitting, Hyperbolic, Logarithm, Logic, Lookup, Matrix, Operator, Piecewise,
-    Probability, Rounding, Signal, Solving, Special, Statistics, String, Trig, Type, Vector,
+    Arithmetic, Array, Bessel, Calculus, Complex, DataAnalysis, DifferentialEquations, Exponential,
+    FileAccess, Finance, Fitting, Hyperbolic, Logarithm, Logic, Lookup, Matrix, Operator,
+    Piecewise, Probability, Rounding, Signal, Solving, Special, Statistics, String, Trig, Type,
+    Vector,
 };
 
 const FUNCTION_DOCS: &[FunctionDoc] = &[
@@ -2375,6 +2380,205 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         Fitting,
         "medsmooth(v, [n], [m])",
         "Median smoothing filter.",
+    ),
+    // Data analysis, association tests and interpolation
+    FunctionDoc::new(
+        "Grubbs",
+        DataAnalysis,
+        "Grubbs(v, a)",
+        "Suspected outliers for the confidence level a: a row with the index, the Grubbs statistic and its distance from the critical value for each.",
+    ),
+    FunctionDoc::new(
+        "GrubbsClassic",
+        DataAnalysis,
+        "GrubbsClassic(v, a)",
+        "The point farthest from the mean: index, Grubbs statistic and its distance from the critical value.",
+    ),
+    FunctionDoc::new(
+        "ThreeSigma",
+        DataAnalysis,
+        "ThreeSigma(v)",
+        "Index and distance of the points more than three standard deviations from the mean, or of the farthest point.",
+    ),
+    FunctionDoc::new(
+        "trim",
+        DataAnalysis,
+        "trim(v, vindex)",
+        "The array without the rows at the indices in vindex.",
+    ),
+    FunctionDoc::new(
+        "markNaN",
+        DataAnalysis,
+        "markNaN(data, vindex)",
+        "The array with NaN at the indices in vindex.",
+    ),
+    FunctionDoc::new(
+        "matchNaN",
+        DataAnalysis,
+        "matchNaN(M)",
+        "Indices of the missing values (NaN).",
+    ),
+    FunctionDoc::new(
+        "filterNaN",
+        DataAnalysis,
+        "filterNaN(M)",
+        "The array without the rows that have a missing value (NaN).",
+    ),
+    FunctionDoc::new(
+        "order",
+        DataAnalysis,
+        "order(v)",
+        "Place of each element in the sorted vector, counted from ORIGIN.",
+    ),
+    FunctionDoc::new(
+        "Rank",
+        DataAnalysis,
+        "Rank(v)",
+        "Rank of each element from 1; equal elements get the mean of their ranks. rank(M) is the rank of a matrix.",
+    ),
+    FunctionDoc::new(
+        "localmax",
+        DataAnalysis,
+        "localmax([x, y], M, [w])",
+        "Local maxima: x, y and height of points higher than all neighbors at most w points away.",
+    ),
+    FunctionDoc::new(
+        "localmin",
+        DataAnalysis,
+        "localmin([x, y], M, [w])",
+        "Local minima: x, y and height of points lower than all neighbors at most w points away.",
+    ),
+    FunctionDoc::new(
+        "Nipals",
+        DataAnalysis,
+        "Nipals(Data, numPC, maxiter, [\"scale\"], [acc])",
+        "Principal component analysis of the columns of Data. Read the result with scores, loadings, PCAvariance and PCAeigenvals.",
+    ),
+    FunctionDoc::new(
+        "Nipals2",
+        DataAnalysis,
+        "Nipals2(nipals, numAddPC)",
+        "Adds numAddPC principal components to a result of Nipals.",
+    ),
+    FunctionDoc::new(
+        "scores",
+        DataAnalysis,
+        "scores(nipals)",
+        "Scores of a principal component analysis, one column for each component.",
+    ),
+    FunctionDoc::new(
+        "loadings",
+        DataAnalysis,
+        "loadings(nipals)",
+        "Loadings of a principal component analysis, one column for each component.",
+    ),
+    FunctionDoc::new(
+        "PCAvariance",
+        DataAnalysis,
+        "PCAvariance(nipals)",
+        "Share of the variance explained by the first components together, from 0 to 1.",
+    ),
+    FunctionDoc::new(
+        "PCAeigenvals",
+        DataAnalysis,
+        "PCAeigenvals(nipals)",
+        "Eigenvalues of a principal component analysis.",
+    ),
+    FunctionDoc::new(
+        "qqplot",
+        DataAnalysis,
+        "qqplot(v1, [v2])",
+        "Points of a probability plot of v1 against the normal distribution, \"weibull\" or the sample v2.",
+    ),
+    FunctionDoc::new(
+        "Ftest",
+        Statistics,
+        "Ftest(v1, v2)",
+        "F statistic for equal variances of two samples, and its probability.",
+    ),
+    FunctionDoc::new(
+        "kendltau",
+        Statistics,
+        "kendltau(v1, v2)",
+        "Kendall's tau of two vectors, its standard deviations from 0, and the probability.",
+    ),
+    FunctionDoc::new(
+        "kendltau2",
+        Statistics,
+        "kendltau2(M)",
+        "Kendall's tau of a contingency table, its standard deviations from 0, and the probability.",
+    ),
+    FunctionDoc::new(
+        "Spear",
+        Statistics,
+        "Spear(v1, v2)",
+        "Spearman rank correlation: squared rank differences, their standard deviations from the expected value and probability, the correlation and its probability.",
+    ),
+    FunctionDoc::new(
+        "contingtbl",
+        Statistics,
+        "contingtbl(M)",
+        "Contingency table: chi-squared, degrees of freedom, probability, Cramér's V and the contingency coefficient.",
+    ),
+    FunctionDoc::new(
+        "polycoeff",
+        Fitting,
+        "polycoeff(vx, vy)",
+        "Coefficients of the polynomial through all points, constant first.",
+    ),
+    FunctionDoc::new(
+        "polyint",
+        Fitting,
+        "polyint(vx, vy, x)",
+        "Value at x of the polynomial through all points, and an error estimate.",
+    ),
+    FunctionDoc::new(
+        "polyiter",
+        Fitting,
+        "polyiter(vx, vy, x, N, e)",
+        "Interpolates with polynomials up to order N until the change is below e: 1 if it was reached, the order, and the value.",
+    ),
+    FunctionDoc::new(
+        "rationalint",
+        Fitting,
+        "rationalint(vx, vy, x)",
+        "Value at x of a rational function through all points, and an error estimate.",
+    ),
+    FunctionDoc::new(
+        "Thielecoeff",
+        Fitting,
+        "Thielecoeff(vx, vy)",
+        "Coefficients of the continued fraction through all points, for Thiele.",
+    ),
+    FunctionDoc::new(
+        "Thiele",
+        Fitting,
+        "Thiele(vx, coeff, x)",
+        "Value at x of the continued fraction with the coefficients from Thielecoeff.",
+    ),
+    FunctionDoc::new(
+        "Bicubic2D",
+        Fitting,
+        "Bicubic2D(vx, vy, Z, p, q)",
+        "Cubic spline interpolation in the table Z at x = p and y = q; vx belongs to the rows, vy to the columns.",
+    ),
+    FunctionDoc::new(
+        "predict",
+        Fitting,
+        "predict(v, m, n)",
+        "The next n values after v, each predicted from the m values before it.",
+    ),
+    FunctionDoc::new(
+        "expsmooth",
+        Fitting,
+        "expsmooth(v, a)",
+        "Exponential smoothing with the weight a from 0 to 1.",
+    ),
+    FunctionDoc::new(
+        "VSmooth",
+        Fitting,
+        "VSmooth(v, w)",
+        "Running medians for each window width in w, repeated until nothing changes by more than TOL.",
     ),
     FunctionDoc::new(
         "supsmooth",

@@ -1982,6 +1982,10 @@ impl Environment {
             "Floor" => return builtin_multiple_round("Floor", args, RoundMode::Floor, exact),
             "Ceil" => return builtin_multiple_round("Ceil", args, RoundMode::Ceil, exact),
             "Round" => return builtin_multiple_round("Round", args, RoundMode::Round, exact),
+            "Rank" => {
+                return crate::stdlib::data_analysis::dispatch(original, name, args, self.origin)
+                    .unwrap_or_else(|| Err(ValueError::UnknownFunction(original.into())));
+            }
             "Trunc" => return builtin_multiple_round("Trunc", args, RoundMode::Trunc, exact),
             _ => {}
         }
@@ -2129,13 +2133,11 @@ impl Environment {
                 self.eval_create_space_builtin(args, ctx)
             }
             _ if is_equation_builtin(name) => self.eval_equation_builtin(name, args, ctx),
-            _ => match crate::stdlib::dispatch(
-                original,
-                name,
-                args,
-                first_character,
-                self.rng_state(),
-            ) {
+            _ => match crate::stdlib::data_analysis::dispatch(original, name, args, self.origin)
+                .or_else(|| crate::stdlib::interpolation::dispatch(name, args, self.tol))
+                .or_else(|| {
+                    crate::stdlib::dispatch(original, name, args, first_character, self.rng_state())
+                }) {
                 Some(result) => result,
                 None => {
                     if let Some(kind) = constant_or_unit_kind(original) {
@@ -3631,6 +3633,13 @@ fn broadcast_value_shape(lhs: &Value, rhs: &Value) -> Result<Option<ValueArraySh
         (None, None) => Ok(None),
         (Some(shape), None) | (None, Some(shape)) => Ok(Some(shape)),
         (Some(a), Some(b)) if a == b => Ok(Some(a)),
+        // A matrix of one column is a vector as well.
+        (Some(column @ ValueArrayShape::Vector(a)), Some(ValueArrayShape::Matrix(b, 1)))
+        | (Some(ValueArrayShape::Matrix(b, 1)), Some(column @ ValueArrayShape::Vector(a)))
+            if a == b =>
+        {
+            Ok(Some(column))
+        }
         (Some(_), Some(_)) => Err(ValueError::InvalidArgument(
             "vectorized arguments must have conforming shapes".into(),
         )),

@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Data analysis functions: outliers (`Grubbs`, `GrubbsClassic`, `ThreeSigma`,
+  `trim`), missing values (`markNaN`, `matchNaN`, `filterNaN`), `order`, `Rank`,
+  local extrema (`localmax`, `localmin`), principal components (`Nipals`,
+  `Nipals2`, `scores`, `loadings`, `PCAvariance`, `PCAeigenvals`), probability
+  plots (`qqplot`), and the tests `Ftest`, `kendltau`, `kendltau2`, `Spear` and
+  `contingtbl` (#216).
+- Interpolation with `polycoeff`, `polyint`, `polyiter`, `rationalint`,
+  `Thiele`, `Thielecoeff` and `Bicubic2D`, prediction with `predict`, and
+  smoothing with `expsmooth` and `VSmooth` (#216).
 - The Bessel, Airy, Hankel and Kelvin functions of complex numbers, any order,
   and in their scaled versions (`J0.sc`, `Ai.sc` and so on), and the special
   functions Mathcrab lacked: `Ei`, `li`, `Li`, `Si`, `Ci`, `Shi`, `Chi`,
@@ -324,6 +333,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- A vector from a function and one written as `[1; 2]` can be added, subtracted,
+  multiplied and divided: `sort(v) - v` works, and `[1; 2]·[3; 4]` is the dot
+  product 11.
 - A vector written as a one-column matrix takes a single index: `v := [1; 2; 3]`,
   `v[1]`.
 - `(-x)^2 →` lost its parentheses and gave `-x^2`, and `atan2` had its arguments
