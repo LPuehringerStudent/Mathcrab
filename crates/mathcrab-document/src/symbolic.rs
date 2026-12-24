@@ -209,6 +209,12 @@ impl SymbolicSeeds {
                 }
                 self.entered.insert(name.to_string(), expr.clone());
             }
+            // Known only to the numeric evaluation.
+            Statement::DefineElements { .. } => {
+                if let Some(name) = statement.defined_name() {
+                    self.remove(NameLabel::base(name));
+                }
+            }
             Statement::DefineFunction { name, params, body } => {
                 let name = NameLabel::base(name);
                 self.remove(name);

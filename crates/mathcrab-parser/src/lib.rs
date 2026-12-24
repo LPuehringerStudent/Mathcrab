@@ -59,6 +59,7 @@ mod lexer;
 use std::fmt;
 use std::vec::IntoIter;
 
+use mathcrab_core::ast::operator_names;
 use mathcrab_core::program::{ConditionalBranch, ProgramStep};
 use mathcrab_core::{
     BinOp, CompareOp, Expr, IntegralAlgorithm, IterationBounds, LimitDirection, LogicalOp,
@@ -1509,7 +1510,8 @@ fn try_function_header(
     let Some((_, Tok::Ident(name))) = toks.first() else {
         return Ok(None);
     };
-    if !matches!(toks.get(1), Some((_, Tok::Op('(')))) {
+    // `matcol(M, j) := …` defines a column of `M`.
+    if *name == operator_names::MATRIX_COL || !matches!(toks.get(1), Some((_, Tok::Op('(')))) {
         return Ok(None);
     }
     let Some(close) = matching_paren(toks) else {
@@ -1649,6 +1651,10 @@ fn parse_tokens(src: &str) -> Result<Statement, ParseError> {
     }
 
     let expr = p.expr()?;
+    if expr.element_target().is_some() && p.eat_tok(&Tok::Define) {
+        let (target, expr) = (expr, p.expr()?);
+        return p.finish_statement(Statement::DefineElements { target, expr });
+    }
     if p.peek() != Some(&Tok::SymbolicArrow) {
         p.eat_op('=');
     }
@@ -1691,7 +1697,9 @@ impl Parser<'_> {
         let shows_value = chain.is_none()
             && matches!(
                 base,
-                Statement::Define { .. } | Statement::GlobalDefine { .. }
+                Statement::Define { .. }
+                    | Statement::GlobalDefine { .. }
+                    | Statement::DefineElements { .. }
             )
             && self.eat_op('=');
         if shows_value {

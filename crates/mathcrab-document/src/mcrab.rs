@@ -50,6 +50,9 @@
 //! - `Statement::Define` is `{"kind":"define","name":...,"expr":...}`,
 //!   `Statement::GlobalDefine` is
 //!   `{"kind":"global_define","name":...,"expr":...}`,
+//!   `Statement::DefineElements` is
+//!   `{"kind":"define_elements","target":...,"expr":...}` with an `index` of a
+//!   name or a call of `matcol` as `target`,
 //!   `Statement::DefineFunction` is
 //!   `{"kind":"define_function","name":...,"params":[...],"body":...}`,
 //!   `Statement::SymbolicEval` is
@@ -5466,6 +5469,23 @@ fn parse_statement(value: &JsonValue, path: &JsonPath<'_>) -> Result<Statement, 
                 expr,
             })
         }
+        "define_elements" => {
+            check_unknown_fields(object, &["kind", "target", "expr"], path)?;
+            let target_path = child_path(path, "target");
+            let target = parse_expr(require_field(object, "target", path)?, &target_path, 1)?;
+            if target.element_target().is_none() {
+                return Err(validation(
+                    target_path,
+                    "expected elements or a column of a named array",
+                ));
+            }
+            let expr = parse_expr(
+                require_field(object, "expr", path)?,
+                &child_path(path, "expr"),
+                1,
+            )?;
+            Ok(Statement::DefineElements { target, expr })
+        }
         "global_define" => {
             check_unknown_fields(object, &["kind", "name", "expr"], path)?;
             let name = require_string(object, "name", path)?;
@@ -5583,7 +5603,9 @@ fn parse_statement(value: &JsonValue, path: &JsonPath<'_>) -> Result<Statement, 
             let base = parse_statement(require_field(object, "base", path)?, &base_path)?;
             if !matches!(
                 base,
-                Statement::Define { .. } | Statement::GlobalDefine { .. }
+                Statement::Define { .. }
+                    | Statement::GlobalDefine { .. }
+                    | Statement::DefineElements { .. }
             ) {
                 return Err(validation(base_path, "expected a definition of a variable"));
             }
@@ -9482,6 +9504,31 @@ impl CanonicalWriter {
             Statement::Evaluate(expr) => {
                 self.push_indent(field_indent);
                 self.out.push_str("\"kind\": \"evaluate\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"expr\": ");
+                self.write_expr(
+                    expr,
+                    field_indent,
+                    json_depth + 1,
+                    1,
+                    &child_path(path, "expr"),
+                )?;
+                self.out.push('\n');
+            }
+            Statement::DefineElements { target, expr } => {
+                let target_path = child_path(path, "target");
+                if target.element_target().is_none() {
+                    return Err(validation(
+                        target_path,
+                        "expected elements or a column of a named array",
+                    ));
+                }
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"define_elements\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"target\": ");
+                self.write_expr(target, field_indent, json_depth + 1, 1, &target_path)?;
+                self.out.push_str(",\n");
                 self.push_indent(field_indent);
                 self.out.push_str("\"expr\": ");
                 self.write_expr(

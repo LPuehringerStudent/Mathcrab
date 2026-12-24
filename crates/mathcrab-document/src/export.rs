@@ -1945,6 +1945,9 @@ fn mathml_definition_head(statement: &Statement) -> String {
     match statement {
         Statement::Define { name, .. } => format!("<mi>{}</mi><mo>:=</mo>", escape_xml(name)),
         Statement::GlobalDefine { name, .. } => format!("<mi>{}</mi><mo>≡</mo>", escape_xml(name)),
+        Statement::DefineElements { target, .. } => {
+            format!("{}<mo>:=</mo>", mathml_expr(target))
+        }
         Statement::DefineFunction { name, params, .. } => {
             let params = params
                 .iter()
@@ -1997,6 +2000,7 @@ fn mathml_statement(statement: &Statement) -> String {
     let body = match statement {
         Statement::Define { expr, .. }
         | Statement::GlobalDefine { expr, .. }
+        | Statement::DefineElements { expr, .. }
         | Statement::DefineFunction { body: expr, .. } => format!(
             "<mrow>{}{}</mrow>",
             mathml_definition_head(statement),
@@ -2893,6 +2897,9 @@ fn statement_linear(statement: &Statement) -> String {
     match statement {
         Statement::Define { name, expr } => format!("{name} := {}", expr_linear(expr)),
         Statement::GlobalDefine { name, expr } => format!("{name} ≡ {}", expr_linear(expr)),
+        Statement::DefineElements { target, expr } => {
+            format!("{} := {}", expr_linear(target), expr_linear(expr))
+        }
         Statement::DefineFunction { name, params, body } => {
             format!("{name}({}) := {}", params.join(", "), expr_linear(body))
         }
@@ -2901,6 +2908,7 @@ fn statement_linear(statement: &Statement) -> String {
             let head = match &**base {
                 Statement::Define { name, .. } => format!("{name} := "),
                 Statement::GlobalDefine { name, .. } => format!("{name} ≡ "),
+                Statement::DefineElements { target, .. } => format!("{} := ", expr_linear(target)),
                 Statement::DefineFunction { name, params, .. } => {
                     format!("{name}({}) := ", params.join(", "))
                 }

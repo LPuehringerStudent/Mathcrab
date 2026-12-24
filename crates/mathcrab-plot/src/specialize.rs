@@ -11,8 +11,6 @@ use std::sync::Arc;
 
 use mathcrab_core::{BinOp, Environment, Expr, FunctionValue, Value};
 
-use crate::bindings::mentioned_names;
-
 /// Expressions nested deeper than this are left alone.
 const MAX_EXPR_DEPTH: usize = 64;
 
@@ -44,7 +42,7 @@ pub(crate) fn specialize<const N: usize>(
         local.define(name, value);
     }
     for expr in &exprs {
-        for name in mentioned_names(expr) {
+        for name in expr.mentioned_names() {
             if let Some(Value::Function(function)) = env.get(name)
                 && !parameters.contains(&name)
             {
@@ -80,7 +78,7 @@ impl Specializer<'_> {
         let mut scope: HashMap<String, Value> = folder.constants.into_iter().collect();
         // Functions capture the whole worksheet; the few names they use are
         // found much faster on their own.
-        for name in mentioned_names(&body) {
+        for name in body.mentioned_names() {
             let Some(value) = captured.get(name) else {
                 continue;
             };

@@ -11,7 +11,7 @@ use mathcrab_core::{
 };
 use mathcrab_parser::parse_statement;
 
-use crate::bindings::{Bindings, draws_random, mentioned_names};
+use crate::bindings::{Bindings, draws_random};
 use crate::error::PlotError;
 use crate::model::{
     AxisScale, AxisSpec, BackgroundSpec, GridSpec, LegendSpec, MarkerOrientation, MarkerSpec, Plot,
@@ -187,6 +187,7 @@ pub fn parse_expression(source: &str) -> Result<Expr, PlotError> {
         Statement::Evaluate(expr) => Ok(expr),
         Statement::Define { .. }
         | Statement::GlobalDefine { .. }
+        | Statement::DefineElements { .. }
         | Statement::DefineFunction { .. }
         | Statement::SymbolicEval { .. }
         | Statement::SymbolicChain { .. }
@@ -1771,7 +1772,7 @@ fn points_over_ranges(
     let mut ranges: Vec<(&str, &RangeValue)> = Vec::new();
     // The ranges of the first expression run fastest.
     for expr in [exprs[1], exprs[0]] {
-        for name in mentioned_names(expr) {
+        for name in expr.mentioned_names() {
             if let Some(Value::Range(range)) = env.get(name) {
                 ranges.retain(|(known, _)| *known != name);
                 ranges.push((name, range));
@@ -1823,13 +1824,14 @@ fn without_x(
     budget: &mut EvalBudget,
 ) -> Result<Option<RawSegments>, PlotError> {
     let is_range = |name: &&str| matches!(env.get(name), Some(Value::Range(_)));
-    if let Some(name) = mentioned_names(y_expr).into_iter().find(is_range) {
+    if let Some(name) = y_expr.mentioned_names().into_iter().find(is_range) {
         let x_expr = Expr::Ident(name.to_string());
         let exprs = [&x_expr, y_expr];
         let lists = points_over_ranges(env, exprs, trace, ["x", "y"], max_points, budget)?;
         return lists.map(|lists| segments_of(lists, trace)).transpose();
     }
-    if mentioned_names(y_expr)
+    if y_expr
+        .mentioned_names()
         .into_iter()
         .any(|name| env.get(name).is_none())
     {

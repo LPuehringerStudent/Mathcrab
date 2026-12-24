@@ -1025,7 +1025,12 @@ impl<'a> ReadingOrder<'a> {
                         Some(false) => Some(Redefinition::UserVariable),
                         None => Redefinition::of_built_in(name),
                     };
-                    if let Some(before) = before {
+                    // More elements of an array are no new definition of it.
+                    let extends = matches!(statement.base(), Statement::DefineElements { .. })
+                        && before == Some(Redefinition::UserVariable);
+                    if let Some(before) = before
+                        && !extends
+                    {
                         redefinitions.insert(region.id, before);
                     }
                 }
@@ -1160,6 +1165,10 @@ fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
         }
         Statement::ShownDefinition { base, .. } => collect_statement_local_names(base, out),
         Statement::Define { expr, .. } | Statement::GlobalDefine { expr, .. } => {
+            collect_expr_local_names(expr, out);
+        }
+        Statement::DefineElements { target, expr } => {
+            collect_expr_local_names(target, out);
             collect_expr_local_names(expr, out);
         }
         Statement::DefineFunction { params, body, .. } => {

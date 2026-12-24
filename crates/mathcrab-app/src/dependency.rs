@@ -163,12 +163,24 @@ pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> Sta
             }
             Some(expr)
         }
+        Statement::DefineElements { target, expr } => {
+            symbols
+                .defines
+                .extend(target.element_target().map(|(name, _)| SymbolDef {
+                    name: name.to_string(),
+                    kind: SymbolKind::Variable,
+                    params: Vec::new(),
+                }));
+            // The indices, and the array as it was before.
+            symbols.references = collect_references(target, &mut symbols.truncated);
+            Some(expr)
+        }
         other => Some(other.expr()),
     };
 
     if let Some(expr) = body {
         let references = collect_references(expr, &mut symbols.truncated);
-        symbols.references = references;
+        symbols.references.extend(references);
     }
 
     let defines_function = matches!(statement, Statement::DefineFunction { .. });
@@ -465,6 +477,14 @@ pub fn is_builtin_function(name: &str) -> bool {
     )
 }
 
+/// `v[i] := …` needs no earlier `v`.
+fn starts_an_array(statements: &[Statement], name: &str) -> bool {
+    statements.iter().any(|statement| {
+        matches!(statement.base(), Statement::DefineElements { .. })
+            && statement.defined_name() == Some(name)
+    })
+}
+
 fn is_resolved_builtin(reference: &SymbolRef) -> bool {
     let name = match NameLabel::split(&reference.name) {
         // Only the worksheet can define what is labelled as a variable.
@@ -618,7 +638,9 @@ impl DependencyIndex {
                             .or_default()
                             .insert(*region_id);
                     }
-                } else if !is_resolved_builtin(reference) {
+                } else if !is_resolved_builtin(reference)
+                    && !starts_an_array(statements, &reference.name)
+                {
                     unresolved_for_region.insert(reference.clone());
                 }
             }

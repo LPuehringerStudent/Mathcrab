@@ -345,6 +345,18 @@ pub fn layout_statement_with_options(
             let rhs = layout_expr(expr, &style, shaper, &options, 0);
             row_box(vec![lhs, assign, rhs], op_gap)
         }
+        Statement::DefineElements { target, expr } => {
+            let lhs = layout_expr(target, &style, shaper, &options, 0);
+            let assign = text_box(
+                ":=",
+                style.font_size,
+                TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
+                shaper,
+                None,
+            );
+            let rhs = layout_expr(expr, &style, shaper, &options, 0);
+            row_box(vec![lhs, assign, rhs], op_gap)
+        }
         Statement::DefineFunction { name, params, body } => {
             let mut head_children = Vec::with_capacity(params.len() * 2 + 3);
             head_children.push(layout_function_name(name, &style, shaper));

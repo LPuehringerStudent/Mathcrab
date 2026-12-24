@@ -77,6 +77,9 @@ impl RenderText for Statement {
         match self {
             Statement::Define { name, expr } => format!("{name} := {}", render_expr(expr)),
             Statement::GlobalDefine { name, expr } => format!("{name} ≡ {}", render_expr(expr)),
+            Statement::DefineElements { target, expr } => {
+                format!("{} := {}", render_expr(target), render_expr(expr))
+            }
             Statement::DefineFunction { name, params, body } => {
                 format!("{name}({}) := {}", params.join(", "), render_expr(body))
             }

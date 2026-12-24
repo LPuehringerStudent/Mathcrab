@@ -2144,9 +2144,19 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
                 McdxError::Invalid("define target apply has no callee".to_string())
             })?;
             if local_name(callee) != "id" {
-                return Err(McdxError::Unsupported {
-                    element: local_name(callee).to_string(),
-                });
+                // Elements or a column of an array.
+                let elements = parse_expr(target, depth + 1)?;
+                if elements.element_target().is_none() {
+                    return Err(McdxError::Unsupported {
+                        element: local_name(callee).to_string(),
+                    });
+                }
+                let (expr, tail) = parse_evaluation(value, depth + 1)?;
+                let statement = Statement::DefineElements {
+                    target: elements,
+                    expr,
+                };
+                return Ok(with_tail(statement, tail));
             }
             let name = definition_name(&parse_id(callee)?);
             let mut params = Vec::new();
@@ -6740,7 +6750,9 @@ fn parse_solveblock_content<R: Read + Seek>(
             )?;
             for item in parsed.drain(..) {
                 let role = explicit_role.unwrap_or_else(|| match &item.region.kind {
-                    RegionKind::Math(Statement::Define { .. }) => SolveBlockRole::Guess,
+                    RegionKind::Math(
+                        Statement::Define { .. } | Statement::DefineElements { .. },
+                    ) => SolveBlockRole::Guess,
                     RegionKind::Math(Statement::Evaluate(Expr::Call { name, .. }))
                         if matches!(
                             name.to_ascii_lowercase().as_str(),
@@ -7455,6 +7467,11 @@ fn statement_to_source(statement: &Statement) -> Option<String> {
     match statement {
         Statement::Evaluate(expr) => Some(expr_to_source(expr)),
         Statement::Define { name, expr } => Some(format!("{name} := {}", expr_to_source(expr))),
+        Statement::DefineElements { target, expr } => Some(format!(
+            "{} := {}",
+            expr_to_source(target),
+            expr_to_source(expr)
+        )),
         Statement::GlobalDefine { name, expr } => {
             Some(format!("{name} ≡ {}", expr_to_source(expr)))
         }
