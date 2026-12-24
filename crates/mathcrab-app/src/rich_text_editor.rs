@@ -819,6 +819,22 @@ pub struct RichTextLine {
     pub segments: Vec<RichTextSegment>,
 }
 
+impl RichTextLine {
+    /// Left and right end of the part of a paragraph range that is on this
+    /// line, `None` without one. The layout needs caret stops.
+    pub fn span(&self, range: &std::ops::Range<usize>) -> Option<(f32, f32)> {
+        let on_line = |segment: &&RichTextSegment| {
+            segment.flat_start < range.end && range.start < segment.flat_end
+        };
+        let mut segments = self.segments.iter().filter(on_line);
+        let first = segments.next()?;
+        let last = segments.next_back().unwrap_or(first);
+        let left = first.x_at(range.start.max(first.flat_start))?;
+        let right = last.x_at(range.end.min(last.flat_end))?;
+        (left < right).then_some((left, right))
+    }
+}
+
 /// Caret geometry in content-local points.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RichTextCaret {
@@ -1509,6 +1525,11 @@ impl RichTextEditor {
             typing_style: self.typing_style.clone(),
         };
         self.commit(snapshot, typing)
+    }
+
+    /// Whether the last change was typing.
+    pub fn is_typing(&self) -> bool {
+        self.coalesce_typing
     }
 
     /// Prevent the next typing edit from coalescing with the previous one.

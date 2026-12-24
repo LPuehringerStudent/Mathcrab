@@ -170,6 +170,12 @@ static GROUPS: LazyLock<Vec<Group>> = LazyLock::new(|| {
         (
             "Worksheet",
             vec![
+                (
+                    Always,
+                    "F7",
+                    "Next spelling mistake",
+                    run(Do::NextMisspelling),
+                ),
                 (Always, "F5", "Calculate", run(Do::RecalculateNow)),
                 (Always, "F9", "Calculate", run(Do::RecalculateNow)),
                 (
@@ -684,6 +690,7 @@ mod tests {
                 include: Some(false),
                 plot: true,
                 tagged: Some(false),
+                misspelled: false,
                 link: true,
                 linkable: true,
                 in_matrix: true,

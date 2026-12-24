@@ -63,6 +63,8 @@ pub struct ContextInfo {
     pub plot: bool,
     /// Whether the block has a tag; `None` if it cannot have one.
     pub tagged: Option<bool>,
+    /// The menu was opened on an unknown word.
+    pub misspelled: bool,
     /// The menu was opened on a link.
     pub link: bool,
     /// Text that can hold links is being edited.
@@ -167,8 +169,28 @@ pub fn context_entries(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
         ContextTarget::Blocks => block_groups(info),
         ContextTarget::Content => content_groups(info),
     };
+    if info.misspelled {
+        groups.insert(0, spelling_entries());
+    }
     groups.retain(|group| !group.is_empty());
     groups
+}
+
+/// Commands for an unknown word, below its suggestions.
+fn spelling_entries() -> Vec<ContextEntry> {
+    let entry = |icon, label, action| entry(icon, label, "", action);
+    vec![
+        entry(
+            Icon::Clear,
+            "Ignore in this worksheet",
+            RibbonAction::IgnoreMisspelling,
+        ),
+        entry(
+            Icon::Plus,
+            "Add to dictionary",
+            RibbonAction::AddToDictionary,
+        ),
+    ]
 }
 
 fn include_entries(copied: bool) -> Vec<ContextEntry> {

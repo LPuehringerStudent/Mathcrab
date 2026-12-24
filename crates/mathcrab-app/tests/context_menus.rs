@@ -315,6 +315,7 @@ fn every_shortcut_in_the_menus_does_what_its_row_does() {
             include: Some(false),
             plot: true,
             tagged: Some(false),
+            misspelled: false,
             link: false,
             linkable: false,
             in_matrix: false,

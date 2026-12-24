@@ -19,6 +19,7 @@ pub mod mcdx;
 pub mod mcrab;
 pub mod richtext;
 pub mod settings;
+mod spelling;
 pub mod symbolic;
 mod text_styles;
 
@@ -59,6 +60,9 @@ pub use settings::{
     MatrixFormat, MatrixFormatOverride, NumberStyle, Radix, ResultFormat, ResultFormatOverride,
     SettingsError, TableCoordinate, TableSize, UnitFormat, UnitFormatOverride, ZeroOverZeroPolicy,
     environment_for_settings,
+};
+pub use spelling::{
+    MAX_IGNORED_WORD_BYTES, MAX_IGNORED_WORDS, MAX_LANGUAGE_TAG_BYTES, SpellingSettings,
 };
 pub use text_styles::{MAX_TEXT_STYLE_NAME_BYTES, MAX_TEXT_STYLES, TextStyle, TextStyles};
 
@@ -1733,6 +1737,8 @@ pub struct Worksheet {
     pub text_styles: TextStyles,
     /// Look of all math; omitted from canonical output when default.
     pub math_format: MathFormat,
+    /// Spell check of the text; omitted from canonical output when default.
+    pub spelling: SpellingSettings,
     /// Free-form provenance/annotation map; omitted from canonical output when empty.
     pub metadata: Metadata,
     pub(crate) region_sizes: BTreeMap<u64, Size>,
@@ -1753,6 +1759,7 @@ impl Default for Worksheet {
             page_presentation: PagePresentation::default(),
             page_margins: None,
             text_defaults: TextDefaults::default(),
+            spelling: SpellingSettings::default(),
             text_styles: TextStyles::default(),
             math_format: MathFormat::default(),
             metadata: Metadata::new(),
@@ -1777,6 +1784,7 @@ impl PartialEq for Worksheet {
             && self.text_defaults == other.text_defaults
             && self.text_styles == other.text_styles
             && self.math_format == other.math_format
+            && self.spelling == other.spelling
             && self.metadata == other.metadata
             && self.region_sizes == other.region_sizes
             && self.region_pages == other.region_pages

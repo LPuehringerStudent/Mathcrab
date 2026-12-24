@@ -81,6 +81,7 @@ pub(super) struct RibbonView {
     /// What the style tools of the Math tab change.
     pub(super) math_target: MathTarget,
     pub(super) header_footer: Option<HeaderFooterView>,
+    pub(super) spelling: super::spelling::SpellingView,
 }
 
 /// Everything the user asked for in the Ribbon this frame.
@@ -1832,6 +1833,9 @@ fn text_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             "Name the selected block, so that links can lead to it",
             RibbonAction::EditTag,
         );
+    });
+    group(ui, "Proofing", |ui| {
+        super::spelling::spelling_menu(ui, &view.spelling, out);
     });
     group(ui, "Insert into text", |ui| {
         let tool = Tool::new(Icon::InlineMath, "Embedded math")

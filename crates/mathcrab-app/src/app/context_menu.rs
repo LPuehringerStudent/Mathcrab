@@ -29,6 +29,7 @@ impl MathcrabApp {
     ) {
         self.cancel_placement();
         self.menu_link = self.link_at(doc_point, shaper.painter);
+        self.menu_misspelling = self.misspelling_at(doc_point, shaper.painter);
         let mut target = self.region_target_at(doc_point, shaper).map(|(id, _)| id);
         if target.is_some() && self.editor.active_region() == target {
             // The commands for the link act at the cursor.
@@ -124,10 +125,16 @@ impl MathcrabApp {
         self.menu_link = (self.editor.active_rich_text_editor())
             .and_then(|editor| editor.hyperlink_at_caret())
             .map(|(address, _)| address);
+        self.menu_misspelling = None;
         self.open_context_menu(position, target, area);
     }
 
-    fn open_context_menu(&mut self, position: Pos2, target: ContextTarget, area: Option<u64>) {
+    pub(super) fn open_context_menu(
+        &mut self,
+        position: Pos2,
+        target: ContextTarget,
+        area: Option<u64>,
+    ) {
         let worksheet = &self.document.worksheet;
         let id = match target {
             ContextTarget::Page => None,
@@ -182,6 +189,7 @@ impl MathcrabApp {
             },
             plot: region.is_some_and(|region| matches!(region.kind, RegionKind::Plot(_))),
             tagged: self.tag_target().map(|region| region.tag.is_some()),
+            misspelled: self.menu_misspelling.is_some() && target != ContextTarget::Page,
             link: self.menu_link.is_some() && target != ContextTarget::Page,
             linkable: target == ContextTarget::Content && self.active_rich_text_editing(),
             in_matrix: self.cursor_in_matrix(),
@@ -205,6 +213,7 @@ impl MathcrabApp {
         let id = egui::Id::unique("mathcrab-context-menu");
         let ctx = ui.ctx().clone();
         let mut chosen = None;
+        let mut correction = None;
         let shown = egui::Popup::new(id, ctx.clone(), position, ui.layer_id())
             .kind(egui::PopupKind::Menu)
             .layout(egui::Layout::top_down_justified(egui::Align::Min))
@@ -214,6 +223,20 @@ impl MathcrabApp {
             .show(|ui| {
                 ui.set_min_width(200.0);
                 ui.spacing_mut().item_spacing.y = 1.0;
+                if let Some(mistake) = self.menu_misspelling.as_ref().filter(|_| info.misspelled) {
+                    for suggestion in &mistake.suggestions {
+                        let row = MenuRow::new(None, suggestion, "");
+                        if ui.add(row).clicked() {
+                            correction = Some(suggestion.clone());
+                            ui.close();
+                        }
+                    }
+                    if mistake.suggestions.is_empty() {
+                        let row = MenuRow::new(None, "No suggestions", "");
+                        ui.add(row.enabled(false));
+                    }
+                    ui.separator();
+                }
                 for (index, group) in context_entries(&info).iter().enumerate() {
                     if index > 0 {
                         ui.separator();
@@ -229,6 +252,22 @@ impl MathcrabApp {
             });
         if shown.is_none() || chosen.is_some() {
             self.context_menu = None;
+        }
+        let next =
+            |input: &mut egui::InputState| input.consume_key(egui::Modifiers::NONE, egui::Key::F7);
+        // The key press that opened the menu is still there in its first frame.
+        if info.misspelled && open.is_none() && ctx.input_mut(next) {
+            self.context_menu = None;
+            egui::Popup::close_id(&ctx, id);
+            self.go_to_next_misspelling();
+            return;
+        }
+        if let Some(suggestion) = correction {
+            self.context_menu = None;
+            if let Some(mistake) = self.menu_misspelling.take() {
+                self.correct_spelling(&mistake, &suggestion);
+            }
+            return;
         }
         match chosen {
             // The place is already known, so nothing is left to click.

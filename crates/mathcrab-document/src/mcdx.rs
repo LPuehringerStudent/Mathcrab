@@ -4734,6 +4734,9 @@ fn import_presentation_settings<R: Read + Seek>(
     for child in root.children().filter(Node::is_element) {
         match local_name(child) {
             "pageModel" => {
+                if let Some(enabled) = parse_bool_attr(child, "spell-check-enabled") {
+                    worksheet.spelling.enabled = enabled;
+                }
                 let paper = attr_local(child, "paper-code").unwrap_or("Letter");
                 let orientation = attr_local(child, "orientation").unwrap_or("Portrait");
                 let width_attr = parse_f64_attr(child, "page-width").filter(|value| *value > 0.0);
@@ -4841,6 +4844,9 @@ fn import_presentation_settings<R: Read + Seek>(
                 }
             }
             "textRendering" => {
+                worksheet.spelling.language = attr_local(child, "ProofingLanguage")
+                    .filter(|tag| crate::SpellingSettings::is_language_tag(tag))
+                    .map(str::to_owned);
                 if let Some(style) = child.descendants().find(|node| {
                     local_name(*node) == "textStyle"
                         && attr_local(*node, "style-key").or_else(|| attr_local(*node, "name"))

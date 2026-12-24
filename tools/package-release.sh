@@ -49,6 +49,8 @@ done
 cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$stage/"
 cp crates/mathcrab-app/assets/fonts/Inter-OFL.txt "$stage/licenses/Inter-OFL.txt"
 cp crates/mathcrab-app/assets/fonts/LICENSE.txt "$stage/licenses/LiberationSans-OFL.txt"
+cp crates/mathcrab-app/dictionaries/en-LICENSE.txt "$stage/licenses/English-words.txt"
+cp crates/mathcrab-app/dictionaries/de-LICENSE.txt "$stage/licenses/German-words-CC0.txt"
 cp examples/worksheets/*.mcrab "$stage/examples/"
 
 case "$target" in

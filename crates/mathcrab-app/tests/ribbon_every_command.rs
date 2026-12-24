@@ -145,11 +145,12 @@ impl Fixture {
             "{command} stays open after {entry}"
         );
         // A dialog is an effect too. It is closed for the next entry.
-        let dialog = self.harness.query_all_by_label("Cancel").next().is_some();
-        if dialog {
-            self.click("Cancel");
+        let ends = |end: &&str| self.harness.query_all_by_label(end).next().is_some();
+        let dialog = ["Cancel", "Close"].into_iter().find(ends);
+        if let Some(end) = dialog {
+            self.click(end);
         }
-        dialog || self.content() != before
+        dialog.is_some() || self.content() != before
     }
 
     /// Enabled buttons and check boxes inside `area`.
@@ -244,9 +245,11 @@ fn dead_commands(steps: &[Step], tab: &'static str) -> Vec<String> {
         }
         let entries = fixture.commands(|_| true);
         // Pointing and typing in the matrix picker has tests of its own.
-        // An equation breaks after an operator, and there is none here.
+        // An equation breaks after an operator, and there is none here. Neither
+        // is there a spelling mistake.
         let inserts = |entry: &&String| {
-            !entry.contains("crease ") && !["Matrix size", "Equation break"].contains(&&***entry)
+            !entry.contains("crease ")
+                && !["Matrix size", "Equation break", "Next mistake"].contains(&&***entry)
         };
         // One app serves several entries. An entry that does nothing after the
         // others gets a second chance in a fresh one.

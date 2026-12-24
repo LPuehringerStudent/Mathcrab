@@ -167,6 +167,7 @@ mod redefinition_marks;
 mod ribbon;
 mod shortcuts;
 mod small_dialogs;
+mod spelling;
 mod status_bar;
 mod templates;
 mod text_format;
@@ -1213,6 +1214,12 @@ pub struct MathcrabApp {
     find_last_revision: u64,
     find_last_structure_revision: u64,
     link_dialog: Option<links::LinkDialog>,
+    dictionary_dialog: Option<spelling::DictionaryDialog>,
+    spell_checker: crate::spelling::SpellChecker,
+    /// Unknown word the right-click menu was opened on.
+    menu_misspelling: Option<spelling::Misspelling>,
+    /// Unknown word to open the menu on once the text is laid out.
+    next_misspelling: Option<spelling::Misspelling>,
     excel_import: Option<excel_import::ExcelImport>,
     new_from_template: Option<templates::NewFromTemplate>,
     save_as_template: Option<templates::SaveAsTemplate>,
@@ -1331,6 +1338,7 @@ impl MathcrabApp {
             sheet,
             model: ViewportModel::new(),
             preferences,
+            spell_checker: Self::spell_checker_for(prefs_path.as_deref()),
             prefs_path,
             autosave_dir,
             status_error: None,
@@ -1367,6 +1375,9 @@ impl MathcrabApp {
             find_last_revision: u64::MAX,
             find_last_structure_revision: u64::MAX,
             link_dialog: None,
+            dictionary_dialog: None,
+            menu_misspelling: None,
+            next_misspelling: None,
             excel_import: None,
             new_from_template: None,
             save_as_template: None,
@@ -2141,6 +2152,7 @@ impl MathcrabApp {
         self.workspace.cancel_pending_close();
         self.dialog_focus_pending = false;
         self.link_dialog = None;
+        self.dictionary_dialog = None;
         self.excel_import = None;
         self.new_from_template = None;
         self.save_as_template = None;
@@ -2170,6 +2182,7 @@ impl MathcrabApp {
             || self.shortcuts_dialog_open
             || self.about_dialog_open
             || self.link_dialog.is_some()
+            || self.dictionary_dialog.is_some()
             || self.excel_import.is_some()
             || self.new_from_template.is_some()
             || self.save_as_template.is_some()
@@ -2368,6 +2381,7 @@ impl MathcrabApp {
         self.find_last_revision = u64::MAX;
         self.find_last_structure_revision = u64::MAX;
         self.link_dialog = None;
+        self.dictionary_dialog = None;
         self.excel_import = None;
         self.new_from_template = None;
         self.save_as_template = None;
@@ -6790,6 +6804,7 @@ impl MathcrabApp {
             math: self.math_format(math_target),
             math_target,
             header_footer: self.header_footer_view(),
+            spelling: self.spelling_view(),
         }
     }
 
@@ -7314,6 +7329,12 @@ impl MathcrabApp {
                 }
             }
             RibbonAction::EditTag => self.open_tag_dialog(),
+            RibbonAction::ToggleSpellCheck => self.toggle_spell_check(),
+            RibbonAction::SetProofingLanguage(language) => self.set_proofing_language(language),
+            RibbonAction::NextMisspelling => self.go_to_next_misspelling(),
+            RibbonAction::OpenDictionary => self.open_dictionary(),
+            RibbonAction::IgnoreMisspelling => self.ignore_misspelling(),
+            RibbonAction::AddToDictionary => self.add_misspelling_to_dictionary(),
             RibbonAction::OpenLink => {
                 if let Some(address) = self.menu_link.take() {
                     self.follow_link(&address, ctx);
@@ -8833,6 +8854,7 @@ impl MathcrabApp {
     fn show_dialogs(&mut self, ctx: &egui::Context) {
         self.show_find_panel(ctx);
         self.show_link_dialog(ctx);
+        self.show_dictionary_dialog(ctx);
         self.show_excel_import(ctx);
         self.show_new_from_template(ctx);
         self.show_save_as_template(ctx);
@@ -10311,6 +10333,7 @@ impl MathcrabApp {
         {
             self.open_context_menu_by_key(canvas_rect);
         }
+        self.show_next_misspelling(canvas_rect);
         self.show_context_menu(ui);
         self.flush_pending_canvas_text();
         if let Some(pointer) = pointer
@@ -11758,6 +11781,11 @@ impl MathcrabApp {
                 } else {
                     None
                 };
+                let misspellings = self.misspellings_in(
+                    painter.ctx(),
+                    document,
+                    (self.editor.active_rich_text_editor()).filter(|_| active_editing),
+                );
                 let layout = {
                     let active_embedded = if active_editing {
                         self.editor.active_rich_text_editor().and_then(|editor| {
@@ -11773,7 +11801,7 @@ impl MathcrabApp {
                         painter,
                         zoom,
                         active_embedded,
-                        active_editing,
+                        active_editing || !misspellings.is_empty(),
                     )
                 };
                 let selection = active_editing
@@ -12138,6 +12166,13 @@ impl MathcrabApp {
                         }
                     }
                 }
+                self.paint_misspellings(
+                    painter,
+                    canvas_min,
+                    content_origin,
+                    &layout,
+                    &misspellings,
+                );
                 if active_editing
                     && active_embedded_id.is_none()
                     && let Some(selection) = selection
