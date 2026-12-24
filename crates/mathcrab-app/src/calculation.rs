@@ -143,7 +143,7 @@ impl UnitSystemSetting {
             Self::Si | Self::Custom | Self::None => return None,
             // Only a scale that starts at absolute zero can be multiplied.
             Self::Us => ("ft", "lbm", "°R"),
-            Self::Cgs => ("cm", "g", "K"),
+            Self::Cgs => ("cm", "gm", "K"),
         };
         let mut factor = 1.0;
         let mut parts = Vec::new();
@@ -202,7 +202,7 @@ const USCS_UNITS: &[(&[i8; 7], &str)] = &[
 /// `SystemCGSDerived`).
 const CGS_UNITS: &[(&[i8; 7], &str)] = &[
     (&[1, 0, 0, 0, 0, 0, 0], "cm"),
-    (&[0, 1, 0, 0, 0, 0, 0], "g"),
+    (&[0, 1, 0, 0, 0, 0, 0], "gm"),
     (&[0, 0, 1, 0, 0, 0, 0], "s"),
     (&[0, 0, 0, 1, 0, 0, 0], "A"),
     (&[0, 0, 0, 0, 1, 0, 0], "K"),

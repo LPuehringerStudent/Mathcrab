@@ -94,7 +94,7 @@ const USCS_UNITS: &[(Dimension, &str)] = &[
 /// CGS display units (Prime 12 `SystemCGSBase`/`SystemCGSDerived`).
 const CGS_UNITS: &[(Dimension, &str)] = &[
     (Dimension::LENGTH, "cm"),
-    (Dimension::MASS, "g"),
+    (Dimension::MASS, "gm"),
     (Dimension::TIME, "s"),
     (Dimension::TEMPERATURE, "K"),
     (Dimension::AMOUNT, "mol"),

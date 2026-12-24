@@ -1002,8 +1002,8 @@ struct ResizeDrag {
     before: DocumentSnapshot,
     start_doc: Point,
     start_bounds: crate::domain::Size,
-    /// New region without content, which goes back to editing afterwards.
-    prune_on_exit: Option<u64>,
+    /// Empty region that goes back to editing afterwards.
+    resume_edit: Option<u64>,
 }
 
 /// Active camera-orbit drag inside a 3D plot region.
@@ -1277,8 +1277,9 @@ pub struct MathcrabApp {
     /// Region whose keyboard focus should be surrendered on the next paint
     /// (used after Enter commits a region and clears selection).
     surrender_region_focus: Option<u64>,
-    /// Newly-created empty math region that should be removed if abandoned.
-    prune_empty_region_on_exit: Option<u64>,
+    /// Where the last removed empty block was: the crosshair put there and the
+    /// block's stored position in its page or container.
+    vacated_block: Option<(InsertionPoint, mathcrab_document::Position)>,
     /// Internal structural clipboard for worksheet region Copy/Cut/Paste.
     region_clipboard: Vec<ClippedRegion>,
     /// Plain-text summary placed on the system clipboard with copied regions.
@@ -1428,7 +1429,7 @@ impl MathcrabApp {
             pending_canvas_text: String::new(),
             last_pointer_doc_point: None,
             surrender_region_focus: None,
-            prune_empty_region_on_exit: None,
+            vacated_block: None,
             region_clipboard: Vec::new(),
             region_clipboard_summary: String::new(),
         };
@@ -2370,7 +2371,7 @@ impl MathcrabApp {
         self.pending_canvas_text.clear();
         self.last_pointer_doc_point = None;
         self.surrender_region_focus = None;
-        self.prune_empty_region_on_exit = None;
+        self.vacated_block = None;
         self.last_title.clear();
         self.last_autosave_ms = 0;
         self.status_notice = None;
@@ -3565,20 +3566,15 @@ impl MathcrabApp {
                 self.finish_plot_field_edit();
             }
             MathEditOutcome::CommitAndAdvance => {
+                if self.active_block_is_blank() {
+                    self.leave_active_block();
+                    return outcome;
+                }
                 let active_region = self.editor.active_region();
-                let pruned = active_region.is_some_and(|region_id| {
-                    self.prune_empty_region_on_exit == Some(region_id)
-                        && self
-                            .editor
-                            .region_source(region_id)
-                            .is_none_or(|source| source.trim().is_empty())
-                });
                 let next_insertion =
                     active_region.and_then(|region_id| self.insertion_below(region_id));
                 self.finish_editing();
-                if !pruned {
-                    self.model.clear_selection();
-                }
+                self.model.clear_selection();
                 self.surrender_region_focus = active_region;
                 // The committed region is shorter than it was while editing.
                 self.sync_sheet_if_needed();
@@ -3842,7 +3838,6 @@ impl MathcrabApp {
         self.struct_select_all = false;
         self.active_slot_map = None;
         self.active_geometry = None;
-        self.prune_empty_region_on_exit = None;
         self.finish_structural("convert math to text", before)
     }
 
@@ -4234,18 +4229,15 @@ impl MathcrabApp {
                 self.editor.open_region(&self.document.worksheet, id);
                 self.struct_editor = Some((id, StructEditor::new_empty()));
                 self.active_slot_map = None;
-                self.prune_empty_region_on_exit = Some(id);
             }
             RegionTool::Text => {
                 self.editor.register_text_region(id, "");
                 self.editor.open_text_region(&self.document.worksheet, id);
                 self.struct_editor = None;
                 self.active_slot_map = None;
-                self.prune_empty_region_on_exit = None;
             }
             RegionTool::RichText => {
                 self.open_new_text_block(id);
-                self.prune_empty_region_on_exit = None;
             }
         }
         self.model.set_selection(Some(id));
@@ -4256,10 +4248,13 @@ impl MathcrabApp {
         Some(id)
     }
 
+    /// Add an equation to a solve block band and edit it. It goes below the
+    /// others unless `place` gives its position in the band.
     fn begin_solve_block_band_edit(
         &mut self,
         block_id: u64,
         role: mathcrab_document::SolveBlockRole,
+        place: Option<mathcrab_document::Position>,
     ) -> Option<u64> {
         self.finish_editing();
         self.flush_editor_journal();
@@ -4270,11 +4265,16 @@ impl MathcrabApp {
             role,
             RegionKind::Math(Statement::Evaluate(Expr::Number(0.0))),
         )?;
+        if let Some(place) = place
+            && let Some(region) =
+                document_regions::find_region_mut(&mut self.document.worksheet, id)
+        {
+            region.pos = place;
+        }
         self.editor.register_empty_math_region(id);
         self.editor.open_region(&self.document.worksheet, id);
         self.struct_editor = Some((id, StructEditor::new_empty()));
         self.active_slot_map = None;
-        self.prune_empty_region_on_exit = Some(id);
         self.model.set_selection(Some(id));
         let top = document_regions::top_level_region_id(&self.document.worksheet, block_id)
             .unwrap_or(block_id);
@@ -4751,7 +4751,7 @@ impl MathcrabApp {
             self.status_notice = Some("Area is locked".to_string());
             return false;
         }
-        self.finish_editing();
+        self.finish_editing_keeping_block();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
         if document_regions::toggle_region_show_border(&mut self.document.worksheet, id).is_none() {
@@ -4817,7 +4817,7 @@ impl MathcrabApp {
         if ids.len() < 2 {
             return ArrangeReport::default();
         }
-        self.finish_editing();
+        self.finish_editing_keeping_block();
         self.flush_editor_journal();
         let bounds = self.sheet.bounds_map();
         let before = self.capture_snapshot();
@@ -4834,7 +4834,7 @@ impl MathcrabApp {
         if ids.len() < 2 {
             return ArrangeReport::default();
         }
-        self.finish_editing();
+        self.finish_editing_keeping_block();
         self.flush_editor_journal();
         let bounds = self.sheet.bounds_map();
         let before = self.capture_snapshot();
@@ -4880,7 +4880,7 @@ impl MathcrabApp {
             self.status_notice = Some("Area is locked".to_string());
             return false;
         }
-        self.finish_editing();
+        self.finish_editing_keeping_block();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
         if document_regions::toggle_region_disable_calc(&mut self.document.worksheet, id).is_none()
@@ -5081,6 +5081,9 @@ impl MathcrabApp {
         self.close_header_footer_edit();
         if self.plot_field_edit.is_some() {
             self.finish_plot_field_edit();
+        }
+        if self.editor.active_region() != Some(region_id) {
+            self.remove_active_blank_block();
         }
         let Some(region) = document_regions::find_region(&self.document.worksheet, region_id)
         else {
@@ -5568,40 +5571,136 @@ impl MathcrabApp {
         self.start_editing_region(region_id)
     }
 
+    /// Leave the block being edited, removing it when it is empty.
     fn finish_editing(&mut self) {
-        self.finish_header_footer_item(true);
-        if let Some(region_id) = self.prune_empty_region_on_exit.take() {
-            let is_active_empty_math = self.editor.active_region() == Some(region_id)
-                && self.editor.region_is_math(region_id)
-                && self
-                    .editor
-                    .region_source(region_id)
-                    .is_none_or(|source| source.trim().is_empty());
-            if is_active_empty_math
-                && document_regions::find_region(&self.document.worksheet, region_id).is_some()
-            {
-                let before = self.capture_snapshot();
-                if let Some(removed) = document_regions::remove_region_anywhere(
-                    &mut self.document.worksheet,
-                    region_id,
-                ) {
-                    let mut ids = vec![removed.id];
-                    collect_nested_region_ids(&removed.kind, &mut ids);
-                    for id in ids {
-                        self.editor.remove_region_source(id);
-                    }
-                    if self.is_region_selected(region_id) {
-                        self.model.clear_selection();
-                    }
-                    if self.pending_region_focus == Some(region_id) {
-                        self.pending_region_focus = None;
-                    }
-                    self.struct_editor = None;
-                    self.struct_select_all = false;
-                    let _ = self.finish_structural("remove empty region", before);
-                }
-            }
+        self.remove_active_blank_block();
+        self.finish_editing_keeping_block();
+    }
+
+    /// Whether the block being edited holds nothing at all.
+    fn active_block_is_blank(&self) -> bool {
+        let Some(id) = self.editor.active_region() else {
+            return false;
+        };
+        if let Some(editor) = self.editor.active_rich_text_editor() {
+            return editor.is_blank();
         }
+        self.editor.region_source(id).is_none_or(|source| {
+            if self.editor.region_is_math(id) {
+                source.trim().is_empty()
+            } else {
+                source.is_empty()
+            }
+        })
+    }
+
+    /// Remove the block being edited if it is empty, as one undo step. Returns
+    /// the insertion point where it was; the caller decides whether to use it.
+    fn remove_active_blank_block(&mut self) -> Option<InsertionPoint> {
+        let id = self.editor.active_region()?;
+        if !self.active_block_is_blank() || self.locked_area_blocks(id) {
+            return None;
+        }
+        self.flush_editor_journal();
+        self.remove_block_leaving_crosshair(id, "remove empty region")
+    }
+
+    fn remove_block_leaving_crosshair(&mut self, id: u64, label: &str) -> Option<InsertionPoint> {
+        let stored = document_regions::find_region(&self.document.worksheet, id)?.pos;
+        let point = self.insertion_at_block(id, stored);
+        let before = self.capture_snapshot();
+        let removed = document_regions::remove_region_anywhere(&mut self.document.worksheet, id)?;
+        let mut ids = vec![removed.id];
+        collect_nested_region_ids(&removed.kind, &mut ids);
+        for id in ids {
+            self.editor.remove_region_source(id);
+        }
+        if self.is_region_selected(id) {
+            self.model.clear_selection();
+        }
+        if self.pending_region_focus == Some(id) {
+            self.pending_region_focus = None;
+        }
+        self.struct_editor = None;
+        self.struct_select_all = false;
+        self.vacated_block = Some((point, stored));
+        self.finish_structural(label, before);
+        Some(point)
+    }
+
+    /// Insertion point at the top-left corner of a block, inside the area or
+    /// solve block band that holds it.
+    fn insertion_at_block(&self, id: u64, stored: mathcrab_document::Position) -> InsertionPoint {
+        let placement = self.sheet.layout.placements.get(&id);
+        let worksheet = &self.document.worksheet;
+        let parent_band = document_regions::solve_block_role_of(worksheet, id);
+        InsertionPoint {
+            page: placement.map_or(self.current_page, |placement| placement.page),
+            pos: placement.map_or(stored, |placement| placement.pos),
+            parent_area: if parent_band.is_some() {
+                None
+            } else {
+                document_regions::parent_area_of(worksheet, id)
+            },
+            parent_band,
+        }
+    }
+
+    /// Stored position of the empty block that was removed at `point`.
+    fn vacated_position(&self, point: InsertionPoint) -> Option<mathcrab_document::Position> {
+        self.vacated_block
+            .filter(|(vacated, _)| *vacated == point)
+            .map(|(_, stored)| stored)
+    }
+
+    /// Leave the block being edited from the keyboard. An empty block is
+    /// removed and the crosshair takes its place.
+    fn leave_active_block(&mut self) {
+        let region = self.editor.active_region();
+        let vacated = self.remove_active_blank_block();
+        self.finish_editing_keeping_block();
+        if let Some(point) = vacated {
+            self.current_page = point.page;
+            self.insertion = Some(point);
+            self.surrender_region_focus = region;
+        } else {
+            self.pending_region_focus = region;
+        }
+    }
+
+    /// `Backspace` or `Delete` in a block that is already empty, or at the
+    /// crosshair of a solve block without equations: remove the block and put
+    /// the crosshair in its place.
+    fn remove_blank_block_at_caret(&mut self) -> bool {
+        if self.editor.is_editing() {
+            if !self.editor.ime_preedit().is_empty() || !self.active_block_is_blank() {
+                return false;
+            }
+            self.leave_active_block();
+            return true;
+        }
+        if !self.focus_is_canvas {
+            return false;
+        }
+        let Some((block_id, _)) = self.insertion_point().and_then(|point| point.parent_band) else {
+            return false;
+        };
+        let is_empty = document_regions::find_region(&self.document.worksheet, block_id)
+            .is_some_and(|region| {
+                matches!(&region.kind, RegionKind::SolveBlock(block) if block.children.is_empty())
+            });
+        if !is_empty || self.locked_area_blocks(block_id) {
+            return false;
+        }
+        self.flush_editor_journal();
+        self.insertion = self.remove_block_leaving_crosshair(block_id, "remove empty solve block");
+        true
+    }
+
+    /// Leave edit mode without removing an empty block, for commands that act
+    /// on the block itself.
+    fn finish_editing_keeping_block(&mut self) {
+        self.finish_header_footer_item(true);
         self.finish_control_edits();
         if self.plot_field_edit.is_some() {
             self.finish_plot_field_edit();
@@ -5781,16 +5880,7 @@ impl MathcrabApp {
             Some(rest) => (RegionTool::RichText, rest),
             None => (RegionTool::Math, text),
         };
-        let created = if let Some((block_id, role)) = point.parent_band
-            && tool == RegionTool::Math
-        {
-            self.begin_solve_block_band_edit(block_id, role)
-        } else if let Some(area_id) = point.parent_area {
-            self.create_area_child_region(area_id, point.page, point.pos, tool)
-        } else {
-            self.create_region(tool, point.page, point.pos)
-        };
-        if created.is_none() {
+        if self.create_region_at_insertion(point, tool).is_none() {
             return false;
         }
         if !rest.is_empty() {
@@ -5801,6 +5891,25 @@ impl MathcrabApp {
             }
         }
         true
+    }
+
+    /// Create a region at an insertion point, inside its area or solve block.
+    /// It takes the exact place of an empty block that was removed there.
+    fn create_region_at_insertion(
+        &mut self,
+        point: InsertionPoint,
+        tool: RegionTool,
+    ) -> Option<u64> {
+        let vacated = self.vacated_position(point);
+        if let Some((block_id, role)) = point.parent_band
+            && tool == RegionTool::Math
+        {
+            return self.begin_solve_block_band_edit(block_id, role, vacated);
+        }
+        if let Some(area_id) = point.parent_area {
+            return self.create_area_child_region(area_id, point.page, point.pos, tool);
+        }
+        self.create_region(tool, point.page, vacated.unwrap_or(point.pos))
     }
 
     /// Create a region on `page` at `pos`, focus it for editing and record one
@@ -5821,18 +5930,15 @@ impl MathcrabApp {
                 self.editor.open_region(&self.document.worksheet, id);
                 self.struct_editor = Some((id, StructEditor::new_empty()));
                 self.active_slot_map = None;
-                self.prune_empty_region_on_exit = Some(id);
             }
             RegionTool::Text => {
                 self.editor.register_text_region(id, "");
                 self.editor.open_text_region(&self.document.worksheet, id);
                 self.struct_editor = None;
                 self.active_slot_map = None;
-                self.prune_empty_region_on_exit = None;
             }
             RegionTool::RichText => {
                 self.open_new_text_block(id);
-                self.prune_empty_region_on_exit = None;
             }
         }
         self.model.set_selection(Some(id));
@@ -5890,15 +5996,7 @@ impl MathcrabApp {
     /// current page.
     pub fn create_region_on_current_page(&mut self, tool: RegionTool) -> Option<u64> {
         if let Some(point) = self.insertion_point() {
-            if let Some((block_id, role)) = point.parent_band
-                && tool == RegionTool::Math
-            {
-                return self.begin_solve_block_band_edit(block_id, role);
-            }
-            if let Some(area_id) = point.parent_area {
-                return self.create_area_child_region(area_id, point.page, point.pos, tool);
-            }
-            return self.create_region(tool, point.page, point.pos);
+            return self.create_region_at_insertion(point, tool);
         }
         let (page, pos) = self.next_free_insert_position();
         self.create_region(tool, page, pos)
@@ -6343,7 +6441,7 @@ impl MathcrabApp {
         if self.selected_ids().is_empty() {
             return false;
         }
-        self.finish_editing();
+        self.finish_editing_keeping_block();
         self.flush_editor_journal();
         if !self.copy_selected_regions(ctx) {
             return false;
@@ -6507,7 +6605,7 @@ impl MathcrabApp {
 
     pub fn duplicate_selected_region(&mut self) -> Option<u64> {
         let id = self.model.selected_region?;
-        self.finish_editing();
+        self.finish_editing_keeping_block();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
         let live_rich = self.editor.region_rich_text_document(id).cloned();
@@ -6546,7 +6644,7 @@ impl MathcrabApp {
 
     /// Delete every selected region and record one structural undo transaction.
     pub fn delete_selected_region(&mut self) -> bool {
-        self.finish_editing();
+        self.finish_editing_keeping_block();
         self.flush_editor_journal();
         let ids = self.selected_ids();
         let before = self.capture_snapshot();
@@ -6599,7 +6697,7 @@ impl MathcrabApp {
         let Some(id) = self.model.selected_region else {
             return false;
         };
-        self.finish_editing();
+        self.finish_editing_keeping_block();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
         let bounds = self.selected_region_bounds(id);
@@ -6627,7 +6725,7 @@ impl MathcrabApp {
         if region.is_some_and(|region| matches!(region.kind, RegionKind::Image(_))) {
             return self.resize_image_region(id, dw, dh);
         }
-        self.finish_editing();
+        self.finish_editing_keeping_block();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
         let bounds = self.selected_region_bounds(id);
@@ -8164,6 +8262,16 @@ impl MathcrabApp {
                         }
                     }
                 }
+                // A held key stops at the empty block: the press that deletes the
+                // last character never removes the block as well.
+                egui::Event::Key {
+                    key: egui::Key::Backspace | egui::Key::Delete,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if !(modifiers.command || modifiers.ctrl || modifiers.alt)
+                    && self.remove_blank_block_at_caret() => {}
                 egui::Event::Key {
                     key,
                     pressed: true,
@@ -8275,15 +8383,15 @@ impl MathcrabApp {
             }
             match key {
                 egui::Key::Escape => {
-                    let region = self.editor.active_region();
                     // Prime's `FullyContractScope`: the first press only drops
                     // the selection.
                     if self.apply_math_action(MathEditAction::ContractSelection)
                         == MathEditOutcome::NoOp
                     {
-                        self.finish_editing();
+                        self.leave_active_block();
+                    } else {
+                        self.pending_region_focus = self.editor.active_region();
                     }
-                    self.pending_region_focus = region;
                 }
                 egui::Key::Enter => {
                     if modifiers.shift {
@@ -8542,9 +8650,7 @@ impl MathcrabApp {
             }
             match key {
                 egui::Key::Escape => {
-                    let region = self.editor.active_region();
-                    self.finish_editing();
-                    self.pending_region_focus = region;
+                    self.leave_active_block();
                 }
                 egui::Key::ArrowLeft => {
                     if let Some(editor) = self.editor.active_rich_text_editor_mut() {
@@ -8663,9 +8769,7 @@ impl MathcrabApp {
             }
             match key {
                 egui::Key::Escape => {
-                    let region = self.editor.active_region();
-                    self.finish_editing();
-                    self.pending_region_focus = region;
+                    self.leave_active_block();
                 }
                 egui::Key::ArrowLeft => {
                     self.editor.move_left(extend);
@@ -9790,7 +9894,7 @@ impl MathcrabApp {
                     before,
                     start_doc: press_doc,
                     start_bounds,
-                    prune_on_exit: grabbed.1,
+                    resume_edit: grabbed.1,
                 });
                 started = true;
             }
@@ -9947,9 +10051,8 @@ impl MathcrabApp {
             if !primary_down {
                 let drag = self.resize_drag.take().expect("checked resize drag");
                 self.finish_structural("resize region", drag.before);
-                if let Some(id) = drag.prune_on_exit {
+                if let Some(id) = drag.resume_edit {
                     self.start_editing_region(id);
-                    self.prune_empty_region_on_exit = Some(id);
                 }
             } else if response.dragged_by(egui::PointerButton::Primary) {
                 let (region_id, start_doc, start_bounds) = {
@@ -10165,7 +10268,7 @@ impl MathcrabApp {
                     && let Some((block_id, role)) =
                         self.sheet.layout.solve_block_band_at(page, local)
                 {
-                    self.begin_solve_block_band_edit(block_id, role);
+                    self.begin_solve_block_band_edit(block_id, role, None);
                     self.current_page = page;
                     handled = true;
                 }

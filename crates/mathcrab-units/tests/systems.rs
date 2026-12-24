@@ -46,7 +46,7 @@ fn defaults_select_si_and_prime12_base_units() {
     ];
     let cgs = [
         (Dimension::LENGTH, "cm"),
-        (Dimension::MASS, "g"),
+        (Dimension::MASS, "gm"),
         (Dimension::TIME, "s"),
         (Dimension::TEMPERATURE, "K"),
         (Dimension::AMOUNT, "mol"),
@@ -310,7 +310,7 @@ fn custom_unit_system_overrides_base_and_derived_units() {
         Some("mm".to_string())
     );
     let custom = custom
-        .with_base_unit(Dimension::MASS, "g")
+        .with_base_unit(Dimension::MASS, "gm")
         .with_derived_unit(
             Dimension::MASS * Dimension::LENGTH.powi(2) / Dimension::TIME.powi(2),
             "kJ",
@@ -326,7 +326,7 @@ fn custom_unit_system_overrides_base_and_derived_units() {
     );
     assert_eq!(
         canonical_unit_for_dimension(Dimension::MASS, &system),
-        Some("g")
+        Some("gm")
     );
     assert_eq!(
         canonical_unit_for_dimension(force_dim(), &system),

@@ -1573,10 +1573,17 @@ fn is_valid_symbol_name(name: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    if !(first == '_' || first.is_alphabetic()) {
+    if !(matches!(first, '_' | '¤') || first.is_alphabetic()) {
         return false;
     }
-    chars.all(|ch| matches!(ch, '_' | '\'' | '′') || ch.is_alphanumeric())
+    let mut previous = first;
+    chars.all(|ch| {
+        let valid = matches!(ch, '_' | '\'' | '′' | '¤')
+            || ch.is_alphanumeric()
+            || (ch == '∞' && previous == '_');
+        previous = ch;
+        valid
+    })
 }
 
 impl BuiltinFunction {

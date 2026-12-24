@@ -98,7 +98,7 @@ fn results_can_be_written_in_base_units() {
     for (line, system, usual, base) in [
         ("5 N =", Si, "= 5 N", "= 5 m·kg·s⁻²"),
         ("0.5 km =", Si, "= 0.5 km", "= 500 m"),
-        ("0.001 N =", Cgs, "= 100 dyn", "= 100 cm·g·s⁻²"),
+        ("0.001 N =", Cgs, "= 100 dyn", "= 100 cm·gm·s⁻²"),
         ("5 lbf =", Us, "= 5 lbf", "= 160.87 ft·lbm·s⁻²"),
         ("2 ft =", Us, "= 2 ft", "= 2 ft"),
         (
@@ -247,4 +247,27 @@ fn everything_can_be_calculated_again() {
     ui.run();
     assert!(shown(&ui, "777"));
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_block_is_tall_enough_for_a_unit_written_as_a_fraction() {
+    // Opened from a file, not typed: the result only exists after calculating.
+    let view = WorksheetView::from_worksheet(&worksheet(&["R_gas =", "[1; 2] =", "5 N ="]));
+    let [fraction, _, plain] = &view.regions[..] else {
+        panic!("three blocks");
+    };
+    let RegionDisplayKind::Math { layout, .. } = &fraction.kind else {
+        panic!("not math");
+    };
+    assert!(
+        fraction.bounds.height >= layout.content_height(),
+        "{:?}",
+        fraction.bounds
+    );
+    assert!(
+        fraction.bounds.height > 1.4 * plain.bounds.height,
+        "{:?} and {:?}",
+        fraction.bounds,
+        plain.bounds
+    );
 }

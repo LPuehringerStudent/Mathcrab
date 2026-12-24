@@ -114,8 +114,11 @@ fn edits_math_region_with_live_result_undo_redo_and_escape() {
     };
     assert!(parse_error.is_none());
     assert_eq!(outcome, &Some(EvalOutcome::Value("1".into())));
+    let mathcrab_render::LayoutBox::Row(row) = &layout.body else {
+        panic!("the result follows the fraction: {:?}", layout.body);
+    };
     assert!(
-        matches!(layout.body, mathcrab_render::LayoutBox::Fraction(_)),
+        matches!(row.children[0], mathcrab_render::LayoutBox::Fraction(_)),
         "structured fraction layout should update live"
     );
     let label = harness

@@ -344,6 +344,13 @@ impl<'a> Parser<'a> {
         if !self.has_range || !matches!(self.peek(), Some(Tok::Op(','))) {
             return false;
         }
+        // `sum(k^2, k in 1..5)` names the values of `k`; in `a, b in .. c` the
+        // `in` is the inch.
+        if let (Some(Tok::Ident(_)), Some(Tok::Ident("in"))) = (self.peek_at(1), self.peek_at(2))
+            && !matches!(self.peek_at(3), Some(Tok::DotDot))
+        {
+            return false;
+        }
         let mut depth = 0_usize;
         // `|a, b .. c|` and `<...>` delimiters do not nest visibly in the token
         // stream, so commas after one are not treated as terminators.
@@ -428,7 +435,9 @@ impl<'a> Parser<'a> {
     fn is_implicit_mul_start(&self) -> bool {
         match self.peek() {
             Some(Tok::Num(_) | Tok::Op('(')) => true,
-            Some(Tok::Ident(name)) => !matches!(*name, "in" | "xor"),
+            // `in` is the inch here: the `in` of `for i in …` and `sum(…, i in …)`
+            // is consumed right after its variable, never after an operand.
+            Some(Tok::Ident(name)) => *name != "xor",
             _ => false,
         }
     }

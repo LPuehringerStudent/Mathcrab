@@ -386,7 +386,7 @@ pub const CONSTANTS_PALETTE: &[ConstantPaletteItem] = &[
     },
     ConstantPaletteItem {
         symbol: "g",
-        label: "Gravity",
+        label: "Standard gravity",
     },
     ConstantPaletteItem {
         symbol: "c",
@@ -401,24 +401,56 @@ pub const CONSTANTS_PALETTE: &[ConstantPaletteItem] = &[
         label: "Imaginary unit",
     },
     ConstantPaletteItem {
-        symbol: "G",
-        label: "Gravitational constant",
-    },
-    ConstantPaletteItem {
         symbol: "h",
-        label: "Planck constant",
+        label: "Planck",
     },
     ConstantPaletteItem {
         symbol: "k",
-        label: "Boltzmann constant",
+        label: "Boltzmann",
     },
     ConstantPaletteItem {
-        symbol: "N",
-        label: "Avogadro constant",
+        symbol: "N_A",
+        label: "Avogadro",
     },
     ConstantPaletteItem {
-        symbol: "R",
+        symbol: "ℏ",
+        label: "Reduced Planck",
+    },
+    ConstantPaletteItem {
+        symbol: "e_c",
+        label: "Elementary charge",
+    },
+    ConstantPaletteItem {
+        symbol: "m_u",
+        label: "Atomic mass unit",
+    },
+    ConstantPaletteItem {
+        symbol: "μ_0",
+        label: "Permeability",
+    },
+    ConstantPaletteItem {
+        symbol: "ε_0",
+        label: "Permittivity",
+    },
+    ConstantPaletteItem {
+        symbol: "σ",
+        label: "Stefan–Boltzmann",
+    },
+    ConstantPaletteItem {
+        symbol: "R_∞",
+        label: "Rydberg",
+    },
+    ConstantPaletteItem {
+        symbol: "Φ_0",
+        label: "Flux quantum",
+    },
+    ConstantPaletteItem {
+        symbol: "R_gas",
         label: "Gas constant",
+    },
+    ConstantPaletteItem {
+        symbol: "α",
+        label: "Fine structure",
     },
 ];
 
@@ -671,56 +703,96 @@ pub struct GreekSymbolItem {
 /// Engineering discipline grouping for [`UNIT_PALETTE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnitCategory {
-    /// Distance and spatial length units.
+    /// Length units.
     Length,
+    /// Area units.
+    Area,
+    /// Volume units.
+    Volume,
     /// Mass units.
     Mass,
-    /// Time duration units.
+    /// Time units.
     Time,
-    /// Mechanical force units.
+    /// Speed, frequency and rotation units.
+    Speed,
+    /// Force units.
     Force,
-    /// Work and thermal energy units.
-    Energy,
-    /// Rate of energy transfer (power) units.
-    Power,
-    /// Pressure and mechanical stress units.
+    /// Pressure and stress units.
     Pressure,
-    /// Absolute and relative temperature units.
+    /// Distributed line load and stiffness units.
+    ForcePerLength,
+    /// Force per volume (specific weight) units.
+    UnitWeight,
+    /// Moment and torque units.
+    Torque,
+    /// Energy units.
+    Energy,
+    /// Power units.
+    Power,
+    /// Temperature units.
     Temperature,
-    /// Electrical and frequency units.
+    /// Volumetric flow rate units.
+    FlowRate,
+    /// Dynamic and kinematic viscosity units.
+    Viscosity,
+    /// Electrical units.
     Electrical,
-    /// Plane angle units.
+    /// Magnetic field units.
+    Magnetic,
+    /// Plane and solid angle units.
     Angle,
+    /// Amount, light, radiation, currency and natural-constant units.
+    Other,
 }
 
 impl UnitCategory {
-    /// All unit categories in palette display order.
+    /// All unit categories, in the order of the Units menu.
     pub const ALL: &'static [Self] = &[
         Self::Length,
+        Self::Area,
+        Self::Volume,
         Self::Mass,
         Self::Time,
+        Self::Speed,
         Self::Force,
+        Self::Pressure,
+        Self::ForcePerLength,
+        Self::UnitWeight,
+        Self::Torque,
         Self::Energy,
         Self::Power,
-        Self::Pressure,
         Self::Temperature,
+        Self::FlowRate,
+        Self::Viscosity,
         Self::Electrical,
+        Self::Magnetic,
         Self::Angle,
+        Self::Other,
     ];
 
     /// Human-readable category heading.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Length => "Length",
+            Self::Area => "Area",
+            Self::Volume => "Volume",
             Self::Mass => "Mass",
             Self::Time => "Time",
+            Self::Speed => "Speed and Rotation",
             Self::Force => "Force",
+            Self::Pressure => "Pressure",
+            Self::ForcePerLength => "Force per Length",
+            Self::UnitWeight => "Unit Weight",
+            Self::Torque => "Torque",
             Self::Energy => "Energy",
             Self::Power => "Power",
-            Self::Pressure => "Pressure",
             Self::Temperature => "Temperature",
+            Self::FlowRate => "Volume Flow",
+            Self::Viscosity => "Viscosity",
             Self::Electrical => "Electrical",
+            Self::Magnetic => "Magnetic",
             Self::Angle => "Angle",
+            Self::Other => "Other",
         }
     }
 }
@@ -1339,241 +1411,219 @@ pub const GREEK_PALETTE: &[GreekSymbolItem] = &[
     },
 ];
 
+const fn unit(
+    symbol: &'static str,
+    label: &'static str,
+    category: UnitCategory,
+) -> UnitPaletteItem {
+    UnitPaletteItem {
+        symbol,
+        label,
+        category,
+    }
+}
+
 /// Engineering unit catalog grouped by [`UnitCategory`].
 ///
 /// Every symbol in this table is guaranteed to resolve via
 /// [`mathcrab_core::lookup_unit_info`].
 pub const UNIT_PALETTE: &[UnitPaletteItem] = &[
     // Length
-    UnitPaletteItem {
-        symbol: "m",
-        label: "metre",
-        category: UnitCategory::Length,
-    },
-    UnitPaletteItem {
-        symbol: "cm",
-        label: "centimetre",
-        category: UnitCategory::Length,
-    },
-    UnitPaletteItem {
-        symbol: "mm",
-        label: "millimetre",
-        category: UnitCategory::Length,
-    },
-    UnitPaletteItem {
-        symbol: "km",
-        label: "kilometre",
-        category: UnitCategory::Length,
-    },
-    UnitPaletteItem {
-        symbol: "in",
-        label: "inch",
-        category: UnitCategory::Length,
-    },
-    UnitPaletteItem {
-        symbol: "ft",
-        label: "foot",
-        category: UnitCategory::Length,
-    },
-    UnitPaletteItem {
-        symbol: "yd",
-        label: "yard",
-        category: UnitCategory::Length,
-    },
-    UnitPaletteItem {
-        symbol: "mi",
-        label: "mile",
-        category: UnitCategory::Length,
-    },
+    unit("m", "metre", UnitCategory::Length),
+    unit("cm", "centimetre", UnitCategory::Length),
+    unit("mm", "millimetre", UnitCategory::Length),
+    unit("μm", "micrometre", UnitCategory::Length),
+    unit("nm", "nanometre", UnitCategory::Length),
+    unit("km", "kilometre", UnitCategory::Length),
+    unit("in", "inch", UnitCategory::Length),
+    unit("ft", "foot", UnitCategory::Length),
+    unit("yd", "yard", UnitCategory::Length),
+    unit("mi", "mile", UnitCategory::Length),
+    unit("nmi", "nautical mile", UnitCategory::Length),
+    unit("mil", "mil", UnitCategory::Length),
+    unit("Angstrom", "angstrom", UnitCategory::Length),
+    unit("furlong", "furlong", UnitCategory::Length),
+    unit("cubit", "cubit", UnitCategory::Length),
+    unit("Smoot", "smoot", UnitCategory::Length),
+    unit("FIF", "feet and inches", UnitCategory::Length),
+    // Area
+    unit("hectare", "hectare", UnitCategory::Area),
+    unit("acre", "acre", UnitCategory::Area),
+    unit("barn", "barn", UnitCategory::Area),
+    // Volume
+    unit("L", "litre", UnitCategory::Volume),
+    unit("mL", "millilitre", UnitCategory::Volume),
+    unit("gal", "gallon", UnitCategory::Volume),
+    unit("galUK", "UK gallon", UnitCategory::Volume),
+    unit("fl_oz", "fluid ounce", UnitCategory::Volume),
+    unit("acre·ft", "acre foot", UnitCategory::Volume),
     // Mass
-    UnitPaletteItem {
-        symbol: "kg",
-        label: "kilogram",
-        category: UnitCategory::Mass,
-    },
-    UnitPaletteItem {
-        symbol: "g",
-        label: "gram",
-        category: UnitCategory::Mass,
-    },
-    UnitPaletteItem {
-        symbol: "mg",
-        label: "milligram",
-        category: UnitCategory::Mass,
-    },
-    UnitPaletteItem {
-        symbol: "lb",
-        label: "pound mass",
-        category: UnitCategory::Mass,
-    },
-    UnitPaletteItem {
-        symbol: "oz",
-        label: "ounce",
-        category: UnitCategory::Mass,
-    },
+    unit("kg", "kilogram", UnitCategory::Mass),
+    unit("gm", "gram", UnitCategory::Mass),
+    unit("mg", "milligram", UnitCategory::Mass),
+    unit("tonne", "tonne", UnitCategory::Mass),
+    unit("lb", "pound", UnitCategory::Mass),
+    unit("oz", "ounce", UnitCategory::Mass),
+    unit("slug", "slug", UnitCategory::Mass),
+    unit("ton", "short ton", UnitCategory::Mass),
     // Time
-    UnitPaletteItem {
-        symbol: "s",
-        label: "second",
-        category: UnitCategory::Time,
-    },
-    UnitPaletteItem {
-        symbol: "ms",
-        label: "millisecond",
-        category: UnitCategory::Time,
-    },
-    UnitPaletteItem {
-        symbol: "min",
-        label: "minute",
-        category: UnitCategory::Time,
-    },
-    UnitPaletteItem {
-        symbol: "hr",
-        label: "hour",
-        category: UnitCategory::Time,
-    },
+    unit("s", "second", UnitCategory::Time),
+    unit("ms", "millisecond", UnitCategory::Time),
+    unit("μs", "microsecond", UnitCategory::Time),
+    unit("ns", "nanosecond", UnitCategory::Time),
+    unit("min", "minute", UnitCategory::Time),
+    unit("hr", "hour", UnitCategory::Time),
+    unit("day", "day", UnitCategory::Time),
+    unit("fortnight", "fortnight", UnitCategory::Time),
+    unit("yr", "year", UnitCategory::Time),
+    unit("hhmmss", "hours, minutes, seconds", UnitCategory::Time),
+    // Speed and Rotation
+    unit("kph", "kilometre per hour", UnitCategory::Speed),
+    unit("mph", "mile per hour", UnitCategory::Speed),
+    unit("knot", "knot", UnitCategory::Speed),
+    unit("Hz", "hertz", UnitCategory::Speed),
+    unit("kHz", "kilohertz", UnitCategory::Speed),
+    unit("MHz", "megahertz", UnitCategory::Speed),
+    unit("GHz", "gigahertz", UnitCategory::Speed),
+    unit("Hza", "angular hertz", UnitCategory::Speed),
+    unit("rpm", "revolutions per minute", UnitCategory::Speed),
     // Force
-    UnitPaletteItem {
-        symbol: "N",
-        label: "newton",
-        category: UnitCategory::Force,
-    },
-    UnitPaletteItem {
-        symbol: "kN",
-        label: "kilonewton",
-        category: UnitCategory::Force,
-    },
-    UnitPaletteItem {
-        symbol: "lbf",
-        label: "pound-force",
-        category: UnitCategory::Force,
-    },
-    // Energy
-    UnitPaletteItem {
-        symbol: "J",
-        label: "joule",
-        category: UnitCategory::Energy,
-    },
-    UnitPaletteItem {
-        symbol: "kJ",
-        label: "kilojoule",
-        category: UnitCategory::Energy,
-    },
-    UnitPaletteItem {
-        symbol: "MJ",
-        label: "megajoule",
-        category: UnitCategory::Energy,
-    },
-    UnitPaletteItem {
-        symbol: "BTU",
-        label: "British thermal unit",
-        category: UnitCategory::Energy,
-    },
-    // Power
-    UnitPaletteItem {
-        symbol: "W",
-        label: "watt",
-        category: UnitCategory::Power,
-    },
-    UnitPaletteItem {
-        symbol: "kW",
-        label: "kilowatt",
-        category: UnitCategory::Power,
-    },
-    UnitPaletteItem {
-        symbol: "MW",
-        label: "megawatt",
-        category: UnitCategory::Power,
-    },
-    UnitPaletteItem {
-        symbol: "hp",
-        label: "horsepower",
-        category: UnitCategory::Power,
-    },
+    unit("N", "newton", UnitCategory::Force),
+    unit("kN", "kilonewton", UnitCategory::Force),
+    unit("MN", "meganewton", UnitCategory::Force),
+    unit("lbf", "pound-force", UnitCategory::Force),
+    unit("kip", "kip", UnitCategory::Force),
+    unit("ozf", "ounce-force", UnitCategory::Force),
+    unit("tonf", "short ton-force", UnitCategory::Force),
+    unit("kgf", "kilogram-force", UnitCategory::Force),
+    unit("tonnef", "metric tonne-force", UnitCategory::Force),
+    unit("dyne", "dyne", UnitCategory::Force),
     // Pressure
-    UnitPaletteItem {
-        symbol: "Pa",
-        label: "pascal",
-        category: UnitCategory::Pressure,
-    },
-    UnitPaletteItem {
-        symbol: "kPa",
-        label: "kilopascal",
-        category: UnitCategory::Pressure,
-    },
-    UnitPaletteItem {
-        symbol: "MPa",
-        label: "megapascal",
-        category: UnitCategory::Pressure,
-    },
-    UnitPaletteItem {
-        symbol: "bar",
-        label: "bar",
-        category: UnitCategory::Pressure,
-    },
-    UnitPaletteItem {
-        symbol: "psi",
-        label: "pound per square inch",
-        category: UnitCategory::Pressure,
-    },
+    unit("Pa", "pascal", UnitCategory::Pressure),
+    unit("kPa", "kilopascal", UnitCategory::Pressure),
+    unit("MPa", "megapascal", UnitCategory::Pressure),
+    unit("GPa", "gigapascal", UnitCategory::Pressure),
+    unit("bar", "bar", UnitCategory::Pressure),
+    unit("atm", "standard atmosphere", UnitCategory::Pressure),
+    unit("torr", "torr", UnitCategory::Pressure),
+    unit("in_Hg", "inch of mercury", UnitCategory::Pressure),
+    unit("psi", "pound per square inch", UnitCategory::Pressure),
+    unit("psf", "pound per square foot", UnitCategory::Pressure),
+    unit("ksi", "kip per square inch", UnitCategory::Pressure),
+    unit("ksf", "kip per square foot", UnitCategory::Pressure),
+    // Force per Length
+    unit("plf", "pound per linear foot", UnitCategory::ForcePerLength),
+    unit("klf", "kip per linear foot", UnitCategory::ForcePerLength),
+    unit("kpi", "kip per linear inch", UnitCategory::ForcePerLength),
+    // Unit Weight
+    unit("pcf", "pound per cubic foot", UnitCategory::UnitWeight),
+    unit("pci", "pound per cubic inch", UnitCategory::UnitWeight),
+    // Torque
+    unit("N·m", "newton metre", UnitCategory::Torque),
+    unit("kN·m", "kilonewton metre", UnitCategory::Torque),
+    unit("ft·lbf", "foot pound-force", UnitCategory::Torque),
+    unit("ft·kip", "foot kip", UnitCategory::Torque),
+    unit("in·lbf", "inch pound-force", UnitCategory::Torque),
+    unit("in·kip", "inch kip", UnitCategory::Torque),
+    unit("in·ozf", "inch ounce-force", UnitCategory::Torque),
+    // Energy
+    unit("J", "joule", UnitCategory::Energy),
+    unit("kJ", "kilojoule", UnitCategory::Energy),
+    unit("MJ", "megajoule", UnitCategory::Energy),
+    unit("kW·hr", "kilowatt hour", UnitCategory::Energy),
+    unit("erg", "erg", UnitCategory::Energy),
+    unit("cal", "calorie", UnitCategory::Energy),
+    unit("kcal", "kilocalorie", UnitCategory::Energy),
+    unit("cal15", "calorie (15 °C)", UnitCategory::Energy),
+    unit("cal20", "calorie (20 °C)", UnitCategory::Energy),
+    unit("dcal", "dietary calorie", UnitCategory::Energy),
+    unit("mcal", "calorie (mean)", UnitCategory::Energy),
+    unit("tcal", "calorie (thermochemical)", UnitCategory::Energy),
+    unit("BTU", "British thermal unit", UnitCategory::Energy),
+    unit("Btu", "British thermal unit", UnitCategory::Energy),
+    unit(
+        "BTU15",
+        "British thermal unit (15 °C)",
+        UnitCategory::Energy,
+    ),
+    unit(
+        "CBTU",
+        "British thermal unit (Canadian)",
+        UnitCategory::Energy,
+    ),
+    unit("IBTU", "British thermal unit (ISO)", UnitCategory::Energy),
+    unit("mBTU", "British thermal unit (mean)", UnitCategory::Energy),
+    unit(
+        "tBTU",
+        "British thermal unit (thermochemical)",
+        UnitCategory::Energy,
+    ),
+    // Power
+    unit("W", "watt", UnitCategory::Power),
+    unit("kW", "kilowatt", UnitCategory::Power),
+    unit("MW", "megawatt", UnitCategory::Power),
+    unit("hp", "horsepower", UnitCategory::Power),
+    unit("bhp", "boiler horsepower", UnitCategory::Power),
+    unit("ehp", "electric horsepower", UnitCategory::Power),
+    unit("hhp", "water horsepower", UnitCategory::Power),
+    unit("hpUK", "UK horsepower", UnitCategory::Power),
+    unit("mhp", "metric horsepower", UnitCategory::Power),
     // Temperature
-    UnitPaletteItem {
-        symbol: "°C",
-        label: "degree Celsius",
-        category: UnitCategory::Temperature,
-    },
-    UnitPaletteItem {
-        symbol: "°F",
-        label: "degree Fahrenheit",
-        category: UnitCategory::Temperature,
-    },
-    UnitPaletteItem {
-        symbol: "K",
-        label: "kelvin",
-        category: UnitCategory::Temperature,
-    },
+    unit("°C", "degree Celsius", UnitCategory::Temperature),
+    unit("°F", "degree Fahrenheit", UnitCategory::Temperature),
+    unit("K", "kelvin", UnitCategory::Temperature),
+    unit("°R", "degree Rankine", UnitCategory::Temperature),
+    // Volume Flow
+    unit("gpm", "gallon per minute", UnitCategory::FlowRate),
+    unit("cfm", "cubic foot per minute", UnitCategory::FlowRate),
+    unit("mgd", "million gallons per day", UnitCategory::FlowRate),
+    // Viscosity
+    unit("poise", "poise", UnitCategory::Viscosity),
+    unit("stokes", "stokes", UnitCategory::Viscosity),
     // Electrical
-    UnitPaletteItem {
-        symbol: "V",
-        label: "volt",
-        category: UnitCategory::Electrical,
-    },
-    UnitPaletteItem {
-        symbol: "A",
-        label: "ampere",
-        category: UnitCategory::Electrical,
-    },
-    UnitPaletteItem {
-        symbol: "Ω",
-        label: "ohm",
-        category: UnitCategory::Electrical,
-    },
-    UnitPaletteItem {
-        symbol: "Hz",
-        label: "hertz",
-        category: UnitCategory::Electrical,
-    },
-    UnitPaletteItem {
-        symbol: "F",
-        label: "farad",
-        category: UnitCategory::Electrical,
-    },
-    UnitPaletteItem {
-        symbol: "H",
-        label: "henry",
-        category: UnitCategory::Electrical,
-    },
+    unit("A", "ampere", UnitCategory::Electrical),
+    unit("mA", "milliampere", UnitCategory::Electrical),
+    unit("V", "volt", UnitCategory::Electrical),
+    unit("mV", "millivolt", UnitCategory::Electrical),
+    unit("kV", "kilovolt", UnitCategory::Electrical),
+    unit("Ω", "ohm", UnitCategory::Electrical),
+    unit("kΩ", "kiloohm", UnitCategory::Electrical),
+    unit("MΩ", "megaohm", UnitCategory::Electrical),
+    unit("S", "siemens", UnitCategory::Electrical),
+    unit("C", "coulomb", UnitCategory::Electrical),
+    unit("F", "farad", UnitCategory::Electrical),
+    unit("μF", "microfarad", UnitCategory::Electrical),
+    unit("nF", "nanofarad", UnitCategory::Electrical),
+    unit("pF", "picofarad", UnitCategory::Electrical),
+    unit("H", "henry", UnitCategory::Electrical),
+    unit("mH", "millihenry", UnitCategory::Electrical),
+    // Magnetic
+    unit("T", "tesla", UnitCategory::Magnetic),
+    unit("Wb", "weber", UnitCategory::Magnetic),
+    unit("G", "gauss", UnitCategory::Magnetic),
+    unit("Oe", "oersted", UnitCategory::Magnetic),
     // Angle
-    UnitPaletteItem {
-        symbol: "rad",
-        label: "radian",
-        category: UnitCategory::Angle,
-    },
-    UnitPaletteItem {
-        symbol: "deg",
-        label: "degree",
-        category: UnitCategory::Angle,
-    },
+    unit("rad", "radian", UnitCategory::Angle),
+    unit("deg", "degree", UnitCategory::Angle),
+    unit("arcmin", "minute of arc", UnitCategory::Angle),
+    unit("arcsec", "second of arc", UnitCategory::Angle),
+    unit("rev", "revolution", UnitCategory::Angle),
+    unit("sr", "steradian", UnitCategory::Angle),
+    unit("DMS", "degrees, minutes, seconds", UnitCategory::Angle),
+    // Other
+    unit("mol", "mole", UnitCategory::Other),
+    unit("katal", "katal", UnitCategory::Other),
+    unit("cd", "candela", UnitCategory::Other),
+    unit("lm", "lumen", UnitCategory::Other),
+    unit("lx", "lux", UnitCategory::Other),
+    unit("Bq", "becquerel", UnitCategory::Other),
+    unit("Gy", "gray", UnitCategory::Other),
+    unit("Sv", "sievert", UnitCategory::Other),
+    unit("¤", "base currency", UnitCategory::Other),
+    unit("a₀", "Bohr radius", UnitCategory::Other),
+    unit("c", "speed of light", UnitCategory::Other),
+    unit("ε₀", "vacuum permittivity", UnitCategory::Other),
+    unit("μ₀", "vacuum permeability", UnitCategory::Other),
 ];
 
 /// Return an iterator over all units in [`UNIT_PALETTE`] belonging to `category`.
@@ -1675,7 +1725,9 @@ mod tests {
                 item.symbol
             );
             assert!(
-                lookup_unit_info(item.symbol).is_some(),
+                item.symbol
+                    .split('·')
+                    .all(|part| lookup_unit_info(part).is_some()),
                 "unit symbol '{}' ({}) failed to resolve in mathcrab_core::lookup_unit_info",
                 item.symbol,
                 item.label
@@ -1691,6 +1743,114 @@ mod tests {
                 category
             );
         }
+    }
+
+    #[test]
+    fn units_menu_offers_every_catalogue_unit_added_for_issue_212() {
+        for symbol in [
+            "DMS",
+            "barn",
+            "katal",
+            "BTU15",
+            "cal15",
+            "cal20",
+            "CBTU",
+            "dcal",
+            "Btu",
+            "IBTU",
+            "mBTU",
+            "mcal",
+            "tBTU",
+            "tcal",
+            "gpm",
+            "cfm",
+            "mgd",
+            "dyne",
+            "kgf",
+            "tonnef",
+            "kip",
+            "ozf",
+            "tonf",
+            "pcf",
+            "pci",
+            "klf",
+            "kpi",
+            "plf",
+            "Hza",
+            "Angstrom",
+            "a₀",
+            "cubit",
+            "FIF",
+            "furlong",
+            "in",
+            "Smoot",
+            "Oe",
+            "G",
+            "gm",
+            "¤",
+            "μ₀",
+            "ε₀",
+            "bhp",
+            "ehp",
+            "mhp",
+            "hpUK",
+            "hhp",
+            "in_Hg",
+            "ksf",
+            "fortnight",
+            "hhmmss",
+            "ft·kip",
+            "in·kip",
+            "in·lbf",
+            "in·ozf",
+            "c",
+            "poise",
+            "stokes",
+        ] {
+            assert!(
+                UNIT_PALETTE.iter().any(|item| item.symbol == symbol),
+                "{symbol} is missing from the Units menu"
+            );
+        }
+    }
+
+    #[test]
+    fn units_menu_symbols_can_be_typed_behind_a_number() {
+        use crate::struct_editor::{MathEditAction, StructEditor};
+
+        for item in UNIT_PALETTE {
+            let mut editor = StructEditor::new_empty();
+            for ch in format!("2*{}", item.symbol).chars() {
+                editor.apply(MathEditAction::InsertChar(ch));
+            }
+            let source = editor.to_canonical_source();
+            let expected = mathcrab_parser::parse_statement(&format!("2*{}", item.symbol));
+            assert_eq!(
+                mathcrab_parser::parse_statement(&source),
+                expected,
+                "{} became {source:?}",
+                item.symbol
+            );
+        }
+    }
+
+    #[test]
+    fn constants_menu_lists_every_physical_constant() {
+        for constant in mathcrab_core::physical_constants() {
+            assert!(
+                CONSTANTS_PALETTE
+                    .iter()
+                    .any(|item| item.symbol == constant.symbol),
+                "{} is missing from the Constants menu",
+                constant.symbol
+            );
+        }
+        // `G` is the gauss and `N` the newton, not natural constants.
+        assert!(
+            !CONSTANTS_PALETTE
+                .iter()
+                .any(|item| matches!(item.symbol, "G" | "N"))
+        );
     }
 
     #[test]

@@ -42,6 +42,8 @@
   `scale`, `prefixable`. `dim` equals `dimension`; `factor` is the linear
   conversion factor per SI base unit (scale only for affine units).
 - `lookup_unit_info(symbol)`, `lookup_unit(symbol)`, `unit_symbols()`.
+- `lookup_constant(symbol)`, `physical_constants()` and
+  `dotted_constant_name(name)`; see [Physical constants](#physical-constants).
 
 ## Prefix and symbol rules
 
@@ -65,7 +67,7 @@
 
 The catalogue must include at least these canonical symbols (case-sensitive):
 
-- SI base: `m`, `kg`, `g` (1e-3 kg, prefixable), `s`, `A`, `K`, `mol`, `cd`.
+- SI base: `m`, `kg`, `gm` (1e-3 kg; prefixed as `mg`, `µg`), `s`, `A`, `K`, `mol`, `cd`.
 - SI derived: `Hz`, `N`, `Pa`, `J`, `W`, `C`, `V`, `F`, `Ω`, `ohm`, `S`, `Wb`,
   `T`, `H`, `lm`, `lx`, `Bq`, `Gy`, `Sv`, `kat`.
 - Accepted metric: `L`/`l` (0.001 m³), `bar` (1e5 Pa), `min` (60 s),
@@ -76,6 +78,23 @@ The catalogue must include at least these canonical symbols (case-sensitive):
   `slug`, `ton` (short), `tonne`, `lbf`, `psi`, `psf`, `BTU`, `hp`, `gal`,
   `fl_oz`.
 - CGS: `dyn`, `erg`, `Gal`, `Ba`, `P`, `St`.
+- Mathcad catalogue names without metric prefixes (#212):
+  - length and area `Angstrom`, `a₀`, `cubit`, `furlong`, `Smoot`, `barn`;
+    mass, time and rate `gm`, `fortnight`, `Hza` (2π/s), `katal`;
+  - force `dyne`, `kgf`, `tonnef`, `kip`, `ozf`, `tonf`; force per length `plf`,
+    `klf`, `kpi`; force per volume `pcf`, `pci` (pound-force, as in Mathcad);
+    pressure `ksf`, `in_Hg`;
+  - energy `Btu`, `BTU15`, `CBTU`, `IBTU`, `mBTU`, `tBTU`, `cal15`, `cal20`,
+    `dcal` (4185.5 J), `mcal` (mean, not milli), `tcal`; torque `ft·kip`,
+    `in·kip`, `in·lbf`, `in·ozf`; power `bhp` (boiler), `ehp`, `hhp`, `hpUK`,
+    `mhp`;
+  - flow `gpm`, `cfm`, `mgd`; viscosity `poise`, `stokes`; `G` (gauss), `Oe`,
+    `c`, `μ₀`, `ε₀`.
+- `DMS`, `FIF` and `hhmmss` scale a number by their leading field (degree, foot,
+  hour), so they work as linear units. Their string and vector forms and the
+  formatted display belong to #213.
+- `¤` (base currency) is a dimensionless count of 1: `Dimension` has no money
+  exponent, unlike Mathcad, so mixing `¤` with plain numbers is not an error.
 - Temperature: `K` (linear), `degR`/`°R`/`R` (5/9 K linear), Mathcad explicit
   interval symbols `Δ°C`/`Δ℃` (1 K linear) and `Δ°F`/`Δ℉` (5/9 K linear), and
   affine point metadata for `degC`/`°C`/`℃` and `degF`/`°F`/`℉`.
@@ -99,6 +118,18 @@ Key dimension/value checks:
 | `deg` | π/180, dimensionless |
 | `degR` | 5/9 K, linear temperature |
 | `dyn` | 1e-5 N dimension |
+
+## Physical constants
+
+`lookup_constant` covers `c`, `ℏ`, `e_c`, `μ_0`, `ε_0`, `m_u`, `N_A`, `σ`, `R_∞`
+and `Φ_0` with the values of the Mathcad Prime 12 reference (CODATA 2022 where a
+constant is measured).
+
+- Constants evaluate to their SI value and are never used as a display unit.
+  `c`, `μ₀` and `ε₀` are also units, so they can be named as a conversion target.
+- A `_` marks the literal subscript. `dotted_constant_name` maps Mathcad's dotted
+  spelling to it (`N.A` → `N_A`, `R.∞` → `R_∞`, `a.0` → `a_0`); `μ₀`, `ε₀` and
+  `Φ₀` are accepted as well, with either micro/mu character.
 
 ## Affine temperature metadata
 
