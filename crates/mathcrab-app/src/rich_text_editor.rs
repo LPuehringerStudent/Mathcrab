@@ -2933,7 +2933,10 @@ impl RichTextEditor {
                         MathEditStmt::Bare(MathEditNode::Placeholder)
                     )
             });
-            if can_replace && let Ok(parsed) = StructEditor::from_source(text) {
+            if can_replace
+                && let Ok(parsed) =
+                    StructEditor::from_source(&crate::struct_editor::raised_digits_as_powers(text))
+            {
                 let (id, new_statement) = {
                     let Some(edit) = self.embedded_edit.as_mut() else {
                         return false;

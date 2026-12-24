@@ -129,7 +129,7 @@ use crate::session::{
 use crate::startup::StartupOptions;
 use crate::struct_editor::{
     EditCursor, MathEditAction, MathEditNode, MathEditOutcome, MathEditStmt, PathStep,
-    ProgramStatementKind, SlotMap, StructEditor,
+    ProgramStatementKind, SlotMap, StructEditor, raised_digit, raised_digits_as_powers,
 };
 use crate::symbolic_bridge::{
     SYMBOLIC_KEYWORDS, SYMBOLIC_MODIFIERS, SYMBOLIC_SETTINGS, is_known_symbolic_name,
@@ -3514,7 +3514,8 @@ impl MathcrabApp {
                     return MathEditOutcome::Changed;
                 }
                 MathEditAction::InsertChar(ch)
-                    if !matches!(ch, ' ' | '/' | '^' | '\\' | '(' | '|' | '[') =>
+                    if !matches!(ch, ' ' | '/' | '^' | '\\' | '(' | '|' | '[')
+                        && raised_digit(ch).is_none() =>
                 {
                     self.struct_select_all = false;
                     if let Some((_, se)) = &mut self.struct_editor {
@@ -3734,6 +3735,12 @@ impl MathcrabApp {
         if text.is_empty() || self.paste_trace_list(text) {
             return;
         }
+        let in_string = self
+            .struct_editor
+            .as_ref()
+            .is_some_and(|(_, se)| se.cursor_in_string());
+        let powers = raised_digits_as_powers(text);
+        let text = if in_string { text } else { &*powers };
         let replace_all = self.struct_select_all
             || self.struct_editor.as_ref().is_some_and(|(_, se)| {
                 // A selected side of a definition is only one operand.

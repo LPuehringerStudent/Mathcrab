@@ -4,6 +4,7 @@
 //! Otherwise [`ControlDraft::apply`] names the field to correct and says what
 //! is wrong with it.
 
+use crate::struct_editor::raised_digits_as_powers;
 use mathcrab_core::{is_reserved_name, is_valid_identifier};
 use mathcrab_document::{
     ChoiceColumn, ChoiceRow, ChoiceStyle, ControlKind, ControlRegion, MAX_CONTROL_COLUMNS,
@@ -130,7 +131,7 @@ fn unit(text: &str, field: DraftField) -> Result<Option<String>, (DraftField, St
     if text.is_empty() {
         return Ok(None);
     }
-    match validate_control_unit_symbol(text) {
+    match validate_control_unit_symbol(&raised_digits_as_powers(text)) {
         Ok(unit) => Ok(Some(unit)),
         Err(_) => Err((
             field,
