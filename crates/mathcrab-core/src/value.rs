@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use mathcrab_units::{
     Dimension, Quantity, UnitError, UnitScale, canonical_si_unit_for_dimension, is_affine_symbol,
-    lookup_unit_scale,
+    lookup_unit_text,
 };
 
 use crate::ast::Expr;
@@ -93,7 +93,7 @@ impl QuantityValue {
             ));
         }
         if let Some(symbol) = &display {
-            let (scale, unit_dim) = lookup_unit_scale(symbol)
+            let (scale, unit_dim) = lookup_unit_text(symbol)
                 .ok_or_else(|| ValueError::Unit(UnitError::UnknownUnit(symbol.clone())))?;
             if unit_dim != dim {
                 return Err(ValueError::DimensionMismatch);
@@ -252,7 +252,7 @@ impl RangeValue {
             ));
         }
         if let Some(symbol) = &display {
-            let (scale, unit_dim) = lookup_unit_scale(symbol)
+            let (scale, unit_dim) = lookup_unit_text(symbol)
                 .ok_or_else(|| ValueError::Unit(UnitError::UnknownUnit(symbol.clone())))?;
             if unit_dim != dim {
                 return Err(ValueError::DimensionMismatch);
@@ -737,7 +737,7 @@ pub fn format_value_in_unit(
             value => format_value(&value, opts),
         });
     }
-    let (scale, unit_dim) = lookup_unit_scale(unit_symbol)
+    let (scale, unit_dim) = lookup_unit_text(unit_symbol)
         .ok_or_else(|| ValueError::Unit(UnitError::UnknownUnit(unit_symbol.to_string())))?;
     let mut fmt_opts = *opts;
     fmt_opts.use_display_unit = true;
@@ -903,7 +903,7 @@ fn format_quantity(quantity: &QuantityValue, opts: &FormatOptions) -> String {
 
     if opts.use_display_unit {
         if let Some(symbol) = &quantity.display {
-            if let Some((scale, _)) = lookup_unit_scale(symbol) {
+            if let Some((scale, _)) = lookup_unit_text(symbol) {
                 if let Some(converted) = convert_number_to_scale(number, scale) {
                     number = converted;
                     if opts.show_units {
@@ -968,7 +968,7 @@ fn format_range(range: &RangeValue, opts: &FormatOptions) -> String {
 
     if opts.use_display_unit
         && let Some(symbol) = &range.display
-        && let Some((scale, _)) = lookup_unit_scale(symbol)
+        && let Some((scale, _)) = lookup_unit_text(symbol)
         && let Some(converted_start) = convert_number_to_scale(Number::Real(start), scale)
         && let Some(converted_next) = convert_number_to_scale(Number::Real(next_raw), scale)
         && let Some(converted_end) = convert_number_to_scale(Number::Real(end), scale)

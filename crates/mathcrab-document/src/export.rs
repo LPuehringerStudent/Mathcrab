@@ -1076,7 +1076,14 @@ fn render_region_html_at(
                 style_attr
             );
             out.push_str(&mathml_statement(statement));
-            append_html_statement_results(statement, region.id, evaluation, options, out);
+            append_html_statement_results(
+                statement,
+                region.display_unit.as_deref(),
+                region.id,
+                evaluation,
+                options,
+                out,
+            );
             out.push_str("</div>\n");
         }
         RegionKind::Text(text) => {
@@ -1232,6 +1239,7 @@ fn needs_result_arrow(statement: &Statement) -> bool {
 /// Append the symbolic and then the numeric result of a statement.
 fn append_html_statement_results(
     statement: &Statement,
+    unit: Option<&str>,
     id: u64,
     evaluation: &Evaluation,
     options: &FormatOptions,
@@ -1246,16 +1254,22 @@ fn append_html_statement_results(
         && !matches!(symbolic, Some(Err(_)))
         && let Some(result) = evaluation.results.get(&id)
     {
-        append_html_result(statement, result, options, out);
+        append_html_result(statement, unit, result, options, out);
     }
 }
 
-/// Value text in the unit chained behind a symbolic evaluation, if any.
-fn result_text(statement: &Statement, value: &Value, options: &FormatOptions) -> String {
+/// Value text in `unit`, or in the one chained behind a symbolic evaluation.
+fn result_text(
+    statement: &Statement,
+    unit: Option<&str>,
+    value: &Value,
+    options: &FormatOptions,
+) -> String {
     statement
         .chained_numeric()
-        .and_then(NumericEval::unit_symbol)
-        .and_then(|unit| format_value_in_unit(value, unit, options).ok())
+        .and_then(NumericEval::unit_text)
+        .or_else(|| unit.map(str::to_string))
+        .and_then(|unit| format_value_in_unit(value, &unit, options).ok())
         .unwrap_or_else(|| format_value(value, options))
 }
 
@@ -1293,6 +1307,7 @@ fn append_html_symbolic_result(
 
 fn append_html_result(
     statement: &Statement,
+    unit: Option<&str>,
     result: &Result<Value, String>,
     options: &FormatOptions,
     out: &mut String,
@@ -1302,7 +1317,7 @@ fn append_html_result(
             let _ = write!(
                 out,
                 "<span class=\"result\"> = {}</span>",
-                escape_html(&result_text(statement, value, options))
+                escape_html(&result_text(statement, unit, value, options))
             );
         }
         Err(error) => {
@@ -1371,7 +1386,7 @@ fn render_rich_text_html(
                 InlineNode::EmbeddedMath { id, statement } => {
                     out.push_str("<span class=\"inline-math\">");
                     out.push_str(&mathml_statement(statement));
-                    append_html_statement_results(statement, *id, evaluation, options, out);
+                    append_html_statement_results(statement, None, *id, evaluation, options, out);
                     out.push_str("</span>");
                 }
             }
@@ -2534,7 +2549,13 @@ fn render_region_rtf(
     }
     match &region.kind {
         RegionKind::Math(statement) => {
-            let text = statement_with_results(statement, region.id, evaluation, options);
+            let text = statement_with_results(
+                statement,
+                region.display_unit.as_deref(),
+                region.id,
+                evaluation,
+                options,
+            );
             let _ = writeln!(out, "\\pard\\plain\\f0\\fs22 {}\\par", rtf_escape(&text));
         }
         RegionKind::Text(text) => {
@@ -2818,6 +2839,7 @@ fn rtf_run(text: &str, style: &TextRunStyle, colors: &[(u8, u8, u8)]) -> String 
 /// Linear text of a statement followed by its symbolic and numeric results.
 fn statement_with_results(
     statement: &Statement,
+    unit: Option<&str>,
     id: u64,
     evaluation: &Evaluation,
     options: &FormatOptions,
@@ -2841,7 +2863,7 @@ fn statement_with_results(
     if statement.shows_value() {
         match evaluation.results.get(&id) {
             Some(Ok(value)) => {
-                let _ = write!(text, " = {}", result_text(statement, value, options));
+                let _ = write!(text, " = {}", result_text(statement, unit, value, options));
             }
             Some(Err(error)) => {
                 let _ = write!(text, " (error: {error})");

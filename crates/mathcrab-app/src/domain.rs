@@ -34,7 +34,7 @@ use crate::export::MathFontShaper;
 use crate::formatting::{
     FormattedMatrix, combine_with_result, effective_result_format, format_quantity_with_unit_text,
     format_value_in_unit_with_result_format, format_value_with_result_format,
-    formatted_result_layout, layout_equals_result, symbolic_result_expr,
+    formatted_result_layout, layout_equals_result, plain_exponents, symbolic_result_expr,
 };
 use crate::include_sheets::{self, IncludeStatus};
 use crate::math_look::MathLook;
@@ -901,6 +901,14 @@ fn math_layout(
     MathLayout { head: None, body }
 }
 
+/// The value of a result text that ends in `unit`.
+pub(crate) fn without_unit(text: &str, unit: &str) -> Option<String> {
+    let unit = plain_exponents(unit.trim());
+    text.match_indices(' ')
+        .find(|(at, _)| plain_exponents(text[*at..].trim_start()) == unit)
+        .map(|(at, _)| text[..at].trim_end().to_string())
+}
+
 /// Layout of an inline numeric result, without the unit already shown in
 /// `unit_slot`.
 pub(crate) fn display_result_layout(
@@ -918,11 +926,10 @@ pub(crate) fn display_result_layout(
     }
     let raw = outcome.sheet_text();
     let mut text = raw.strip_prefix("= ").unwrap_or(&raw).trim().to_string();
-    if let Some(unit) = unit_slot.map(str::trim).filter(|unit| !unit.is_empty()) {
-        let suffix = format!(" {unit}");
-        if let Some(stripped) = text.strip_suffix(&suffix) {
-            text = stripped.trim_end().to_string();
-        }
+    if let Some(unit) = unit_slot.map(str::trim).filter(|unit| !unit.is_empty())
+        && let Some(value) = without_unit(&text, unit)
+    {
+        text = value;
     }
     Some(formatted_result_layout(&text, style, shaper))
 }
@@ -1962,7 +1969,6 @@ fn build_region_display(
     editor: Option<&EditorSession>,
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     unit_system: UnitSystemSetting,
     disabled: &BTreeSet<u64>,
     style: &LayoutStyle,
@@ -2035,7 +2041,7 @@ fn build_region_display(
             let evaluating = effective_statement
                 .as_ref()
                 .is_some_and(Statement::shows_value);
-            let display_unit = display_units.get(&region.id).map(String::as_str);
+            let display_unit = region.display_unit.as_deref();
             let active_format = effective_region_result_format(worksheet, region.id, opts);
             let explicit_eval = editor
                 .and_then(|editor| editor.region_has_explicit_eval(region.id))
@@ -2056,7 +2062,7 @@ fn build_region_display(
                                     (outcome, result_matrix) = outcome_from_evaluation_with_format(
                                         true,
                                         evaluation,
-                                        numeric.unit_symbol(),
+                                        numeric.unit_text().as_deref(),
                                         unit_system,
                                         &active_format,
                                     );
@@ -2289,7 +2295,7 @@ fn build_region_display(
                 let unit = embedded
                     .statement
                     .chained_numeric()
-                    .and_then(NumericEval::unit_symbol);
+                    .and_then(NumericEval::unit_text);
                 let outcome = if is_disabled
                     || crate::struct_editor::statement_has_placeholders(embedded.statement)
                 {
@@ -2298,7 +2304,7 @@ fn build_region_display(
                     outcome_from_evaluation_with_format(
                         shows_result,
                         evaluations.get(&embedded.id),
-                        unit,
+                        unit.as_deref(),
                         unit_system,
                         &active_format,
                     )
@@ -2376,7 +2382,6 @@ pub fn build_worksheet_displays_with_margins(
     editor: Option<&EditorSession>,
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     margins: Margins,
 ) -> WorksheetDisplays {
     build_worksheet_displays_with_margins_and_base(
@@ -2384,7 +2389,6 @@ pub fn build_worksheet_displays_with_margins(
         editor,
         evaluations,
         opts,
-        display_units,
         margins,
         None,
     )
@@ -2398,7 +2402,6 @@ pub fn build_worksheet_displays_with_margins_and_base(
     editor: Option<&EditorSession>,
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     margins: Margins,
     base_dir: Option<&Path>,
 ) -> WorksheetDisplays {
@@ -2407,7 +2410,6 @@ pub fn build_worksheet_displays_with_margins_and_base(
         editor,
         evaluations,
         opts,
-        display_units,
         margins,
         base_dir,
         &mut DisplayCache::default(),
@@ -2422,7 +2424,6 @@ fn build_worksheet_displays_cached(
     editor: Option<&EditorSession>,
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     margins: Margins,
     base_dir: Option<&Path>,
     cache: &mut DisplayCache,
@@ -2454,7 +2455,6 @@ fn build_worksheet_displays_cached(
             editor,
             evaluations,
             opts,
-            display_units,
             unit_system,
             &disabled,
             &style,
@@ -2582,14 +2582,12 @@ pub fn build_worksheet_displays(
     editor: Option<&EditorSession>,
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
 ) -> WorksheetDisplays {
     build_worksheet_displays_with_margins(
         worksheet,
         editor,
         evaluations,
         opts,
-        display_units,
         Margins::uniform(DEFAULT_MARGIN_PT),
     )
 }
@@ -2663,8 +2661,7 @@ pub fn evaluate_worksheet(worksheet: &Worksheet) -> Vec<RegionDisplay> {
     let specs = region_specs(worksheet, None);
     let evaluations = full_recompute_with_settings(&specs, worksheet.calculation);
     let opts = default_format_options(worksheet);
-    let empty_units = HashMap::new();
-    build_worksheet_displays(worksheet, None, &evaluations, &opts, &empty_units).regions
+    build_worksheet_displays(worksheet, None, &evaluations, &opts).regions
 }
 
 /// Evaluate a worksheet using an [`EditorSession`]'s live math sources.
@@ -2680,8 +2677,7 @@ pub fn evaluate_worksheet_with_editor(
     let specs = region_specs(worksheet, Some(editor));
     let evaluations = full_recompute_with_settings(&specs, worksheet.calculation);
     let opts = default_format_options(worksheet);
-    let empty_units = HashMap::new();
-    build_worksheet_displays(worksheet, Some(editor), &evaluations, &opts, &empty_units).regions
+    build_worksheet_displays(worksheet, Some(editor), &evaluations, &opts).regions
 }
 
 /// Build full worksheet displays using a persistent incremental engine and
@@ -2692,19 +2688,11 @@ pub fn evaluate_worksheet_with_engine_config(
     editor: &EditorSession,
     engine: &mut IncrementalEngine,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     margins: Margins,
     evaluate: bool,
 ) -> WorksheetDisplays {
     evaluate_worksheet_with_engine_config_and_base(
-        worksheet,
-        editor,
-        engine,
-        opts,
-        display_units,
-        margins,
-        evaluate,
-        None,
+        worksheet, editor, engine, opts, margins, evaluate, None,
     )
 }
 
@@ -2716,7 +2704,6 @@ pub fn evaluate_worksheet_with_engine_config_and_base(
     editor: &EditorSession,
     engine: &mut IncrementalEngine,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     margins: Margins,
     evaluate: bool,
     base_dir: Option<&Path>,
@@ -2735,7 +2722,6 @@ pub fn evaluate_worksheet_with_engine_config_and_base(
         Some(editor),
         &evaluations,
         opts,
-        display_units,
         margins,
         base_dir,
         &mut engine.display,
@@ -2750,13 +2736,11 @@ pub fn evaluate_worksheet_with_engine(
     engine: &mut IncrementalEngine,
 ) -> Vec<RegionDisplay> {
     let opts = default_format_options(worksheet);
-    let empty_units = HashMap::new();
     evaluate_worksheet_with_engine_config(
         worksheet,
         editor,
         engine,
         &opts,
-        &empty_units,
         Margins::uniform(DEFAULT_MARGIN_PT),
         true,
     )
@@ -2771,14 +2755,12 @@ pub fn evaluate_worksheet_with_engine_and_options(
     editor: &EditorSession,
     engine: &mut IncrementalEngine,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
 ) -> Vec<RegionDisplay> {
     evaluate_worksheet_with_engine_config(
         worksheet,
         editor,
         engine,
         opts,
-        display_units,
         Margins::uniform(DEFAULT_MARGIN_PT),
         true,
     )
@@ -2795,8 +2777,7 @@ pub fn evaluate_worksheet_with_evaluations(
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
 ) -> Vec<RegionDisplay> {
     let opts = default_format_options(worksheet);
-    let empty_units = HashMap::new();
-    build_worksheet_displays(worksheet, editor, evaluations, &opts, &empty_units).regions
+    build_worksheet_displays(worksheet, editor, evaluations, &opts).regions
 }
 
 /// Build display data from precomputed engine evaluations with explicit
@@ -2806,9 +2787,8 @@ pub fn evaluate_worksheet_with_options(
     editor: Option<&EditorSession>,
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
 ) -> Vec<RegionDisplay> {
-    build_worksheet_displays(worksheet, editor, evaluations, opts, display_units).regions
+    build_worksheet_displays(worksheet, editor, evaluations, opts).regions
 }
 
 /// Build complete display models for a worksheet without live editor state.
@@ -2816,15 +2796,7 @@ pub fn worksheet_displays(worksheet: &Worksheet, margins: Margins) -> WorksheetD
     let specs = region_specs(worksheet, None);
     let evaluations = full_recompute_with_settings(&specs, worksheet.calculation);
     let opts = default_format_options(worksheet);
-    let empty_units = HashMap::new();
-    build_worksheet_displays_with_margins(
-        worksheet,
-        None,
-        &evaluations,
-        &opts,
-        &empty_units,
-        margins,
-    )
+    build_worksheet_displays_with_margins(worksheet, None, &evaluations, &opts, margins)
 }
 
 /// Build complete display models for a worksheet with an editor session.
@@ -2836,15 +2808,7 @@ pub fn worksheet_displays_with_editor(
     let specs = region_specs(worksheet, Some(editor));
     let evaluations = full_recompute_with_settings(&specs, worksheet.calculation);
     let opts = default_format_options(worksheet);
-    let empty_units = HashMap::new();
-    build_worksheet_displays_with_margins(
-        worksheet,
-        Some(editor),
-        &evaluations,
-        &opts,
-        &empty_units,
-        margins,
-    )
+    build_worksheet_displays_with_margins(worksheet, Some(editor), &evaluations, &opts, margins)
 }
 
 /// Build complete display models from a persistent engine, honoring automatic
@@ -2854,19 +2818,11 @@ pub fn worksheet_displays_with_engine_config(
     editor: &EditorSession,
     engine: &mut IncrementalEngine,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     margins: Margins,
     evaluate: bool,
 ) -> WorksheetDisplays {
     worksheet_displays_with_engine_config_and_base(
-        worksheet,
-        editor,
-        engine,
-        opts,
-        display_units,
-        margins,
-        evaluate,
-        None,
+        worksheet, editor, engine, opts, margins, evaluate, None,
     )
 }
 
@@ -2878,20 +2834,12 @@ pub fn worksheet_displays_with_engine_config_and_base(
     editor: &EditorSession,
     engine: &mut IncrementalEngine,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     margins: Margins,
     evaluate: bool,
     base_dir: Option<&Path>,
 ) -> WorksheetDisplays {
     evaluate_worksheet_with_engine_config_and_base(
-        worksheet,
-        editor,
-        engine,
-        opts,
-        display_units,
-        margins,
-        evaluate,
-        base_dir,
+        worksheet, editor, engine, opts, margins, evaluate, base_dir,
     )
 }
 
@@ -3479,9 +3427,8 @@ mod tests {
         let evals = crate::recalc::full_recompute(&specs);
         let opts = default_format_options(&ws);
 
-        let mut units = HashMap::new();
-        units.insert(id, "cm".to_string());
-        let displays = evaluate_worksheet_with_options(&ws, None, &evals, &opts, &units);
+        ws.region_mut(id).unwrap().display_unit = Some("cm".into());
+        let displays = evaluate_worksheet_with_options(&ws, None, &evals, &opts);
         let RegionDisplayKind::Math {
             outcome: Some(outcome),
             ..
@@ -3492,8 +3439,8 @@ mod tests {
         assert_eq!(outcome, &EvalOutcome::Value("(2.5 · 10³) cm".into()));
 
         // Incompatible unit yields a clean error outcome instead of panicking.
-        units.insert(id, "s".to_string());
-        let displays = evaluate_worksheet_with_options(&ws, None, &evals, &opts, &units);
+        ws.region_mut(id).unwrap().display_unit = Some("s".into());
+        let displays = evaluate_worksheet_with_options(&ws, None, &evals, &opts);
         let RegionDisplayKind::Math {
             outcome: Some(outcome),
             ..

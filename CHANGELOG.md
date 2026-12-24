@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- A result shows an empty box for its unit while it is edited, and a click on the
+  result leads there. It takes units such as `kN·m` and `km/hr` as well. An
+  operator typed into the empty box continues the expression.
 - Functions Mathcad has and Mathcrab lacked: `genvals`, `genvecs`, `kronecker`,
   `norm`, `convolve`, `crosscorr`, `deconvolve`, `fvc`, `fvadj`, `cnper`,
   `crate`, `logspace`, `logpts`, `vec`, `ε`, the conversions between
@@ -285,6 +288,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- The unit chosen for a result is part of the worksheet: it is saved, can be
+  undone, and is read from Mathcad files and written to HTML and RTF.
+- Units such as `m/s²` are shown as a fraction instead of `m·s⁻²`.
 - Text boxes in headers and footers keep the width they are dragged to, and the
   text wraps inside. Shift with the left and right arrow keys changes the width
   too. The grid there is half a square of the page, also on metric paper (#197).

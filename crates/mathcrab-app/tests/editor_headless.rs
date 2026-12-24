@@ -213,7 +213,7 @@ fn pointer_clicks_map_through_fraction_layout_to_source_spans() {
     };
 
     let num_point = egui::pos2(
-        region_rect.min.x + region_rect.width() * 0.25,
+        region_rect.min.x + region_rect.width() * 0.15,
         region_rect.min.y + region_rect.height() * 0.25,
     );
     click_at(&mut harness, num_point);
@@ -230,7 +230,7 @@ fn pointer_clicks_map_through_fraction_layout_to_source_spans() {
     );
 
     let den_point = egui::pos2(
-        region_rect.min.x + region_rect.width() * 0.25,
+        region_rect.min.x + region_rect.width() * 0.15,
         region_rect.min.y + region_rect.height() * 0.78,
     );
     click_at(&mut harness, den_point);
