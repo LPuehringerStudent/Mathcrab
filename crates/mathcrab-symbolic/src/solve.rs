@@ -215,7 +215,7 @@ pub(crate) fn polynomial_roots(
 }
 
 /// Integer parameter of a periodic solution family.
-fn family_parameter() -> Symbol {
+pub(crate) fn family_parameter() -> Symbol {
     Symbol::new("_n")
 }
 

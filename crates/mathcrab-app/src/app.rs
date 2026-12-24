@@ -132,7 +132,8 @@ use crate::struct_editor::{
     ProgramStatementKind, SlotMap, StructEditor,
 };
 use crate::symbolic_bridge::{
-    SYMBOLIC_KEYWORDS, SYMBOLIC_MODIFIERS, is_known_symbolic_name, symbolic_keyword_suggestions,
+    SYMBOLIC_KEYWORDS, SYMBOLIC_MODIFIERS, SYMBOLIC_SETTINGS, is_known_symbolic_name,
+    symbolic_keyword_suggestions,
 };
 use crate::system_fonts::{DEFAULT_TEXT_FAMILY, SYNTHETIC_BOLD_EM, system_fonts};
 use crate::text_layout::{TextGeometry, TextMeasurer};

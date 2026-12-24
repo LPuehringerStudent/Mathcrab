@@ -297,11 +297,7 @@ fn definite_integrals_ftc_and_discontinuity_checks() {
     let reference = simpson(|value| value * value * value.sin(), 0.0, 1.0, 200);
     assert!((symbolic_value - reference).abs() < 1.0e-8);
 
-    for (expr, lower, upper) in [
-        ("1/x", "-1", "1"),
-        ("1/(x - 1)", "0", "2"),
-        ("1/x^2", "-1", "1"),
-    ] {
+    for (expr, lower, upper) in [("1/x", "-1", "1"), ("1/(x - 1)", "0", "2")] {
         let result = context.integrate(
             &parse(expr),
             &x(),

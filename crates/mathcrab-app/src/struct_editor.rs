@@ -47,6 +47,7 @@ use crate::formatting::{
 };
 use crate::greek;
 use crate::render_bridge::{Point, Rect};
+use crate::symbolic_bridge::is_symbolic_modifier;
 
 /// Rewrite grouping parentheses as a private one-argument call before parsing
 /// so the linear parser preserves explicit `(...)` groups as
@@ -5606,6 +5607,11 @@ impl StructEditor {
         if !self.stmt.is_symbolic() {
             return MathEditOutcome::NoOp;
         }
+        if is_symbolic_modifier(name)
+            && let Some(outcome) = self.add_symbolic_modifier(name)
+        {
+            return outcome;
+        }
         self.push_undo();
         let cursor = self.cursor.path.clone();
         let mut target_path = None;
@@ -5641,6 +5647,94 @@ impl StructEditor {
         }
         self.symbolic_keyword_menu_open = true;
         MathEditOutcome::Changed
+    }
+
+    /// Write a modifier behind the keyword at the caret, or behind the last
+    /// one: `fourier, nfact = ▯`. Inside an empty box it fills that box, as in
+    /// `assume, x = integer`. Returns `None` if it has to stand alone.
+    fn add_symbolic_modifier(&mut self, name: &'static str) -> Option<MathEditOutcome> {
+        let first = self.cursor.path.0.first();
+        // Completing a word that is being typed is not an insertion.
+        if self
+            .symbolic_keyword_prefix()
+            .is_some_and(|prefix| !prefix.is_empty() && prefix != name && name.starts_with(prefix))
+        {
+            return None;
+        }
+        let keywords = self.stmt.symbolic_keywords()?;
+        let named = |index: usize| {
+            keywords.get(index).is_some_and(
+                |keyword| matches!(&keyword.name, MathEditNode::Token(name) if !name.is_empty()),
+            )
+        };
+        let (keyword, argument) = match first {
+            Some(PathStep::StmtSymbolicKeyword(index)) if named(*index) => (*index, None),
+            Some(PathStep::StmtSymbolicKeywordArg(index, argument)) if named(*index) => {
+                (*index, Some(*argument))
+            }
+            _ => ((0..keywords.len()).rev().find(|index| named(*index))?, None),
+        };
+        let owner = match &keywords[keyword].name {
+            MathEditNode::Token(owner) => owner.clone(),
+            _ => return None,
+        };
+        let (value, blank) = symbolic_modifier_node(name);
+        let in_box = argument.is_some()
+            && !self.cursor.at_result
+            && matches!(
+                self.node_at(&self.cursor.path),
+                Some(MathEditNode::Placeholder)
+            );
+        self.push_undo();
+        if in_box {
+            let path = self.cursor.path.clone();
+            // `assume, ▯` needs a name in front of the set.
+            if !(owner == "assume" && path.len() == 1) {
+                *self.node_at_mut(&path)? = value;
+                self.cursor = blank.map_or_else(
+                    || EditCursor::new(path.clone(), name.chars().count()),
+                    |step| EditCursor::new(path.with(step), 0),
+                );
+                return Some(MathEditOutcome::Changed);
+            }
+        }
+        let (value, blank) = if owner == "assume" {
+            (
+                MathEditNode::Compare {
+                    op: CompareOp::Eq,
+                    lhs: Box::new(MathEditNode::Placeholder),
+                    rhs: Box::new(value),
+                },
+                Some(PathStep::CompareLhs),
+            )
+        } else {
+            (value, blank)
+        };
+        let keywords = self.stmt.symbolic_keywords_mut()?;
+        let args = &mut keywords[keyword].args;
+        let at = match argument {
+            Some(at) if in_box => {
+                args[at] = value;
+                at
+            }
+            Some(at) => {
+                let at = (at + 1).min(args.len());
+                args.insert(at, value);
+                at
+            }
+            None => {
+                args.push(value);
+                args.len() - 1
+            }
+        };
+        keywords.retain(|keyword| !matches!(keyword.name, MathEditNode::Placeholder));
+        let path = NodePath::single(PathStep::StmtSymbolicKeywordArg(keyword, at));
+        self.cursor = blank.map_or_else(
+            || EditCursor::new(path.clone(), name.chars().count()),
+            |step| EditCursor::new(path.with(step), 0),
+        );
+        self.symbolic_keyword_menu_open = false;
+        Some(MathEditOutcome::Changed)
     }
 
     /// Prefix currently being typed in the active symbolic keyword slot, if
@@ -9840,6 +9934,28 @@ fn make_row_annotated(
     }
 }
 
+/// A symbolic modifier as it is inserted, and the box to fill in first.
+fn symbolic_modifier_node(name: &str) -> (MathEditNode, Option<PathStep>) {
+    match name {
+        "generated" | "nfact" | "ofact" => (
+            MathEditNode::Compare {
+                op: CompareOp::Eq,
+                lhs: Box::new(MathEditNode::Token(name.to_string())),
+                rhs: Box::new(MathEditNode::Placeholder),
+            },
+            Some(PathStep::CompareRhs),
+        ),
+        "RealRange" => (
+            MathEditNode::Call {
+                name: name.to_string(),
+                args: vec![MathEditNode::Placeholder; 2],
+            },
+            Some(PathStep::CallArg(0)),
+        ),
+        _ => (MathEditNode::Token(name.to_string()), None),
+    }
+}
+
 fn symbolic_keyword_accepts_arguments(name: &str) -> bool {
     matches!(
         name.trim(),
@@ -9862,6 +9978,13 @@ fn symbolic_keyword_accepts_arguments(name: &str) -> bool {
             | "invfourier"
             | "ztrans"
             | "invztrans"
+            | "decomp"
+            | "using"
+            | "coeff"
+            | "generated"
+            | "nfact"
+            | "ofact"
+            | "power"
     )
 }
 
@@ -14024,6 +14147,39 @@ mod tests {
         ed.apply(MathEditAction::AddSymbolicKeyword("expand"));
         assert_eq!(ed.to_canonical_source(), "(x + 1)^3 → expand");
         assert_eq!(ed.symbolic_keyword_prefix(), Some("expand"));
+    }
+
+    #[test]
+    fn symbolic_modifiers_go_behind_their_keyword() {
+        let inserted = |source: &str, names: &[&'static str]| {
+            let mut ed = StructEditor::from_source("t").unwrap();
+            ed.apply(MathEditAction::InsertSymbolicEval);
+            for name in names {
+                ed.apply(MathEditAction::AddSymbolicKeyword(name));
+            }
+            assert_eq!(ed.to_canonical_source(), source);
+            ed
+        };
+        let mut ed = inserted("t → fourier(nfact == ▯)", &["fourier", "nfact"]);
+        type_chars(&mut ed, "2");
+        ed.apply(MathEditAction::AddSymbolicKeyword("ofact"));
+        type_chars(&mut ed, "3");
+        assert_eq!(
+            ed.to_canonical_source(),
+            "t → fourier(nfact == 2, ofact == 3)"
+        );
+
+        let mut ed = inserted("t → assume(▯ == integer)", &["assume", "integer"]);
+        type_chars(&mut ed, "t");
+        assert_eq!(ed.to_canonical_source(), "t → assume(t == integer)");
+
+        let mut ed = inserted("t → assume(▯ == RealRange(▯, ▯))", &["assume", "RealRange"]);
+        assert_eq!(ed.apply(MathEditAction::Undo), MathEditOutcome::Changed);
+        assert_eq!(ed.to_canonical_source(), "t → assume");
+
+        inserted("t → rewrite(sin)", &["rewrite", "sin"]);
+        // Without a keyword in front it is one itself.
+        inserted("t → fully", &["fully"]);
     }
 
     /// `x+1` with `typed` behind it.
