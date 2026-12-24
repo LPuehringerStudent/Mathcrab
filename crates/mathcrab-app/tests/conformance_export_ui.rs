@@ -1359,7 +1359,7 @@ fn wp41_pdf_export_renders_headers_footers_areas_images_tables_and_solve_blocks(
         "BeamHeader",
         "Beam PDF",
         "BeamFooter",
-        "Collapsible Area",
+        "Area",
         "load",
         "span",
         "Guess Values",

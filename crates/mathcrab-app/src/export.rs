@@ -2114,15 +2114,7 @@ fn draw_document_region(
                 ]
             };
             draw_polyline(surface, &chevron, true, 1.2);
-            let label = if *collapsed {
-                format!("Collapsible Area ({child_count} hidden, collapsed)")
-            } else {
-                format!("Collapsible Area ({child_count} region(s))")
-            };
-            let mut title = label;
-            if *locked {
-                title.push_str(" [Locked]");
-            }
+            let title = crate::document_regions::area_title(*child_count, *collapsed, *locked);
             draw_text_line(
                 surface,
                 fonts,

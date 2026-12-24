@@ -185,6 +185,16 @@ impl MathcrabApp {
                         )
                 })
         };
+        let is_area = (self.document.worksheet.region(id))
+            .is_some_and(|region| matches!(region.kind, RegionKind::Area(_)));
+        let area = (!is_area)
+            .then(|| {
+                let at = mathcrab_document::Position { x: own.x, y: own.y };
+                let area = self.sheet.layout.area_body_at(start, at)?;
+                Some(self.sheet.layout.area(area)?.clone())
+            })
+            .flatten()
+            .filter(|area| !area.locked);
         let pages = self.document.worksheet.pages.len();
         let margins = self.effective_margins();
         let mut place = None;
@@ -197,7 +207,13 @@ impl MathcrabApp {
             let grid = self.page_grid(page);
             let bottom = self.document.worksheet.pages[page].height - margins.bottom;
             let top = if page == start { own.y } else { grid.origin.y };
-            if let Some(y) = grid.free_row(top, bottom, own, &taken) {
+            let free = grid.free_row(top, bottom, own, &taken).or_else(|| {
+                // Too close to the end of the page: move up as far as needed.
+                (page == start && area.is_none())
+                    .then(|| grid.free_row_above(top, bottom, own, &taken))
+                    .flatten()
+            });
+            if let Some(y) = free {
                 place = Some((page, y));
                 break;
             }
@@ -215,6 +231,19 @@ impl MathcrabApp {
             self.document.worksheet.set_region_position(id, position);
         }
         self.current_page = page;
+        if let Some(area) = area.filter(|_| page == start) {
+            let local = mathcrab_document::Position {
+                x: (own.x - area.pos.x).max(document_regions::AREA_CHILD_INDENT_PT),
+                y: (y - area.pos.y).max(AREA_HEADER_HEIGHT_PT + 2.0),
+            };
+            document_regions::adopt_region_into_area(
+                &mut self.document.worksheet,
+                area.id,
+                id,
+                local,
+            );
+            self.structure_revision = self.structure_revision.wrapping_add(1);
+        }
     }
 
     /// Painted box of a region in stacked worksheet points.
@@ -228,9 +257,33 @@ impl MathcrabApp {
 
     /// Whether the pointer can drag a region.
     pub(super) fn region_is_movable(&self, id: u64) -> bool {
-        self.document.worksheet.region(id).is_some_and(|region| {
-            !matches!(region.kind, RegionKind::Area(_) | RegionKind::SolveBlock(_))
-        }) || document_regions::parent_area_of(&self.document.worksheet, id).is_some()
+        let worksheet = &self.document.worksheet;
+        match document_regions::parent_area_of(worksheet, id) {
+            // The content of a locked area stays as it is.
+            Some(area) => !document_regions::find_region(worksheet, area).is_some_and(
+                |region| matches!(&region.kind, RegionKind::Area(area) if area.locked),
+            ),
+            // Equations are stacked by their solve block.
+            None => worksheet.region(id).is_some(),
+        }
+    }
+
+    /// Whether a region has a size of its own instead of one that follows from
+    /// its content.
+    pub(super) fn region_is_resizable(&self, id: u64) -> bool {
+        self.region_is_movable(id)
+            && document_regions::find_region(&self.document.worksheet, id).is_some_and(|region| {
+                !matches!(
+                    region.kind,
+                    RegionKind::Area(_) | RegionKind::SolveBlock(_) | RegionKind::Include(_)
+                )
+            })
+    }
+
+    /// Whether a worksheet point lies on the free space of an open area.
+    pub(super) fn is_area_body(&self, id: u64, point: Point) -> bool {
+        self.area_body_under_doc_point(point)
+            .is_some_and(|(_, area, ..)| area == id)
     }
 
     fn region_is_container(&self, id: u64) -> bool {
@@ -284,6 +337,7 @@ impl MathcrabApp {
                     rect: self.math_region_live_doc_rect(region, shaper),
                     state: state(region.id),
                     movable: self.region_is_movable(region.id),
+                    resizable: self.region_is_resizable(region.id),
                     container: false,
                 });
             }
@@ -294,6 +348,7 @@ impl MathcrabApp {
                 rect: self.sheet.document_region_rect(region),
                 state: state(region.id),
                 movable: self.region_is_movable(region.id),
+                resizable: self.region_is_resizable(region.id),
                 container: self.region_is_container(region.id),
             });
         }
@@ -382,6 +437,18 @@ impl MathcrabApp {
         (was_editing, prune_on_exit): (bool, Option<u64>),
         shaper: &EguiShaper<'_>,
     ) -> bool {
+        // An equation of a solve block takes the whole block along.
+        let id = match self
+            .sheet
+            .layout
+            .placement(id)
+            .and_then(|child| child.parent)
+        {
+            Some(block) if document_regions::is_solve_block_child(&self.document.worksheet, id) => {
+                block
+            }
+            _ => id,
+        };
         self.select_for_drag(id);
         if !self.region_is_movable(id) {
             return false;
@@ -587,7 +654,7 @@ impl MathcrabApp {
         };
         let pos = clamp_moved_position(&self.document.worksheet, page, raw, region.moved.bounds);
         let new_id =
-            document_regions::detach_area_child(&mut self.document.worksheet, id, page, pos, None)?;
+            document_regions::detach_area_child(&mut self.document.worksheet, id, page, pos)?;
         if !self.editor.duplicate_region_source(id, new_id) {
             self.editor
                 .ensure_region_from_worksheet(&self.document.worksheet, new_id);
@@ -606,7 +673,9 @@ impl MathcrabApp {
         rect: DocRect,
         pointer: Option<Point>,
     ) {
-        if !self.region_is_movable(id) {
+        let is_area =
+            |region: &mathcrab_document::Region| matches!(region.kind, RegionKind::Area(_));
+        if self.document.worksheet.region(id).is_none_or(is_area) {
             return;
         }
         let center = Point {

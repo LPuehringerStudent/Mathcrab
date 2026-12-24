@@ -7,6 +7,7 @@ use mathcrab_document::{Region, RegionKind, Worksheet};
 use super::chrome::{Tool, bar_divider, tool_label, tool_menu};
 use super::menus::NumberField;
 use super::{MathcrabApp, Palette, shortcuts};
+use crate::document_regions::counted;
 use crate::error_tracing::ErrorNavigation;
 use crate::icons::Icon;
 use crate::number_entry::NumberRule;
@@ -61,11 +62,6 @@ fn block_count(worksheet: &Worksheet) -> usize {
         }
     }
     worksheet.regions().iter().map(count).sum()
-}
-
-fn counted(count: usize, name: &str) -> String {
-    let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {name}{plural}")
 }
 
 impl MathcrabApp {

@@ -2372,7 +2372,6 @@ fn build_worksheet_displays_cached(
             base_displays.push(display);
         }
     }
-    let layout = compute_layout(worksheet, &measured, margins);
     let solve_results = solve_block_results(evaluations, worksheet, opts);
     // Render each solve block's solver result inline beside its solver child
     // region (`Find(x) = 3`), matching the ordinary evaluated-region look.
@@ -2388,8 +2387,14 @@ fn build_worksheet_displays_cached(
         };
         let calculated = evaluations.get(&block_id).map(|block| block.state);
         if let RegionDisplayKind::Math {
+            source,
+            layout,
             outcome,
+            parse_error,
+            editing,
             eval_state,
+            result_embedded,
+            look,
             ..
         } = &mut display.kind
         {
@@ -2404,8 +2409,21 @@ fn build_worksheet_displays_cached(
                     *eval_state = RegionState::Error;
                 }
             }
+            // The result needs room, too.
+            display.bounds = math_region_size(
+                layout,
+                source,
+                outcome.as_ref(),
+                parse_error.as_ref(),
+                *editing,
+                look,
+                worksheet.region_size(display.id),
+                *result_embedded,
+            );
+            measured.insert(display.id, display.bounds);
         }
     }
+    let layout = compute_layout(worksheet, &measured, margins);
     let mut error_ids: BTreeSet<u64> = BTreeSet::new();
     for display in &base_displays {
         let has_error = match &display.kind {
