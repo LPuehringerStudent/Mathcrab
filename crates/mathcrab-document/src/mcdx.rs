@@ -99,9 +99,9 @@ use crate::text_styles::{MAX_TEXT_STYLE_NAME_BYTES, MAX_TEXT_STYLES, TextStyle};
 use crate::{
     Area, GridSize, HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRichText,
     HeaderFooterRun, HeaderFooterRunContent, ImageContent, ImageFormat, ImageSource,
-    IncludeWorksheet, POINTS_PER_CM, Page, PageMargins, PlotAxisExpressions, PlotRegion, Position,
-    Region, RegionKind, Size, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData,
-    UnitSystem, Worksheet, is_us_paper,
+    IncludeWorksheet, LinkTarget, POINTS_PER_CM, Page, PageMargins, PlotAxisExpressions,
+    PlotRegion, Position, Region, RegionKind, Size, SolveBlock, SolveBlockChild, SolveBlockRole,
+    TableColumn, TableData, UnitSystem, Worksheet, is_us_paper,
 };
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -1503,11 +1503,15 @@ fn parse_xaml_inline_element(
             let url = attr_ci(node, "NavigateUri")
                 .or_else(|| attr_ci(node, "navigate-uri"))
                 .map(str::trim)
-                .filter(|value| !value.is_empty() && !value.chars().any(char::is_whitespace));
+                .filter(|value| !value.is_empty())
+                .map(|value| match value.chars().any(char::is_whitespace) {
+                    true => LinkTarget::parse(value).to_address(),
+                    false => value.to_string(),
+                });
             let mut runs = Vec::new();
             collect_xaml_hyperlink_runs(node, &style, depth + 1, label, &mut runs)?;
             if let Some(url) = url.filter(|url| is_safe_hyperlink_url(url)) {
-                collector.push_hyperlink(url.to_string(), runs, &child_ctx);
+                collector.push_hyperlink(url, runs, &child_ctx);
             } else {
                 for run in runs {
                     collector.push_run(&run.text, &run.style, &child_ctx);
@@ -5544,6 +5548,7 @@ struct RegionFlags {
     display_unit: Option<String>,
     result_format: Option<ResultFormatOverride>,
     math_format: MathFormat,
+    tag: Option<String>,
 }
 
 struct ParsedRegion {
@@ -5618,6 +5623,7 @@ fn build_parsed_region(
         display_unit: flags.display_unit.clone(),
         result_format: flags.result_format.clone(),
         math_format: flags.math_format.clone(),
+        tag: flags.tag.clone(),
     };
     Ok(ParsedRegion { region, size })
 }
@@ -5679,7 +5685,15 @@ fn base_region_flags(region: Node<'_, '_>) -> RegionFlags {
         display_unit: None,
         result_format: None,
         math_format: MathFormat::default(),
+        tag: attr_local(region, "tag").and_then(imported_tag),
     }
+}
+
+/// Tag of a block as Prime saved it, shortened to what a tag can be.
+fn imported_tag(tag: &str) -> Option<String> {
+    let shown = tag.trim().chars().filter(|ch| !ch.is_control());
+    let tag: String = shown.take(crate::links::MAX_TAG_CHARS).collect();
+    Some(tag).filter(|tag| !tag.is_empty())
 }
 
 #[allow(clippy::too_many_arguments)]

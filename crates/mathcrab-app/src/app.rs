@@ -155,6 +155,7 @@ mod header_footer;
 mod header_footer_images;
 mod header_footer_tab;
 mod keyword_list;
+mod links;
 mod math_format;
 mod menus;
 mod page_setup_dialog;
@@ -685,13 +686,6 @@ enum FindField {
     Replace,
 }
 
-#[derive(Debug, Clone)]
-struct HyperlinkDialogState {
-    region_id: u64,
-    dialog: HyperlinkDialog,
-    focus_address: bool,
-}
-
 /// Serif math font families registered in `install_ui_font` (Mathcad-style
 /// Liberation Serif regular/italic/bold/bold-italic, with sans fallback for
 /// glyphs outside the serif face).
@@ -1213,7 +1207,10 @@ pub struct MathcrabApp {
     find_status_message: Option<String>,
     find_last_revision: u64,
     find_last_structure_revision: u64,
-    hyperlink_dialog: Option<HyperlinkDialogState>,
+    link_dialog: Option<links::LinkDialog>,
+    tag_dialog: Option<links::TagDialog>,
+    /// Address of the link the right-click menu was opened on.
+    menu_link: Option<String>,
     text_style_dialog: Option<text_styles::TextStyleDialog>,
     history: DocumentHistory,
     placement: Option<RegionTool>,
@@ -1361,7 +1358,9 @@ impl MathcrabApp {
             find_status_message: None,
             find_last_revision: u64::MAX,
             find_last_structure_revision: u64::MAX,
-            hyperlink_dialog: None,
+            link_dialog: None,
+            tag_dialog: None,
+            menu_link: None,
             text_style_dialog: None,
             history: DocumentHistory::default(),
             placement: None,
@@ -2124,7 +2123,8 @@ impl MathcrabApp {
         self.table_editor = None;
         self.workspace.cancel_pending_close();
         self.dialog_focus_pending = false;
-        self.hyperlink_dialog = None;
+        self.link_dialog = None;
+        self.tag_dialog = None;
         self.text_style_dialog = None;
     }
 
@@ -2149,7 +2149,8 @@ impl MathcrabApp {
             || self.plot_titles.is_some()
             || self.shortcuts_dialog_open
             || self.about_dialog_open
-            || self.hyperlink_dialog.is_some()
+            || self.link_dialog.is_some()
+            || self.tag_dialog.is_some()
             || self.text_style_dialog.is_some()
             || self.table_editor.is_some()
             || self.workspace.pending_close().is_some()
@@ -2343,7 +2344,8 @@ impl MathcrabApp {
         self.find_status_message = None;
         self.find_last_revision = u64::MAX;
         self.find_last_structure_revision = u64::MAX;
-        self.hyperlink_dialog = None;
+        self.link_dialog = None;
+        self.tag_dialog = None;
         self.text_style_dialog = None;
     }
 
@@ -2609,6 +2611,7 @@ impl MathcrabApp {
                 .map(Path::to_path_buf),
             page_margins: Some(self.effective_margins()),
             page_background: self.document.worksheet.page_presentation.background,
+            link_targets: crate::export::link_targets(&self.document.worksheet),
         }
     }
 
@@ -4886,31 +4889,9 @@ impl MathcrabApp {
         let errors = self.error_region_ids();
         self.error_trace.refresh(errors);
         let target = self.error_trace.navigate(navigation)?;
-        let top = document_regions::top_level_region_id(&self.document.worksheet, target)?;
-        if document_regions::ancestor_areas(&self.document.worksheet, target)
-            .iter()
-            .any(|area_id| {
-                self.document.worksheet.region(*area_id).is_some_and(
-                    |region| matches!(&region.kind, RegionKind::Area(area) if area.collapsed),
-                )
-            })
-        {
-            self.flush_editor_journal();
-            let before = self.capture_snapshot();
-            if document_regions::expand_ancestors_for_region(&mut self.document.worksheet, target) {
-                self.finish_structural("expand area for error", before);
-            }
+        if !self.reveal_block(target, "expand area for error") {
+            return None;
         }
-        self.model.set_selection(Some(target));
-        self.current_page = self
-            .sheet
-            .regions
-            .iter()
-            .find(|region| region.id == target)
-            .map(|region| region.page)
-            .or_else(|| self.document.worksheet.region_page(top))
-            .unwrap_or(self.current_page);
-        self.pending_region_focus = Some(target);
         self.status_notice = None;
         Some(target)
     }
@@ -5081,46 +5062,6 @@ impl MathcrabApp {
         self.apply_rich_edit("insert embedded math", move |editor| {
             editor.insert_empty_embedded_math(id, Statement::Evaluate(Expr::Number(0.0)))
         })
-    }
-
-    fn open_hyperlink_dialog(&mut self) -> bool {
-        if !self.active_rich_text_editing() {
-            self.status_error =
-                Some("Select or edit a rich text box to insert a hyperlink".to_string());
-            return false;
-        }
-        let Some(region_id) = self.editor.active_region() else {
-            return false;
-        };
-        self.commit_active_embedded_edit();
-        let dialog = {
-            let link_target = self
-                .editor
-                .active_rich_text_editor_mut()
-                .and_then(|editor| {
-                    editor.hyperlink_edit_target().map(|(url, start, end)| {
-                        editor.set_selection(start, end);
-                        (url, editor.selected_text())
-                    })
-                });
-            match link_target {
-                Some((url, text)) => HyperlinkDialog::new_edit(&url, &text),
-                None => {
-                    let context = self
-                        .editor
-                        .active_rich_text_editor()
-                        .map(RichTextEditor::selected_text)
-                        .unwrap_or_default();
-                    HyperlinkDialog::new_insert(&context)
-                }
-            }
-        };
-        self.hyperlink_dialog = Some(HyperlinkDialogState {
-            region_id,
-            dialog,
-            focus_address: true,
-        });
-        true
     }
 
     fn open_find_panel(&mut self, replace_mode: bool) {
@@ -6602,11 +6543,17 @@ impl MathcrabApp {
     /// Scroll vertically so that a region is visible; a region that already
     /// fits in the canvas does not move.
     fn scroll_region_into_view(&mut self, region_id: u64) {
-        let Some(region) = self.sheet.regions.iter().find(|r| r.id == region_id) else {
+        let sheet = &self.sheet;
+        let rect = match sheet.regions.iter().find(|r| r.id == region_id) {
+            Some(region) => Some(sheet.region_rect(region)),
+            None => {
+                (sheet.document_region(region_id)).map(|region| sheet.document_region_rect(region))
+            }
+        };
+        let Some(rect) = rect else {
             return;
         };
-        let top = self.sheet.page_origin(region.page).y + region.pos.y;
-        let bottom = top + region.bounds.height;
+        let (top, bottom) = (rect.y, rect.y + rect.height);
         let zoom = self.model.view.zoom();
         let pan = self.model.view.pan();
         if pan.y + top * zoom < 0.0 || pan.y + bottom * zoom > self.last_canvas_size.y {
@@ -6676,6 +6623,7 @@ impl MathcrabApp {
             has_crosshair: self.insertion_point().is_some(),
             selected_count: self.selected_ids().len(),
             selected_disabled: self.selected_region_disabled(),
+            can_tag: self.tag_target().is_some(),
             selected_show_border: selected
                 .and_then(|id| document_regions::find_region(worksheet, id))
                 .is_some_and(|region| region.show_border),
@@ -7225,6 +7173,23 @@ impl MathcrabApp {
                 if let Some(id) = self.model.selected_region {
                     self.open_control_settings(id, DraftField::Name);
                 }
+            }
+            RibbonAction::EditTag => self.open_tag_dialog(),
+            RibbonAction::OpenLink => {
+                if let Some(address) = self.menu_link.take() {
+                    self.follow_link(&address, ctx);
+                }
+            }
+            RibbonAction::CopyLink => {
+                if let Some(address) = self.menu_link.take() {
+                    ctx.copy_text(address);
+                }
+            }
+            RibbonAction::EditLink => {
+                self.open_hyperlink_dialog();
+            }
+            RibbonAction::RemoveLink => {
+                self.remove_link();
             }
             RibbonAction::ToggleControlName => {
                 self.toggle_selected_control_name();
@@ -8709,7 +8674,8 @@ impl MathcrabApp {
 
     fn show_dialogs(&mut self, ctx: &egui::Context) {
         self.show_find_panel(ctx);
-        self.show_hyperlink_dialog(ctx);
+        self.show_link_dialog(ctx);
+        self.show_tag_dialog(ctx);
         self.show_text_style_dialog(ctx);
         self.show_page_setup_dialog(ctx);
         self.show_display_dialog(ctx);
@@ -9869,6 +9835,13 @@ impl MathcrabApp {
             let extend = click_modifiers.command || click_modifiers.ctrl || click_modifiers.shift;
             let target = self.region_target_at(doc_point, &shaper);
             let mut handled = false;
+            if (click_modifiers.command || click_modifiers.ctrl)
+                && !in_header_footer
+                && let Some(address) = self.link_at(doc_point, &shaper_painter)
+            {
+                self.follow_link(&address, ui.ctx());
+                handled = true;
+            }
             let clicked_plot_field = self.plot_field_at_doc(doc_point);
             let current_plot_field = self.plot_field_editing();
             if self.plot_field_edit.is_some() && clicked_plot_field != current_plot_field {
@@ -10811,6 +10784,7 @@ impl MathcrabApp {
         }
         self.plot_hover = plot_hover_now;
         self.paint_current_error_strip(&painter, canvas_min, palette, &paint_shaper);
+        self.paint_block_tag(&painter, canvas_min, palette);
         if let Some(point) = self.insertion_point() {
             let origin = self.sheet.page_origin(point.page);
             let rect = DocRect::new(
@@ -10848,6 +10822,15 @@ impl MathcrabApp {
                 self.header_footer_cursor(doc_point)
             } else if selecting {
                 Some(egui::CursorIcon::Text)
+            } else if let Some(address) = self.link_at(doc_point, &shaper_painter) {
+                if self.context_menu.is_none() && !response.dragged() {
+                    links::show_link_hint(ui, pointer, &address);
+                }
+                if ui.input(|input| input.modifiers.command || input.modifiers.ctrl) {
+                    Some(egui::CursorIcon::PointingHand)
+                } else {
+                    self.canvas_cursor(hovered_target, over_page)
+                }
             } else {
                 self.canvas_cursor(hovered_target, over_page)
             };
@@ -12479,7 +12462,10 @@ fn insert_clipped_region(
     page: usize,
     pos: mathcrab_document::Position,
 ) -> Option<u64> {
-    let mut kind = item.region.kind.clone();
+    let mut copied = item.region.clone();
+    // A tag stays with the first block that has it.
+    copied.retain_tags(&|tag| worksheet.block_with_tag(tag).is_none());
+    let mut kind = copied.kind;
     let mut old_to_new = BTreeMap::new();
     reassign_nested_region_ids(&mut kind, worksheet, &mut old_to_new)?;
     let new_id = worksheet.add(pos, kind);
@@ -12490,6 +12476,7 @@ fn insert_clipped_region(
         region.display_unit = item.region.display_unit.clone();
         region.result_format = item.region.result_format.clone();
         region.math_format = item.region.math_format.clone();
+        region.tag = copied.tag;
     }
     if let Some(size) = item.size {
         worksheet.set_region_size(new_id, Some(size));

@@ -1350,6 +1350,7 @@ pub fn append_area_child(
         display_unit: None,
         result_format: None,
         math_format: mathcrab_document::MathFormat::default(),
+        tag: None,
     };
     area.children.push(child);
     recompute_area_height(area);
@@ -1479,6 +1480,7 @@ pub fn detach_area_child(
         region.display_unit = child.display_unit;
         region.result_format = child.result_format;
         region.math_format = child.math_format;
+        region.tag = child.tag;
     }
     if page > 0 {
         worksheet.set_region_page(new_id, page);
@@ -1707,6 +1709,7 @@ pub fn append_solve_block_child(
             display_unit: None,
             result_format: None,
             math_format: mathcrab_document::MathFormat::default(),
+            tag: None,
         },
     });
     Some(child_id)

@@ -130,6 +130,8 @@ pub struct Document {
     pub dirty: bool,
     /// Non-fatal conversion warnings produced while importing `.mcdx`.
     pub warnings: Vec<McdxWarning>,
+    /// The `.mcdx` file the worksheet was imported from.
+    pub imported_from: Option<PathBuf>,
 }
 
 impl Document {
@@ -140,6 +142,7 @@ impl Document {
             worksheet: Worksheet::new("Untitled"),
             dirty: false,
             warnings: Vec::new(),
+            imported_from: None,
         }
     }
 
@@ -150,7 +153,13 @@ impl Document {
             worksheet,
             dirty: false,
             warnings: Vec::new(),
+            imported_from: None,
         }
+    }
+
+    /// The file the worksheet was saved to or imported from.
+    pub fn source(&self) -> Option<&Path> {
+        self.path.as_deref().or(self.imported_from.as_deref())
     }
 
     /// Non-fatal conversion warnings from the source `.mcdx`, if any.
@@ -214,6 +223,7 @@ pub fn load_document(path: impl AsRef<Path>) -> Result<Document, DocumentError> 
                     worksheet,
                     dirty: false,
                     warnings: report.warnings,
+                    imported_from: Some(path.to_path_buf()),
                 })
             }
             Err(error) => Err(DocumentError {
@@ -229,6 +239,7 @@ pub fn load_document(path: impl AsRef<Path>) -> Result<Document, DocumentError> 
             worksheet,
             dirty: false,
             warnings: Vec::new(),
+            imported_from: None,
         }),
         Err(source) => Err(DocumentError {
             path: path.to_path_buf(),

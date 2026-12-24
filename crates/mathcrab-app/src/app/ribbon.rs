@@ -52,6 +52,8 @@ pub(super) struct RibbonView {
     pub(super) selected_count: usize,
     pub(super) selected_disabled: bool,
     pub(super) selected_show_border: bool,
+    /// One block is selected or being edited.
+    pub(super) can_tag: bool,
     /// Collapsed and locked state of the selected area, if one is selected.
     pub(super) area: Option<(bool, bool)>,
     /// Label of the name at the cursor, `None` without one.
@@ -1816,13 +1818,22 @@ fn text_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             out.text_tool(ui, tool, hint, TextFormatAction::ToggleList(kind));
         }
     });
-    group(ui, "Insert into text", |ui| {
+    group(ui, "Links", |ui| {
         let tool = Tool::new(Icon::Link, "Link…").caption("Link").large();
         let hint = shortcuts::with_keys(
             "Link the selected text",
             shortcuts::keys_of(&Run::Hyperlink),
         );
         out.open_hyperlink |= hinted(ui, tool.enabled(editing), &hint);
+        let tool = Tool::new(Icon::Label, "Tag…").caption("Tag").large();
+        out.tool(
+            ui,
+            tool.enabled(view.can_tag),
+            "Name the selected block, so that links can lead to it",
+            RibbonAction::EditTag,
+        );
+    });
+    group(ui, "Insert into text", |ui| {
         let tool = Tool::new(Icon::InlineMath, "Embedded math")
             .caption("Inline\nmath")
             .large();

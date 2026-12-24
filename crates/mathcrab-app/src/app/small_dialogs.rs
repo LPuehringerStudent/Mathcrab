@@ -11,7 +11,6 @@ use super::shortcuts::{self, Group, Shortcut};
 use super::{MathcrabApp, Palette};
 use crate::branding;
 use crate::prefs::ThemePreference;
-use crate::rich_text_editor::HyperlinkOperation;
 
 /// Width of one of the two columns of the shortcuts window.
 const COLUMN: f32 = 350.0;
@@ -372,86 +371,6 @@ impl MathcrabApp {
             self.cancel_table_editor();
         } else if apply {
             self.apply_table_editor();
-        }
-    }
-
-    pub(super) fn show_hyperlink_dialog(&mut self, ctx: &egui::Context) {
-        const WIDTH: f32 = 400.0;
-        let Some(state) = self.hyperlink_dialog.as_mut() else {
-            return;
-        };
-        let editing = state.dialog.original_url.is_some();
-        let title = if editing { "Edit link" } else { "Insert link" };
-        let mut remove = false;
-        let mut submitted = false;
-        let (apply, cancel) = dialog(ctx, "hyperlink", title, WIDTH, |ui| {
-            let entered = |ui: &Ui, field: &egui::Response| {
-                field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
-            };
-            dialog_heading(ui, "Address");
-            let address = dialog_field(ui, &mut state.dialog.url, "https://example.com", WIDTH)
-                .on_hover_text("A web address, or # and the name of a bookmark");
-            if std::mem::take(&mut state.focus_address) {
-                address.request_focus();
-            }
-            if address.changed() {
-                state.dialog.error = None;
-            }
-            submitted |= entered(ui, &address);
-            ui.add_space(8.0);
-            dialog_heading(ui, "Text to show");
-            let text = ui
-                .add_enabled_ui(state.dialog.can_edit_text, |ui| {
-                    dialog_field(ui, &mut state.dialog.text, "Same as the address", WIDTH)
-                })
-                .inner;
-            submitted |= entered(ui, &text);
-            if let Some(error) = &state.dialog.error {
-                ui.add_space(6.0);
-                let palette = Palette::for_theme(ui.visuals().dark_mode);
-                ui.colored_label(palette.status_error, error);
-            }
-            let action = if editing { "Update" } else { "Insert" };
-            dialog_buttons(ui, action, "Link the selected text", |ui| {
-                if editing {
-                    remove = ui.add(Tool::text("Remove link").dialog()).clicked();
-                }
-            })
-        });
-        let region_id = state.region_id;
-        let active = self.editor.active_region() == Some(region_id);
-        let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
-        if cancel || remove || escape {
-            if remove && active {
-                self.apply_rich_edit("remove hyperlink", |editor| editor.remove_hyperlink());
-            }
-            self.hyperlink_dialog = None;
-            return;
-        }
-        if !(apply || submitted) || !state.dialog.validate() || !active {
-            return;
-        }
-        let url = state.dialog.url.trim().to_owned();
-        let text = Some(state.dialog.text.trim().to_owned()).filter(|text| !text.is_empty());
-        let mut error = None;
-        let done = match state.dialog.operation() {
-            HyperlinkOperation::Delete => {
-                self.apply_rich_edit("remove hyperlink", |editor| editor.remove_hyperlink())
-            }
-            HyperlinkOperation::Insert | HyperlinkOperation::Edit => {
-                self.apply_rich_edit("insert hyperlink", |editor| {
-                    error = editor.apply_hyperlink(&url, text.as_deref()).err();
-                    error.is_none()
-                })
-            }
-            HyperlinkOperation::None => false,
-        };
-        if done {
-            self.hyperlink_dialog = None;
-        } else if let Some(state) = self.hyperlink_dialog.as_mut()
-            && error.is_some()
-        {
-            state.dialog.error = error;
         }
     }
 }
