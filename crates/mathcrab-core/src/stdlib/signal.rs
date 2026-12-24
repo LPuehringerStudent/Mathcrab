@@ -10,7 +10,16 @@ use super::fitting::least_squares;
 use super::util::{real_integer, wrong_arity};
 use super::{complex_scalar, real_scalar, roll_index};
 
+mod channels;
 mod fft;
+mod filters;
+mod resampling;
+mod spectra;
+mod time_frequency;
+mod transforms;
+mod wavelets;
+
+pub(crate) use spectra::pink_noise;
 
 type ArrayShape = Option<(usize, usize)>;
 type ComplexArray = (ArrayShape, Vec<C64>);
@@ -48,6 +57,10 @@ impl C64 {
             self.re * other.re - self.im * other.im,
             self.re * other.im + self.im * other.re,
         )
+    }
+
+    fn over(self, other: Self) -> Self {
+        self.mul(other.conj()).scale(1.0 / other.abs2())
     }
 
     fn scale(self, factor: f64) -> Self {
@@ -93,7 +106,14 @@ pub(crate) fn dispatch(
         "snr" => builtin_snr(args),
         "coherence" => builtin_coherence(args),
         "cspectrum" => builtin_cspectrum(args),
-        _ => return None,
+        _ => {
+            return transforms::dispatch(name, args)
+                .or_else(|| filters::dispatch(name, args))
+                .or_else(|| resampling::dispatch(name, args))
+                .or_else(|| spectra::dispatch(name, args))
+                .or_else(|| time_frequency::dispatch(name, args))
+                .or_else(|| wavelets::dispatch(name, args));
+        }
     })
 }
 
@@ -1095,13 +1115,14 @@ fn parse_win_type(args: &[Value], index: usize) -> Result<usize, ValueError> {
     }
 }
 
+/// Window of `n` samples by its number: 1 rectangular, 2 tapered
+/// rectangular, 3 triangular, 4 Hanning, 5 Hamming, 6 Blackman, 7 Nuttall.
 fn spectral_window(wintype: usize, n: usize) -> Vec<f64> {
     match wintype {
         0 | 1 => vec![1.0; n],
         2 => {
             let mut out = vec![1.0; n];
-            let h = (((n as f64 - 2.0) / 10.0).floor() as usize).max(1);
-            let h = h.min(n / 2);
+            let h = n.saturating_sub(2) / 10;
             for i in 0..=h {
                 let value = 0.5 * (1.0 - (PI * i as f64 / (h + 1) as f64).cos());
                 out[i] = value;
@@ -1116,15 +1137,17 @@ fn spectral_window(wintype: usize, n: usize) -> Vec<f64> {
         5 => window_values(WindowKind::Hamming, n, 0.0),
         6 => window_values(WindowKind::Blackman, n, 0.0),
         7 => {
-            let denom = (n - 1) as f64;
-            (0..n)
-                .map(|k| {
-                    let t = k as f64 / denom;
-                    0.363_581_9 - 0.489_177_5 * (2.0 * PI * t).cos()
-                        + 0.136_599_5 * (4.0 * PI * t).cos()
-                        - 0.010_641_1 * (6.0 * PI * t).cos()
-                })
-                .collect()
+            let last = n.saturating_sub(1);
+            let value = |k: usize| {
+                if k == 0 || k == last {
+                    return 0.0;
+                }
+                let t = k as f64 / last as f64;
+                0.363_581_9 - 0.489_177_5 * (2.0 * PI * t).cos()
+                    + 0.136_599_5 * (4.0 * PI * t).cos()
+                    - 0.010_641_1 * (6.0 * PI * t).cos()
+            };
+            (0..n).map(value).collect()
         }
         _ => vec![1.0; n],
     }
@@ -1135,7 +1158,6 @@ struct WelchConfig {
     segment_start: Vec<usize>,
     segment_len: usize,
     window: Vec<f64>,
-    window_energy: f64,
 }
 
 fn welch_config(
@@ -1190,8 +1212,7 @@ fn welch_config(
     }
     let segment_start: Vec<usize> = (0..n).map(|i| i * step).collect();
     let window = spectral_window(wintype, best_l);
-    let window_energy: f64 = window.iter().map(|w| w * w).sum();
-    if window_energy <= 0.0 {
+    if window.iter().all(|weight| *weight == 0.0) {
         return Err(ValueError::InvalidArgument("window has zero energy".into()));
     }
     Ok(WelchConfig {
@@ -1199,7 +1220,6 @@ fn welch_config(
         segment_start,
         segment_len: best_l,
         window,
-        window_energy,
     })
 }
 
@@ -1217,11 +1237,12 @@ fn builtin_pspectrum(args: &[Value]) -> Result<Value, ValueError> {
     }
     let (_, signal) = parse_complex_array(&args[0], false)?;
     let cfg = welch_config(signal.len(), args, 1, 2, 3)?;
-    let mut power = vec![0.0_f64; cfg.segment_len];
+    let len = cfg.segment_len;
+    let mut power = vec![0.0_f64; len];
     for start in &cfg.segment_start {
         let transformed = windowed_dft(&signal, *start, &cfg.window)?;
         for (k, value) in transformed.iter().enumerate() {
-            power[k] += value.abs2() / cfg.window_energy;
+            power[k] += value.abs2() / len as f64;
         }
     }
     let scale = 1.0 / cfg.segments as f64;
@@ -1249,9 +1270,9 @@ fn two_signal_spectra(args: &[Value], name: &str) -> Result<SpectralTriple, Valu
         let fx = windowed_dft(&x, *start, &cfg.window)?;
         let fy = windowed_dft(&y, *start, &cfg.window)?;
         for k in 0..len {
-            pxx[k] += fx[k].abs2() / cfg.window_energy;
-            pyy[k] += fy[k].abs2() / cfg.window_energy;
-            cross[k] = cross[k].add(fx[k].mul(fy[k].conj()).scale(1.0 / cfg.window_energy));
+            pxx[k] += fx[k].abs2() / len as f64;
+            pyy[k] += fy[k].abs2() / len as f64;
+            cross[k] = cross[k].add(fx[k].conj().mul(fy[k]).scale(1.0 / len as f64));
         }
     }
     let scale = 1.0 / cfg.segments as f64;

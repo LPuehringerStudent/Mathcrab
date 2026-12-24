@@ -127,6 +127,7 @@ pub(crate) fn dispatch(
             uniform_quantile(real_scalar(x, "a probability")?, a, b)
         }),
         "runif" => builtin_runif(args, rng),
+        "gaussn" | "onefn" | "whiten" => builtin_noise(name, args, rng),
         // Exponential
         "dexp" => map_first("dexp", args, 2, |x, p| {
             let r = positive_param(p, 0, "rate")?;
@@ -1577,6 +1578,24 @@ fn builtin_rnorm(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
         out.push(mu + sigma * standard_normal(rng));
     }
     super::real_vector_value(out)
+}
+
+/// `n` samples of Gaussian, 1/f or uniform white noise around zero.
+fn builtin_noise(name: &str, args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {
+    let (count, _) = sample_count(args, name, 1)?;
+    if count < 2 {
+        return Err(ValueError::InvalidArgument("must be >= 2".into()));
+    }
+    let samples = (0..count).map(|_| match name {
+        "whiten" => uniform(rng) - 0.5,
+        _ => standard_normal(rng),
+    });
+    let samples: Vec<f64> = samples.collect();
+    super::real_vector_value(if name == "onefn" {
+        super::signal::pink_noise(&samples)?
+    } else {
+        samples
+    })
 }
 
 fn builtin_runif(args: &[Value], rng: &AtomicU64) -> Result<Value, ValueError> {

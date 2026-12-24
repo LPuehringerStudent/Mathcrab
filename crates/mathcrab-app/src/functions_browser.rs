@@ -37,6 +37,8 @@ pub enum FunctionBrowserGroup {
     DifferentialEquations,
     /// Fourier transforms, signal windows, and spectral analysis.
     FourierSignal,
+    /// Design and use of digital filters.
+    DigitalFilters,
     /// Financial functions.
     Finance,
     /// String functions.
@@ -63,6 +65,7 @@ impl FunctionBrowserGroup {
         Self::Solving,
         Self::DifferentialEquations,
         Self::FourierSignal,
+        Self::DigitalFilters,
         Self::Finance,
         Self::String,
         Self::FileAccess,
@@ -84,6 +87,7 @@ impl FunctionBrowserGroup {
             Self::Solving => "Solving",
             Self::DifferentialEquations => "Differential Equations",
             Self::FourierSignal => "Fourier/Signal",
+            Self::DigitalFilters => "Digital Filters",
             Self::Finance => "Finance",
             Self::String => "String",
             Self::FileAccess => "File Access",
@@ -115,6 +119,7 @@ impl FunctionBrowserGroup {
             Self::Solving => &[FunctionCategory::Solving],
             Self::DifferentialEquations => &[FunctionCategory::DifferentialEquations],
             Self::FourierSignal => &[FunctionCategory::Signal],
+            Self::DigitalFilters => &[FunctionCategory::Filters],
             Self::Finance => &[FunctionCategory::Finance],
             Self::String => &[FunctionCategory::String],
             Self::FileAccess => &[FunctionCategory::FileAccess],
