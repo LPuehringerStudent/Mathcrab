@@ -24,7 +24,7 @@ pub use calculus::{
     MAX_LIMIT_STEPS, MAX_ROMBERG_DEPTH, MAX_SUM_PRODUCT_ITERATIONS, RealBound,
 };
 pub use error::{EvalError, ValueError};
-pub use eval::Environment;
+pub use eval::{Environment, Equation, is_differential_block_call};
 pub use label::NameLabel;
 pub use linalg::MAX_MATRIX_LEN;
 pub use mathcrab_units::{

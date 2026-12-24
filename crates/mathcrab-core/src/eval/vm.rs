@@ -13,6 +13,7 @@
 //! checks as well. The same places turn negative zero into the canonical one.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ast::CompareOp;
 use crate::hash::FastHash;
@@ -471,12 +472,13 @@ impl<'k> Machine<'k> {
         &mut self,
         code: &Code,
         remaining: &mut usize,
+        stop: Option<&AtomicBool>,
         depth: usize,
     ) -> Option<Exit> {
         if code.arity > 0 {
-            self.execute::<true>(code, remaining, depth, &mut || None)
+            self.execute::<true>(code, remaining, stop, depth, &mut || None)
         } else {
-            self.execute::<false>(code, remaining, depth, &mut || None)
+            self.execute::<false>(code, remaining, stop, depth, &mut || None)
         }
     }
 
@@ -489,6 +491,7 @@ impl<'k> Machine<'k> {
         &mut self,
         code: &Code,
         remaining: &mut usize,
+        stop: Option<&AtomicBool>,
         variable: Option<Reg>,
         first: f64,
         mut next: impl FnMut() -> Option<f64>,
@@ -498,7 +501,7 @@ impl<'k> Machine<'k> {
             self.registers[usize::from(variable)] = first;
         }
         let mut load = || next().map(|item| (variable, item));
-        let exit = self.execute::<false>(code, remaining, 0, &mut load);
+        let exit = self.execute::<false>(code, remaining, stop, 0, &mut load);
         if exit.is_none() {
             self.roll_back(code);
         }
@@ -512,11 +515,14 @@ impl<'k> Machine<'k> {
         &mut self,
         code: &Code,
         budget: &mut usize,
+        stop: Option<&AtomicBool>,
         depth: usize,
         next: &mut impl FnMut() -> Option<(Option<Reg>, f64)>,
     ) -> Option<Exit> {
         let ops = code.ops.as_slice();
         let mut remaining = *budget;
+        // Leaving the code hands over to the interpreter, which reports the stop.
+        let stopped = || stop.is_some_and(|stop| stop.load(Ordering::Relaxed));
         let mut pc = 0;
         // Only recursive code uses these.
         let mut depth = depth;
@@ -643,11 +649,19 @@ impl<'k> Machine<'k> {
                     let step = escape(r!(second))? - first;
                     *self.walks.get_mut(usize::from(walk))? = RealWalk::new(first, step, last)?;
                 }
-                Op::Next { walk, d, done } => match self.walks.get_mut(usize::from(walk))?.next() {
-                    Some(item) => r!(d) = item,
-                    None => pc = usize::from(done),
-                },
+                Op::Next { walk, d, done } => {
+                    if stopped() {
+                        return None;
+                    }
+                    match self.walks.get_mut(usize::from(walk))?.next() {
+                        Some(item) => r!(d) = item,
+                        None => pc = usize::from(done),
+                    }
+                }
                 Op::NextBatch { batch, d, done } => {
+                    if stopped() {
+                        return None;
+                    }
                     pc = match self.run_batches(code, batch, d, &mut remaining)? {
                         true => usize::from(done),
                         false => pc,

@@ -64,6 +64,8 @@ pub enum ValueError {
         /// Maximum allowed depth.
         limit: usize,
     },
+    /// The evaluation was stopped from outside.
+    Stopped,
     /// A program block exceeded its deterministic execution-step budget.
     ProgramStepLimitExceeded {
         /// Maximum number of program steps allowed.
@@ -129,6 +131,7 @@ impl fmt::Display for ValueError {
                     "recursion limit of {limit} exceeded while calling {name}"
                 )
             }
+            Self::Stopped => write!(f, "the calculation was stopped"),
             Self::ProgramStepLimitExceeded { limit } => {
                 write!(f, "program execution exceeded the maximum of {limit} steps")
             }

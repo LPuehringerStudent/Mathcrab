@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- All of Mathcad's differential equation solvers: `Adams` (variable order),
+  `AdamsBDF`, `BDF`, `Radau`, `Rkadapt`, `rkfixed`, `Bulstoer`, `Stiffb`,
+  `Stiffr`, `statespace`, `sbval`, `bvalfit`, `numol`, `relax`, `multigrid` and
+  the rest of the family. `Odesolve` and `Pdesolve` are written as equations in
+  a solve block, with derivatives, conditions and units as in a textbook
+  (#217).
+- Everything a solve block finds can be used below it: the unknowns, the name
+  in `a := Find(x)`, and the functions found by `Odesolve` and `Pdesolve`, also
+  in plots (#217).
+- Long calculations go on in the background. The worksheet stays usable,
+  results appear one after the other, and the status bar shows `Calculating…`
+  with a button that stops the calculation. What was stopped waits until it is
+  changed or needed, or until Calculate is pressed (#217).
 - Plots have all of Mathcad's trace types: line, column, bar, stem, step,
   waterfall, error bars, box and effects. The line and the symbol of a trace
   are chosen separately, columns, bars and boxes of several traces stand side

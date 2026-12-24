@@ -33,6 +33,8 @@ enum Calculation {
     Done,
     /// Automatic calculation is off and something has changed.
     Waiting,
+    /// A long calculation goes on in the background.
+    Running,
 }
 
 impl Calculation {
@@ -81,7 +83,11 @@ impl MathcrabApp {
             (selected > 0).then(|| format!("{} selected", counted(selected, "block")))
         };
         StatusView {
-            calculation: Calculation::of(&summary, self.evaluator.needs_calculation()),
+            calculation: if self.evaluator.is_running() {
+                Calculation::Running
+            } else {
+                Calculation::of(&summary, self.evaluator.needs_calculation())
+            },
             errors: self.error_trace.len(),
             restart_errors: self.error_trace.current().is_some()
                 && self.error_trace.current() == self.error_trace.errors().last().copied(),
@@ -103,6 +109,14 @@ pub(super) fn show_status_bar(ui: &mut Ui, view: &StatusView, actions: &mut Vec<
             Calculation::Nothing => {}
             Calculation::Done => {
                 tool_label(ui, "Calculated").on_hover_text("All results are up to date");
+            }
+            Calculation::Running => {
+                ui.add(egui::Spinner::new().size(12.0));
+                let tool = Tool::new(Icon::Stop, "Calculating…");
+                let hint = "You can keep working. Click to stop the calculation";
+                if ui.add(tool).on_hover_text(hint).clicked() {
+                    actions.push(RibbonAction::StopAllCalculations);
+                }
             }
             Calculation::Waiting => {
                 let calculate = RibbonAction::RecalculateNow;

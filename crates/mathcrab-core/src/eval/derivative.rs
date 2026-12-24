@@ -85,6 +85,7 @@ impl Derivative for UserDerivative<'_> {
         y: &[f64],
         out: &mut [f64],
     ) -> Result<(), ValueError> {
+        self.env.check_stopped()?;
         if self.eval_compiled(metas, x, y, out).is_some() {
             return Ok(());
         }
