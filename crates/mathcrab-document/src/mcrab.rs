@@ -161,6 +161,7 @@ use crate::settings::{
     ResultFormat, ResultFormatOverride, SettingsError, TableCoordinate, TableSize, UnitFormat,
     UnitFormatOverride, ZeroOverZeroPolicy,
 };
+use crate::text_styles::{MAX_TEXT_STYLE_NAME_BYTES, MAX_TEXT_STYLES, TextStyle, TextStyles};
 use crate::{
     Area, ChoiceColumn, ChoiceRow, ChoiceStyle, ControlKind, ControlRegion, GridSize,
     HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRichText,
@@ -1797,6 +1798,7 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
         page_presentation,
         page_margins,
         text_defaults,
+        text_styles,
         math_format,
     } = parse_worksheet_settings(require_field(object, "settings", &JsonPath::DOCUMENT)?)?;
     let header_footer = match object.get("header_footer") {
@@ -1847,6 +1849,7 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
         page_presentation,
         page_margins,
         text_defaults,
+        text_styles,
         math_format,
         metadata,
         region_sizes,
@@ -1962,6 +1965,7 @@ struct WorksheetSettings {
     page_presentation: PagePresentation,
     page_margins: Option<PageMargins>,
     text_defaults: TextDefaults,
+    text_styles: TextStyles,
     math_format: MathFormat,
 }
 
@@ -1978,6 +1982,7 @@ fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, Mcra
             "page_presentation",
             "page_margins",
             "text_defaults",
+            "text_styles",
             "math_format",
         ],
         &JsonPath::Root("settings"),
@@ -2023,6 +2028,10 @@ fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, Mcra
         Some(value) => parse_text_defaults(value, &JsonPath::Root("settings.text_defaults"))?,
         None => TextDefaults::default(),
     };
+    let text_styles = match object.get("text_styles") {
+        Some(value) => parse_text_styles(value, &JsonPath::Root("settings.text_styles"))?,
+        None => TextStyles::default(),
+    };
     let math_format = optional_math_format(object, &JsonPath::Root("settings"))?;
     Ok(WorksheetSettings {
         settings: Settings {
@@ -2035,8 +2044,75 @@ fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, Mcra
         page_presentation,
         page_margins,
         text_defaults,
+        text_styles,
         math_format,
     })
+}
+
+fn parse_text_styles(value: &JsonValue, path: &JsonPath<'_>) -> Result<TextStyles, McrabError> {
+    let array = value
+        .as_array()
+        .ok_or_else(|| validation(path, "expected an array of text styles"))?;
+    if array.len() > MAX_TEXT_STYLES {
+        return Err(validation(
+            path,
+            format!("more than {MAX_TEXT_STYLES} text styles"),
+        ));
+    }
+    let mut styles = TextStyles::default();
+    for (index, value) in array.iter().enumerate() {
+        let path = &index_path(path, index);
+        let object = expect_object(value, path)?;
+        check_unknown_fields(object, &["name", "paragraph", "format"], path)?;
+        let name = require_string(object, "name", path)?.to_owned();
+        let paragraph = match object.get("paragraph") {
+            Some(value) => parse_paragraph_style(value, &child_path(path, "paragraph"))?,
+            None => ParagraphStyle::default(),
+        };
+        let format = match object.get("format") {
+            Some(value) => parse_text_run_style(value, &child_path(path, "format"))?,
+            None => TextRunStyle::default(),
+        };
+        let style = TextStyle {
+            id: paragraph.style_name,
+            name,
+            format,
+            alignment: paragraph.alignment,
+            list_kind: paragraph.list_kind,
+            indent_level: paragraph.indent_level,
+        };
+        validate_text_style(&style, &styles, path)?;
+        styles.insert(style);
+    }
+    Ok(styles)
+}
+
+/// Check that `style` can stand beside the `other` styles of a worksheet.
+fn validate_text_style(
+    style: &TextStyle,
+    others: &TextStyles,
+    path: &JsonPath<'_>,
+) -> Result<(), McrabError> {
+    let name = child_path(path, "name");
+    if style.name.trim().is_empty() || style.name.len() > MAX_TEXT_STYLE_NAME_BYTES {
+        return Err(validation(name, "the name is empty or too long"));
+    }
+    if others.is_changed(style.id) {
+        return Err(validation(path, "the text style is there twice"));
+    }
+    if others.is_name_taken(&style.name, Some(style.id)) {
+        return Err(validation(
+            name,
+            format!("two text styles are called {:?}", style.name),
+        ));
+    }
+    if style.format.script != TextScript::Normal {
+        return Err(validation(
+            child_path(path, "format"),
+            "a text style cannot be a subscript or superscript",
+        ));
+    }
+    Ok(())
 }
 
 /// Read the `math_format` of a worksheet or region, if there is one.
@@ -7006,6 +7082,7 @@ impl CanonicalWriter {
                 &JsonPath::Root("settings.text_defaults"),
             )?;
         }
+        self.write_text_styles(&worksheet.text_styles)?;
         self.write_math_format(&worksheet.math_format, 2, &JsonPath::Root("settings"))?;
         self.out.push('\n');
         self.push_indent(1);
@@ -7119,6 +7196,58 @@ impl CanonicalWriter {
         self.out.push('\n');
         self.push_indent(indent);
         self.out.push('}');
+        Ok(())
+    }
+
+    fn write_text_styles(&mut self, styles: &TextStyles) -> Result<(), McrabError> {
+        if styles.own().is_empty() {
+            return Ok(());
+        }
+        let root = &JsonPath::Root("settings.text_styles");
+        if styles.own().len() > MAX_TEXT_STYLES {
+            return Err(validation(root, "too many text styles"));
+        }
+        self.out.push_str(",\n");
+        self.push_indent(2);
+        self.out.push_str("\"text_styles\": [");
+        let mut before = TextStyles::default();
+        for (index, style) in styles.own().iter().enumerate() {
+            let path = &index_path(root, index);
+            validate_text_style(style, &before, path)?;
+            before.insert(style.clone());
+            self.out.push_str(if index == 0 { "\n" } else { ",\n" });
+            self.push_indent(3);
+            self.out.push_str("{\n");
+            self.push_indent(4);
+            self.out.push_str("\"name\": ");
+            self.push_json_string(&style.name, &child_path(path, "name"))?;
+            let paragraph = ParagraphStyle {
+                alignment: style.alignment,
+                list_kind: style.list_kind,
+                indent_level: style.indent_level,
+                style_name: style.id,
+            };
+            if !paragraph.is_default() {
+                self.out.push_str(",\n");
+                self.push_indent(4);
+                self.out.push_str("\"paragraph\": ");
+                self.write_paragraph_style(&paragraph, 4, 5, &child_path(path, "paragraph"))?;
+            }
+            if !style.format.is_default() {
+                let path = &child_path(path, "format");
+                validate_text_run_style(&style.format, path)?;
+                self.out.push_str(",\n");
+                self.push_indent(4);
+                self.out.push_str("\"format\": ");
+                self.write_text_run_style(&style.format, 4, 5, path)?;
+            }
+            self.out.push('\n');
+            self.push_indent(3);
+            self.out.push('}');
+        }
+        self.out.push('\n');
+        self.push_indent(2);
+        self.out.push(']');
         Ok(())
     }
 
@@ -7837,7 +7966,7 @@ impl CanonicalWriter {
         if style.style_name != NamedTextStyle::Normal {
             self.separate_field(&mut first, field_indent);
             self.out.push_str("\"style_name\": ");
-            self.push_json_string(style.style_name.as_str(), &child_path(path, "style_name"))?;
+            self.push_json_string(&style.style_name.token(), &child_path(path, "style_name"))?;
         }
         self.out.push('\n');
         self.push_indent(indent);

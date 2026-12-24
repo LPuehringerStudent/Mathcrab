@@ -16,6 +16,7 @@
 //! [`RichTextDocument::plain_text`] joins paragraph text back together.
 
 use mathcrab_core::Statement;
+use std::borrow::Cow;
 
 /// Maximum number of paragraphs accepted in one rich text document.
 pub const MAX_RICH_TEXT_PARAGRAPHS: usize = 10_000;
@@ -116,7 +117,7 @@ impl ListKind {
 }
 
 /// Named paragraph text style exposed by Mathcad's text styles collection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum NamedTextStyle {
     /// Body text style (default).
     #[default]
@@ -129,30 +130,62 @@ pub enum NamedTextStyle {
     Heading2,
     /// Third-level heading style.
     Heading3,
+    /// Smaller line below a title.
+    Subtitle,
+    /// Style that a worksheet adds, see [`crate::TextStyles`].
+    Custom(u32),
 }
 
 impl NamedTextStyle {
+    /// The styles every worksheet has, in the order they are shown.
+    pub const BUILT_IN: [Self; 6] = [
+        Self::Normal,
+        Self::Title,
+        Self::Subtitle,
+        Self::Heading1,
+        Self::Heading2,
+        Self::Heading3,
+    ];
+
     /// Canonical `.mcrab` token for this named style.
-    pub const fn as_str(self) -> &'static str {
-        match self {
+    pub fn token(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             Self::Normal => "normal",
             Self::Title => "title",
+            Self::Subtitle => "subtitle",
             Self::Heading1 => "heading1",
             Self::Heading2 => "heading2",
             Self::Heading3 => "heading3",
-        }
+            Self::Custom(id) => return Cow::Owned(format!("custom-{id:08x}")),
+        })
     }
 
     /// Parse a canonical `.mcrab` named-style token.
     pub fn parse(token: &str) -> Option<Self> {
-        match token {
-            "normal" => Some(Self::Normal),
-            "title" => Some(Self::Title),
-            "heading1" => Some(Self::Heading1),
-            "heading2" => Some(Self::Heading2),
-            "heading3" => Some(Self::Heading3),
+        if let Some(id) = token.strip_prefix("custom-") {
+            let digits = id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            let id = u32::from_str_radix(id, 16).ok().filter(|_| id.len() == 8);
+            return id.filter(|_| digits).map(Self::Custom);
+        }
+        (Self::BUILT_IN.into_iter()).find(|style| style.token() == token)
+    }
+
+    /// Number of a style that a worksheet adds.
+    pub const fn custom_id(self) -> Option<u32> {
+        match self {
+            Self::Custom(id) => Some(id),
             _ => None,
         }
+    }
+
+    /// Id for an added style called `name`.
+    pub fn from_name(name: &str) -> Self {
+        // FNV-1a, which must stay the same because files hold the result.
+        let name = name.trim().to_lowercase();
+        let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        });
+        Self::Custom(hash)
     }
 }
 
@@ -568,8 +601,10 @@ mod tests {
             NamedTextStyle::Heading1,
             NamedTextStyle::Heading2,
             NamedTextStyle::Heading3,
+            NamedTextStyle::Subtitle,
+            NamedTextStyle::from_name("Note"),
         ] {
-            assert_eq!(NamedTextStyle::parse(style.as_str()), Some(style));
+            assert_eq!(NamedTextStyle::parse(&style.token()), Some(style));
         }
         for script in [
             TextScript::Normal,

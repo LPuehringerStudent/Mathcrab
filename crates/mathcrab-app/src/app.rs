@@ -165,6 +165,7 @@ mod shortcuts;
 mod small_dialogs;
 mod status_bar;
 mod text_format;
+mod text_styles;
 
 use canvas::{CrosshairStep, RegionChromePaint, RegionDrag, paint_region_chrome};
 use chrome::{DocumentTab, MenuRow, TabStripAction, Tool};
@@ -1205,6 +1206,7 @@ pub struct MathcrabApp {
     find_last_revision: u64,
     find_last_structure_revision: u64,
     hyperlink_dialog: Option<HyperlinkDialogState>,
+    text_style_dialog: Option<text_styles::TextStyleDialog>,
     history: DocumentHistory,
     placement: Option<RegionTool>,
     insertion: Option<InsertionPoint>,
@@ -1353,6 +1355,7 @@ impl MathcrabApp {
             find_last_revision: u64::MAX,
             find_last_structure_revision: u64::MAX,
             hyperlink_dialog: None,
+            text_style_dialog: None,
             history: DocumentHistory::default(),
             placement: None,
             insertion: None,
@@ -2120,6 +2123,7 @@ impl MathcrabApp {
         self.workspace.cancel_pending_close();
         self.dialog_focus_pending = false;
         self.hyperlink_dialog = None;
+        self.text_style_dialog = None;
     }
 
     /// Whether the page-setup modal is currently open.
@@ -2144,6 +2148,7 @@ impl MathcrabApp {
             || self.shortcuts_dialog_open
             || self.about_dialog_open
             || self.hyperlink_dialog.is_some()
+            || self.text_style_dialog.is_some()
             || self.table_editor.is_some()
             || self.workspace.pending_close().is_some()
     }
@@ -2339,6 +2344,7 @@ impl MathcrabApp {
         self.find_last_revision = u64::MAX;
         self.find_last_structure_revision = u64::MAX;
         self.hyperlink_dialog = None;
+        self.text_style_dialog = None;
     }
 
     /// Open a `.mcrab` path, keeping the previous document on failure.
@@ -5529,6 +5535,8 @@ impl MathcrabApp {
             }
         };
         if applied {
+            // A message about the change no longer holds.
+            self.status_notice = None;
             if let Some(active_id) = self.editor.active_region()
                 && self.editor.region_is_math(active_id)
             {
@@ -5566,6 +5574,8 @@ impl MathcrabApp {
             }
         };
         if applied {
+            // A message about the change no longer holds.
+            self.status_notice = None;
             if let Some(active_id) = self.editor.active_region()
                 && self.editor.region_is_math(active_id)
             {
@@ -6703,6 +6713,7 @@ impl MathcrabApp {
             functions_open: self.functions_browser.is_open(),
             text: self.text_format(text_target),
             text_target,
+            text_styles: self.document.worksheet.text_styles.clone(),
             math: self.math_format(math_target),
             math_target,
             header_footer: self.header_footer_view(),
@@ -6907,6 +6918,9 @@ impl MathcrabApp {
         }
         for action in ribbon_output.math_formats {
             self.apply_math_format_action(&action);
+        }
+        if let Some(request) = ribbon_output.text_style {
+            self.open_text_style_dialog(request);
         }
         if ribbon_output.open_hyperlink {
             self.open_hyperlink_dialog();
@@ -8708,6 +8722,7 @@ impl MathcrabApp {
     fn show_dialogs(&mut self, ctx: &egui::Context) {
         self.show_find_panel(ctx);
         self.show_hyperlink_dialog(ctx);
+        self.show_text_style_dialog(ctx);
         self.show_page_setup_dialog(ctx);
         self.show_display_dialog(ctx);
         self.show_plot_titles(ctx);

@@ -144,7 +144,12 @@ impl Fixture {
             !egui::Popup::is_any_open(&self.harness.ctx),
             "{command} stays open after {entry}"
         );
-        self.content() != before
+        // A dialog is an effect too. It is closed for the next entry.
+        let dialog = self.harness.query_all_by_label("Cancel").next().is_some();
+        if dialog {
+            self.click("Cancel");
+        }
+        dialog || self.content() != before
     }
 
     /// Enabled buttons and check boxes inside `area`.

@@ -179,7 +179,7 @@ impl MathcrabApp {
         self.finish_structural("change new text", before)
     }
 
-    fn set_text_block_document(&mut self, id: u64, document: RichTextDocument) {
+    pub(super) fn set_text_block_document(&mut self, id: u64, document: RichTextDocument) {
         if let Some(region) = document_regions::find_region_mut(&mut self.document.worksheet, id) {
             region.kind = RegionKind::RichText(document.clone());
             self.editor.register_rich_text_region(id, &document);

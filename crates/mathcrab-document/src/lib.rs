@@ -19,6 +19,7 @@ pub mod mcrab;
 pub mod richtext;
 pub mod settings;
 pub mod symbolic;
+mod text_styles;
 
 pub use export::{
     ExportContext, worksheet_to_html, worksheet_to_html_with_context, worksheet_to_rtf,
@@ -57,6 +58,7 @@ pub use settings::{
     SettingsError, TableCoordinate, TableSize, UnitFormat, UnitFormatOverride, ZeroOverZeroPolicy,
     environment_for_settings,
 };
+pub use text_styles::{MAX_TEXT_STYLE_NAME_BYTES, MAX_TEXT_STYLES, TextStyle, TextStyles};
 
 /// Default page width in points (US Letter).
 pub const DEFAULT_PAGE_WIDTH_PT: f32 = 612.0;
@@ -1687,6 +1689,9 @@ pub struct Worksheet {
     pub page_margins: Option<PageMargins>,
     /// Look of new text blocks; omitted from canonical output when default.
     pub text_defaults: TextDefaults,
+    /// Named looks of paragraphs that the worksheet changes or adds. Use
+    /// [`Worksheet::set_text_style`] to change the text along with a style.
+    pub text_styles: TextStyles,
     /// Look of all math; omitted from canonical output when default.
     pub math_format: MathFormat,
     /// Free-form provenance/annotation map; omitted from canonical output when empty.
@@ -1709,6 +1714,7 @@ impl Default for Worksheet {
             page_presentation: PagePresentation::default(),
             page_margins: None,
             text_defaults: TextDefaults::default(),
+            text_styles: TextStyles::default(),
             math_format: MathFormat::default(),
             metadata: Metadata::new(),
             region_sizes: BTreeMap::new(),
@@ -1730,6 +1736,7 @@ impl PartialEq for Worksheet {
             && self.page_presentation == other.page_presentation
             && self.page_margins == other.page_margins
             && self.text_defaults == other.text_defaults
+            && self.text_styles == other.text_styles
             && self.math_format == other.math_format
             && self.metadata == other.metadata
             && self.region_sizes == other.region_sizes

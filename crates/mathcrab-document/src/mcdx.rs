@@ -95,6 +95,7 @@ use crate::settings::{
     ComplexDisplay, MatrixFormatOverride, NumberStyle, Radix, ResultFormat, ResultFormatOverride,
     TableCoordinate, TableSize, UnitFormatOverride, ZeroOverZeroPolicy,
 };
+use crate::text_styles::{MAX_TEXT_STYLE_NAME_BYTES, MAX_TEXT_STYLES, TextStyle};
 use crate::{
     Area, GridSize, HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRichText,
     HeaderFooterRun, HeaderFooterRunContent, ImageContent, ImageFormat, ImageSource,
@@ -119,6 +120,9 @@ const FOOTER_PART: &str = "mathcad/footer.xml";
 const HEADERS_PART: &str = "mathcad/headers.xml";
 /// OPC part holding multi-section footers.
 const FOOTERS_PART: &str = "mathcad/footers.xml";
+
+/// Size of normal text in Mathcad Prime in points.
+const PRIME_TEXT_SIZE: f32 = 11.0;
 
 /// Paper color of a new worksheet in Mathcad Prime.
 const PRIME_PAPER: [u8; 3] = [0xf6, 0xfa, 0xf6];
@@ -389,6 +393,7 @@ fn read_mcdx_impl<R: Read + Seek>(reader: R, lenient: bool) -> Result<ImportRepo
 
     import_calculation_settings(&mut worksheet, &mut parts, &mut warnings)?;
     import_presentation_settings(&mut worksheet, &mut parts, &mut warnings)?;
+    worksheet.settle_imported_text_styles();
     import_header_footer_parts(&mut worksheet, &mut parts, &mut warnings)?;
     paginate_imported_regions(&mut worksheet, &mut warnings);
     if lenient {
@@ -1195,8 +1200,11 @@ fn parse_named_text_style(raw: &str) -> Option<NamedTextStyle> {
         "heading1" => Some(NamedTextStyle::Heading1),
         "heading2" => Some(NamedTextStyle::Heading2),
         "heading3" => Some(NamedTextStyle::Heading3),
-        "normal" | "body" | "subtitle" => Some(NamedTextStyle::Normal),
-        _ => None,
+        "subtitle" => Some(NamedTextStyle::Subtitle),
+        "normal" | "body" => Some(NamedTextStyle::Normal),
+        "" => None,
+        // Styles added by the worksheet are named by their key.
+        _ => Some(NamedTextStyle::from_name(raw)),
     }
 }
 
@@ -4536,6 +4544,102 @@ fn parse_text_defaults(node: Node<'_, '_>) -> TextDefaults {
     }
 }
 
+/// Text styles that only describe how blocks without a style look.
+const LAYOUT_TEXT_STYLES: [&str; 3] =
+    [CONTENT_TEXT_STYLE, "headerLayoutStyle", "footerLayoutStyle"];
+
+fn text_style_key<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    attr_local(node, "style-key").or_else(|| attr_local(node, "name"))
+}
+
+/// Read the named styles below the `textRendering` element.
+fn import_text_styles(worksheet: &mut Worksheet, rendering: Node<'_, '_>) {
+    let nodes: Vec<Node<'_, '_>> = rendering
+        .descendants()
+        .filter(|node| local_name(*node) == "textStyle")
+        .filter(|node| text_style_key(*node).is_some_and(|key| !LAYOUT_TEXT_STYLES.contains(&key)))
+        .take(MAX_TEXT_STYLES)
+        .collect();
+    for node in &nodes {
+        let Some(id) = text_style_key(*node).and_then(parse_named_text_style) else {
+            continue;
+        };
+        let mut style = TextStyle::built_in(NamedTextStyle::Normal);
+        style.id = id;
+        // The styles this one is based on, starting with the most general.
+        let mut chain = vec![*node];
+        while let Some(base) = attr_local(chain[chain.len() - 1], "based-on-key")
+            .and_then(|key| {
+                nodes
+                    .iter()
+                    .find(|node| text_style_key(**node) == Some(key))
+            })
+            .filter(|base| !chain.contains(base))
+        {
+            chain.push(*base);
+        }
+        for node in chain.into_iter().rev() {
+            apply_text_style_attrs(node, &mut style);
+        }
+        style.format.font_size.get_or_insert(PRIME_TEXT_SIZE);
+        style.name = match id.custom_id() {
+            Some(_) => attr_local(*node, "name")
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            None => TextStyle::built_in(id).name,
+        };
+        if style.name.is_empty()
+            || style.name.len() > MAX_TEXT_STYLE_NAME_BYTES
+            || worksheet.text_styles.is_name_taken(&style.name, Some(id))
+        {
+            style.name = worksheet.text_styles.free_name("Style");
+        }
+        worksheet.text_styles.insert(style);
+    }
+}
+
+/// Take over what a `textStyle` element says about a style.
+fn apply_text_style_attrs(node: Node<'_, '_>, style: &mut TextStyle) {
+    let look = parse_text_defaults(node);
+    let has = |name: &str| attr_local(node, name).is_some();
+    let format = &mut style.format;
+    if look.style.font_family.is_some() {
+        format.font_family = look.style.font_family;
+    }
+    if look.style.font_size.is_some() {
+        format.font_size = look.style.font_size;
+    }
+    if has("font-weight") {
+        format.bold = look.style.bold;
+    }
+    if has("font-style") {
+        format.italic = look.style.italic;
+    }
+    if (node.descendants()).any(|part| local_name(part).eq_ignore_ascii_case("textDecorations")) {
+        format.underline = look.style.underline;
+        format.strikethrough = look.style.strikethrough;
+    }
+    if has("foreground") {
+        format.color = look.style.color;
+    }
+    if has("background") {
+        format.highlight = look.background;
+    }
+    if let Some(alignment) = attr_local(node, "text-align").and_then(parse_text_alignment) {
+        style.alignment = alignment;
+    }
+    if let Some(marker) = attr_local(node, "marker-style") {
+        style.list_kind = match marker.trim().to_ascii_lowercase().as_str() {
+            "none" | "" => ListKind::None,
+            "decimal" | "lowerlatin" | "upperlatin" | "lowerroman" | "upperroman" => {
+                ListKind::Numbered
+            }
+            _ => ListKind::Bullet,
+        };
+    }
+}
+
 fn import_presentation_settings<R: Read + Seek>(
     worksheet: &mut Worksheet,
     parts: &mut McdxParts<'_, R>,
@@ -4686,6 +4790,7 @@ fn import_presentation_settings<R: Read + Seek>(
                 }) {
                     worksheet.text_defaults = parse_text_defaults(style);
                 }
+                import_text_styles(worksheet, child);
             }
             "mathRendering" => {
                 if let Some(formatting) = child
