@@ -63,6 +63,7 @@ pub mod rich_text_editor;
 pub mod scheduler;
 pub mod session;
 pub mod solve_block_ui;
+pub mod spelling;
 pub mod startup;
 pub mod struct_editor;
 pub mod symbolic_bridge;

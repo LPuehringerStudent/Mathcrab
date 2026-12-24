@@ -532,7 +532,36 @@ impl MathcrabApp {
 
     /// Address of the link at a point of the worksheet.
     pub(super) fn link_at(&self, doc_point: Point, painter: &egui::Painter) -> Option<String> {
+        let has_links = |document: &RichTextDocument| {
+            let mut inlines = (document.paragraphs.iter()).flat_map(|text| &text.inlines);
+            inlines.any(|inline| matches!(inline, InlineNode::Hyperlink { .. }))
+        };
+        self.with_text_at(doc_point, painter, has_links, |_, _, layout, point| {
+            layout.link_at(point).map(str::to_owned)
+        })
+    }
+
+    /// Look at the text block at a point: `look` gets its id, its text, its
+    /// layout and the point inside the text. Blocks without anything `relevant`
+    /// are not laid out.
+    pub(super) fn with_text_at<R>(
+        &self,
+        doc_point: Point,
+        painter: &egui::Painter,
+        relevant: impl FnOnce(&RichTextDocument) -> bool,
+        look: impl FnOnce(u64, &RichTextDocument, &RichTextLayout, Point) -> Option<R>,
+    ) -> Option<R> {
         let id = self.sheet.hit_test(doc_point)?;
+        let region = self.sheet.regions.iter().find(|region| region.id == id)?;
+        let RegionDisplayKind::RichText {
+            document, outcomes, ..
+        } = &region.kind
+        else {
+            return None;
+        };
+        if !relevant(document) {
+            return None;
+        }
         if let Some(geometry) = &self.active_rich_geometry
             && geometry.region_id == id
             && self.editor.active_region() == Some(id)
@@ -541,18 +570,7 @@ impl MathcrabApp {
                 x: doc_point.x - geometry.content_origin.x,
                 y: doc_point.y - geometry.content_origin.y,
             };
-            return geometry.layout.link_at(local).map(str::to_owned);
-        }
-        let region = self.sheet.regions.iter().find(|region| region.id == id)?;
-        let RegionDisplayKind::RichText {
-            document, outcomes, ..
-        } = &region.kind
-        else {
-            return None;
-        };
-        let mut inlines = (document.paragraphs.iter()).flat_map(|paragraph| &paragraph.inlines);
-        if !inlines.any(|inline| matches!(inline, InlineNode::Hyperlink { .. })) {
-            return None;
+            return look(id, document, &geometry.layout, local);
         }
         let origin = self.sheet.page_origin(region.page);
         let local = Point {
@@ -561,8 +579,8 @@ impl MathcrabApp {
         };
         let width = (region.bounds.width - 2.0 * REGION_PADDING).max(1.0);
         let zoom = self.model.view.zoom();
-        let layout = layout_rich_region(document, outcomes, width, painter, zoom, None, false);
-        layout.link_at(local).map(str::to_owned)
+        let layout = layout_rich_region(document, outcomes, width, painter, zoom, None, true);
+        look(id, document, &layout, local)
     }
 
     /// The block a tag command is about: the edited or the only selected one.

@@ -2556,6 +2556,7 @@ fn prefs_serialize_sanitizes_invalid_values_and_corrupt_binary_falls_back() {
         show_grid: true,
         redefinition_warnings: Default::default(),
         default_template: None,
+        language: Default::default(),
     };
     let text = serialize_preferences(&invalid);
     let parsed = parse_preferences(&text);

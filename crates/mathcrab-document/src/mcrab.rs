@@ -34,7 +34,8 @@
 //!   omitted when equal to their defaults so existing v0 files keep
 //!   byte-identical canonical output, and so is `text_defaults`
 //!   ([`crate::TextDefaults`], with `style` and `background`) and
-//!   `math_format` ([`crate::MathFormat`]). When present, missing subfields default
+//!   `math_format` ([`crate::MathFormat`]) and `spelling`
+//!   ([`crate::SpellingSettings`]). When present, missing subfields default
 //!   to those same values.
 //! - `header_footer` is omitted when equal to [`crate::HeaderFooterSet`]'s
 //!   default; when present it stores the four item collections, pagination
@@ -172,10 +173,10 @@ use crate::{
     HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRichText,
     HeaderFooterRun, HeaderFooterRunContent, HeaderFooterSet, ImageContent, ImageFormat,
     ImageSource, IncludeCopy, IncludeWorksheet, IncludedFile, MAX_CONTROL_COLUMNS,
-    MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS, MAX_CONTROL_TEXT_LEN, Metadata, Page, PageMargins,
-    PagePresentation, PageViewMode, PlotAxisExpressions, PlotRegion, Position, Region, RegionKind,
-    Settings, Size, SliderOrientation, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn,
-    TableData, UnitSystem, Worksheet,
+    MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS, MAX_CONTROL_TEXT_LEN, MAX_IGNORED_WORDS, Metadata,
+    Page, PageMargins, PagePresentation, PageViewMode, PlotAxisExpressions, PlotRegion, Position,
+    Region, RegionKind, Settings, Size, SliderOrientation, SolveBlock, SolveBlockChild,
+    SolveBlockRole, SpellingSettings, TableColumn, TableData, UnitSystem, Worksheet,
 };
 
 /// Literal value of the top-level `format` field.
@@ -1819,6 +1820,7 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
         text_defaults,
         text_styles,
         math_format,
+        spelling,
     } = parse_worksheet_settings(require_field(object, "settings", &JsonPath::DOCUMENT)?)?;
     let header_footer = match object.get("header_footer") {
         Some(value) => parse_header_footer(value)?,
@@ -1870,6 +1872,7 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
         text_defaults,
         text_styles,
         math_format,
+        spelling,
         metadata,
         region_sizes,
         region_pages,
@@ -1986,6 +1989,7 @@ struct WorksheetSettings {
     text_defaults: TextDefaults,
     text_styles: TextStyles,
     math_format: MathFormat,
+    spelling: SpellingSettings,
 }
 
 fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, McrabError> {
@@ -2003,6 +2007,7 @@ fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, Mcra
             "text_defaults",
             "text_styles",
             "math_format",
+            "spelling",
         ],
         &JsonPath::Root("settings"),
     )?;
@@ -2052,6 +2057,10 @@ fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, Mcra
         None => TextStyles::default(),
     };
     let math_format = optional_math_format(object, &JsonPath::Root("settings"))?;
+    let spelling = match object.get("spelling") {
+        Some(value) => parse_spelling(value, &JsonPath::Root("settings.spelling"))?,
+        None => SpellingSettings::default(),
+    };
     Ok(WorksheetSettings {
         settings: Settings {
             unit_system,
@@ -2065,6 +2074,7 @@ fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, Mcra
         text_defaults,
         text_styles,
         math_format,
+        spelling,
     })
 }
 
@@ -2180,6 +2190,49 @@ fn parse_text_defaults(value: &JsonValue, path: &JsonPath<'_>) -> Result<TextDef
         style,
         background: optional_hex_color(object, "background", path)?,
     })
+}
+
+fn parse_spelling(value: &JsonValue, path: &JsonPath<'_>) -> Result<SpellingSettings, McrabError> {
+    let object = expect_object(value, path)?;
+    check_unknown_fields(object, &["enabled", "language", "ignored"], path)?;
+    let language = match object.get("language") {
+        Some(_) => Some(require_string(object, "language", path)?.to_owned()),
+        None => None,
+    };
+    let ignored_path = child_path(path, "ignored");
+    let not_words = || validation(ignored_path, "expected a list of words");
+    let ignored = match object.get("ignored") {
+        Some(value) => (value.as_array().ok_or_else(not_words)?.iter())
+            .map(|word| word.as_str().map(str::to_owned).ok_or_else(not_words))
+            .collect::<Result<_, _>>()?,
+        None => Default::default(),
+    };
+    let settings = SpellingSettings {
+        enabled: optional_bool(object, "enabled", path)?.unwrap_or(true),
+        language,
+        ignored,
+    };
+    validate_spelling(&settings, path)?;
+    Ok(settings)
+}
+
+fn validate_spelling(settings: &SpellingSettings, path: &JsonPath<'_>) -> Result<(), McrabError> {
+    if let Some(tag) = &settings.language
+        && !SpellingSettings::is_language_tag(tag)
+    {
+        return Err(validation(
+            child_path(path, "language"),
+            "not a language tag",
+        ));
+    }
+    let words = &settings.ignored;
+    if words.len() > MAX_IGNORED_WORDS || !words.iter().all(|w| SpellingSettings::is_ignorable(w)) {
+        return Err(validation(
+            child_path(path, "ignored"),
+            "too many words, or not a word",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_page_margins(value: &JsonValue, path: &JsonPath<'_>) -> Result<PageMargins, McrabError> {
@@ -7217,6 +7270,7 @@ impl CanonicalWriter {
         }
         self.write_text_styles(&worksheet.text_styles)?;
         self.write_math_format(&worksheet.math_format, 2, &JsonPath::Root("settings"))?;
+        self.write_spelling(&worksheet.spelling)?;
         self.out.push('\n');
         self.push_indent(1);
         self.out.push('}');
@@ -7328,6 +7382,42 @@ impl CanonicalWriter {
         }
         self.out.push('\n');
         self.push_indent(indent);
+        self.out.push('}');
+        Ok(())
+    }
+
+    fn write_spelling(&mut self, settings: &SpellingSettings) -> Result<(), McrabError> {
+        if *settings == SpellingSettings::default() {
+            return Ok(());
+        }
+        let path = &JsonPath::Root("settings.spelling");
+        validate_spelling(settings, path)?;
+        self.out.push_str(",\n");
+        self.push_indent(2);
+        self.out.push_str("\"spelling\": {\n");
+        self.push_indent(3);
+        self.out.push_str("\"enabled\": ");
+        self.push_bool(settings.enabled);
+        if let Some(language) = &settings.language {
+            self.out.push_str(",\n");
+            self.push_indent(3);
+            self.out.push_str("\"language\": ");
+            self.push_json_string(language, path)?;
+        }
+        if !settings.ignored.is_empty() {
+            self.out.push_str(",\n");
+            self.push_indent(3);
+            self.out.push_str("\"ignored\": [");
+            for (index, word) in settings.ignored.iter().enumerate() {
+                if index > 0 {
+                    self.out.push_str(", ");
+                }
+                self.push_json_string(word, path)?;
+            }
+            self.out.push(']');
+        }
+        self.out.push('\n');
+        self.push_indent(2);
         self.out.push('}');
         Ok(())
     }

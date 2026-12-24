@@ -92,6 +92,8 @@ pub struct Preferences {
     pub redefinition_warnings: RedefinitionWarnings,
     /// Template of new worksheets, `None` for plain ones.
     pub default_template: Option<PathBuf>,
+    /// Language of the spell check for worksheets that do not name one.
+    pub language: crate::spelling::Language,
 }
 
 impl Default for Preferences {
@@ -106,6 +108,7 @@ impl Default for Preferences {
             show_grid: true,
             redefinition_warnings: RedefinitionWarnings::default(),
             default_template: None,
+            language: crate::spelling::Language::default(),
         }
     }
 }
@@ -246,6 +249,11 @@ pub fn parse_preferences(text: &str) -> Preferences {
             "margin_left" => {
                 prefs.page_setup.margins.left = parse_margin(value, prefs.page_setup.margins.left);
             }
+            "language" => {
+                if let Some(language) = crate::spelling::Language::for_tag(value.trim()) {
+                    prefs.language = language;
+                }
+            }
             "default_template" => {
                 prefs.default_template = Some(unescape_value(value))
                     .filter(|path| !path.is_empty())
@@ -274,11 +282,12 @@ pub fn serialize_preferences(prefs: &Preferences) -> String {
     let setup = prefs.page_setup.sanitized();
     let margins = setup.margins;
     let mut out = format!(
-        "theme={}\nzoom={zoom}\nautosave={}\nreduce_motion={}\nshow_grid={}\nredefinition_warnings={}\npage_size={}\norientation={}\nmargin_top={}\nmargin_right={}\nmargin_bottom={}\nmargin_left={}\n",
+        "theme={}\nzoom={zoom}\nautosave={}\nreduce_motion={}\nshow_grid={}\nlanguage={}\nredefinition_warnings={}\npage_size={}\norientation={}\nmargin_top={}\nmargin_right={}\nmargin_bottom={}\nmargin_left={}\n",
         prefs.theme.as_str(),
         prefs.autosave,
         prefs.reduce_motion,
         prefs.show_grid,
+        prefs.language.tag(),
         prefs.redefinition_warnings.to_text(),
         setup.size.as_str(),
         setup.orientation.as_str(),
@@ -364,6 +373,7 @@ mod tests {
             show_grid: false,
             redefinition_warnings: RedefinitionWarnings::NONE,
             default_template: Some(PathBuf::from("/tmp/Lab report.mcrabt")),
+            language: crate::spelling::Language::German,
         };
         save_preferences(&path, &prefs).unwrap();
         assert_eq!(load_preferences(&path), prefs);

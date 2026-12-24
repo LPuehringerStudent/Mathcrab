@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Spell check of text blocks in English (US and UK) and German, without a network
+  connection. Unknown words get a red wave, and the right-click menu has
+  suggestions, "Ignore in this worksheet" and "Add to dictionary". F7 goes to the
+  next mistake. "Spelling" on the Text tab switches the check on or off, sets the
+  language of the worksheet and lists your own words. Waves are never printed or
+  exported (#210).
 - "Excel data…" shows the cells of an Excel file. Select them with the mouse,
   choose the sheet, and it inserts the finished `READEXCEL` (#211).
 - "Keep a copy" in the right-click menu of an included worksheet stores its

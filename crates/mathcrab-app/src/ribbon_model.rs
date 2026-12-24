@@ -886,6 +886,18 @@ pub enum RibbonAction {
     EditControl,
     /// Open the dialog for the tag of the selected block.
     EditTag,
+    /// Switch the spell check of the worksheet on or off.
+    ToggleSpellCheck,
+    /// Check the text in a language.
+    SetProofingLanguage(crate::spelling::Language),
+    /// Select the next unknown word in the text.
+    NextMisspelling,
+    /// Open the window with the user's own words.
+    OpenDictionary,
+    /// Count the right-clicked word as right in this worksheet.
+    IgnoreMisspelling,
+    /// Add the right-clicked word to the user's dictionary.
+    AddToDictionary,
     /// Follow the link that was right-clicked.
     OpenLink,
     /// Copy the address of the link that was right-clicked.
