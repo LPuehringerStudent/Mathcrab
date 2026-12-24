@@ -1887,3 +1887,91 @@ fn ticks_and_their_values_can_be_hidden_and_formatted() {
     let (_, values, _) = count(&written);
     assert!(values.iter().any(|text| text == "2.00·10³"), "{values:?}");
 }
+
+/// Points of a trace, one list for each line.
+fn lines_of(statements: &[&str], trace: TraceSpec) -> Result<Vec<Vec<(f64, f64)>>, String> {
+    let mut env = Environment::new();
+    for statement in statements {
+        env.exec(&parse_statement(statement).unwrap()).unwrap();
+    }
+    let mut plot = Plot::xy();
+    plot.add_trace(trace);
+    let evaluated = evaluate_plot_with_env(&plot, &env, &PlotLimits::default())
+        .map_err(|error| error.to_string())?;
+    let points = |segment: &Vec<mathcrab_plot::PlotPoint>| {
+        let round = |value: f64| (value * 1e9).round() / 1e9;
+        segment.iter().map(|p| (round(p.x), round(p.y))).collect()
+    };
+    Ok(evaluated.traces[0].segments.iter().map(points).collect())
+}
+
+#[test]
+fn each_value_of_a_range_variable_gives_a_point() {
+    let data = ["k := 0..3", "v := [5; 6; 8; 1]", "w := [1; 2; 3]"];
+    for (trace, expected) in [
+        (
+            TraceSpec::xy("k", "v[k]"),
+            vec![(0.0, 5.0), (1.0, 6.0), (2.0, 8.0), (3.0, 1.0)],
+        ),
+        (
+            TraceSpec::xy("k/2", "k^2"),
+            vec![(0.0, 0.0), (0.5, 1.0), (1.0, 4.0), (1.5, 9.0)],
+        ),
+        (
+            TraceSpec::xy("v[k]", "-k"),
+            vec![(5.0, 0.0), (6.0, -1.0), (8.0, -2.0), (1.0, -3.0)],
+        ),
+        // Without x, over the range variable or the indices of a vector.
+        (
+            TraceSpec::function("v[k]"),
+            vec![(0.0, 5.0), (1.0, 6.0), (2.0, 8.0), (3.0, 1.0)],
+        ),
+        (
+            TraceSpec::function("w"),
+            vec![(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)],
+        ),
+    ] {
+        let found = lines_of(&data, trace).unwrap();
+        assert_eq!(found, [expected]);
+    }
+}
+
+#[test]
+fn a_second_range_variable_gives_more_lines() {
+    let found = lines_of(
+        &["x := 0, 0.5 .. 1", "n := 1..2"],
+        TraceSpec::xy("x", "n*x"),
+    );
+    assert_eq!(
+        found.unwrap(),
+        [
+            [(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)],
+            [(0.0, 0.0), (0.5, 1.0), (1.0, 2.0)],
+        ]
+    );
+    let found = lines_of(&["x := -1..1"], TraceSpec::xy("x", "1/x"));
+    assert_eq!(found.unwrap(), [[(-1.0, -1.0)], [(1.0, 1.0)]]);
+}
+
+#[test]
+fn a_plot_names_the_variable_that_is_undefined() {
+    for trace in [
+        TraceSpec::xy("w", "other"),
+        TraceSpec::xy("k", "other"),
+        TraceSpec::xy("other", "w"),
+        TraceSpec::xy("k", "other*k"),
+    ] {
+        let error = lines_of(&["k := 0..2", "w := [1; 2; 3]"], trace).unwrap_err();
+        assert!(error.contains("other"), "{error}");
+    }
+}
+
+#[test]
+fn polar_traces_run_over_range_variables() {
+    let mut env = Environment::new();
+    env.exec(&parse_statement("a := 0..5").unwrap()).unwrap();
+    let mut plot = Plot::polar();
+    plot.add_trace(TraceSpec::polar_xy("1 + a", "a"));
+    let evaluated = evaluate_plot_with_env(&plot, &env, &PlotLimits::default()).unwrap();
+    assert_eq!(evaluated.traces[0].segments[0].len(), 6);
+}
