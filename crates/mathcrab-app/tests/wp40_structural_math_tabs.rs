@@ -135,7 +135,7 @@ fn calculus_program_and_symbolic_regions_evaluate_with_typeset_results() {
     );
     let series_id = ws.add(
         mathcrab_document::Position { x: 72.0, y: 532.0 },
-        mathcrab_document::RegionKind::Math(math("exp(u) → series(u, 0, 3)")),
+        mathcrab_document::RegionKind::Math(math("exp(u) → series(u, 0, 4)")),
     );
 
     let regions = mathcrab_app::domain::evaluate_worksheet(&ws);

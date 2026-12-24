@@ -652,7 +652,7 @@ mod tests {
 
     #[test]
     fn series_expansion_of_exp() {
-        let Statement::SymbolicEval { expr, keywords, .. } = symbolic("exp(x) -> series(x, 0, 3)")
+        let Statement::SymbolicEval { expr, keywords, .. } = symbolic("exp(x) -> series(x, 0, 4)")
         else {
             panic!("expected symbolic eval");
         };

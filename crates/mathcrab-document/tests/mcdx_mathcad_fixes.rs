@@ -579,7 +579,7 @@ fn blocks_below_an_area_make_room_for_it() {
     let open = sheet(r#"AreaHeight="135""#, "149");
     assert!((height(&open) - 132.05).abs() < 0.1, "{}", height(&open));
     let [_, c, d] = tops(&open)[..] else { panic!() };
-    assert!(c >= 134.0 && c < 134.0 + 18.0, "{c}");
+    assert!((134.0..152.0).contains(&c), "{c}");
     assert!((d - c - 37.8 * 0.75).abs() < 0.1, "{c} {d}");
 
     // Prime stores where the blocks are while the area is closed.
