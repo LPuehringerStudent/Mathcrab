@@ -124,6 +124,7 @@ use crate::rich_text_editor::{
 };
 use crate::session::{
     EditorSession, ParseState, linear_source_for_statement, materialize_worksheet_for_save,
+    without_empty_math,
 };
 use crate::startup::StartupOptions;
 use crate::struct_editor::{
@@ -2486,7 +2487,8 @@ impl MathcrabApp {
             materialize_worksheet_for_save(&self.document.worksheet, &self.editor);
         let removed_solve_children =
             crate::domain::materialize_solve_block_sources(&mut materialized, &self.editor);
-        match save_worksheet_atomic(path, &materialized) {
+        let written = without_empty_math(materialized.clone(), &self.editor);
+        match save_worksheet_atomic(path, &written) {
             Ok(()) => {
                 self.document.worksheet = materialized;
                 for removed in &removed_solve_children {
@@ -2669,12 +2671,19 @@ impl MathcrabApp {
         )
     }
 
+    /// The worksheet as it is typed right now, without empty math blocks.
+    fn worksheet_for_file(&self) -> mathcrab_document::Worksheet {
+        let mut worksheet = materialize_worksheet_for_save(&self.document.worksheet, &self.editor);
+        let _ = crate::domain::materialize_solve_block_sources(&mut worksheet, &self.editor);
+        without_empty_math(worksheet, &self.editor)
+    }
+
     /// Export the live worksheet to a self-contained HTML document at `path`.
     pub fn export_html_to_path(&mut self, path: impl AsRef<Path>) -> bool {
         self.finish_calculation();
         let path = path.as_ref();
         self.flush_editor_journal();
-        let materialized = materialize_worksheet_for_save(&self.document.worksheet, &self.editor);
+        let materialized = self.worksheet_for_file();
         let context = self.export_context();
         let html = worksheet_to_html_with_context(&materialized, &context);
         match write_bytes_atomic(path, html.as_bytes()) {
@@ -2699,7 +2708,7 @@ impl MathcrabApp {
         self.finish_calculation();
         let path = path.as_ref();
         self.flush_editor_journal();
-        let materialized = materialize_worksheet_for_save(&self.document.worksheet, &self.editor);
+        let materialized = self.worksheet_for_file();
         let context = self.export_context();
         let rtf = worksheet_to_rtf_with_context(&materialized, &context);
         match write_bytes_atomic(path, rtf.as_bytes()) {
@@ -2929,9 +2938,7 @@ impl MathcrabApp {
         if !self.document.dirty && !self.editor.dirty() {
             return None;
         }
-        let mut materialized =
-            materialize_worksheet_for_save(&self.document.worksheet, &self.editor);
-        let _ = crate::domain::materialize_solve_block_sources(&mut materialized, &self.editor);
+        let materialized = self.worksheet_for_file();
         match write_recovery_snapshot(&dir, &materialized, self.document.path.as_deref()) {
             Ok(snapshot) => Some(snapshot.snapshot_path),
             Err(error) => {

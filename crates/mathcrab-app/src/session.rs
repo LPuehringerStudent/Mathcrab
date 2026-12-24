@@ -1238,8 +1238,8 @@ impl EditorSession {
 /// - Parse-invalid math sources are not persisted as invalid text: the last
 ///   valid AST retained by the editor (or the region's existing AST when none
 ///   exists) is written instead.
-/// - Empty math placeholders have no AST representation; their existing
-///   placeholder AST is kept.
+/// - Empty math blocks have no AST representation; their previous AST is kept
+///   here. [`without_empty_math`] leaves them out of anything written to disk.
 /// - Text regions are written verbatim as UTF-8 plain text; text styles and
 ///   inline math are not part of the v0 schema.
 pub fn materialize_worksheet_for_save(worksheet: &Worksheet, editor: &EditorSession) -> Worksheet {
@@ -1288,6 +1288,30 @@ pub fn materialize_worksheet_for_save(worksheet: &Worksheet, editor: &EditorSess
         }
     }
     materialized
+}
+
+/// Drop the math blocks whose source is empty in `editor`.
+///
+/// An empty block only shows a hint on screen. Its previous statement is still
+/// in the worksheet, so it must not reach a saved or exported file.
+pub fn without_empty_math(mut worksheet: Worksheet, editor: &EditorSession) -> Worksheet {
+    let is_empty = |region: &mathcrab_document::Region| {
+        matches!(region.kind, RegionKind::Math(_))
+            && editor
+                .region_parse_state(region.id)
+                .is_some_and(ParseState::is_empty)
+    };
+    let top_level: Vec<u64> = worksheet.regions().iter().map(|region| region.id).collect();
+    for id in top_level {
+        if worksheet.region(id).is_some_and(is_empty) {
+            worksheet.remove_region(id);
+        } else if let Some(region) = worksheet.region_mut(id)
+            && let RegionKind::Area(area) = &mut region.kind
+        {
+            area.children.retain(|child| !is_empty(child));
+        }
+    }
+    worksheet
 }
 
 #[cfg(test)]
