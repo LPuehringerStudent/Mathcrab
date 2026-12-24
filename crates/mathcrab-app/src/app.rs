@@ -141,8 +141,8 @@ use crate::text_layout::{TextGeometry, TextMeasurer};
 use crate::view_model::{DEFAULT_PAN, RegionChromeHit, ViewState, ViewportModel, WorksheetView};
 use crate::worksheet_authoring::{
     MIN_CONTENT_HEIGHT, MIN_CONTENT_WIDTH, MOVE_STEP_PT, RESIZE_STEP_PT, RegionTool,
-    clamp_moved_position, clamp_position_to_page, create_region_at, duplicate_region,
-    move_region_by_paged, page_at_doc_point, remove_page,
+    clamp_position_to_page, create_region_at, duplicate_region, move_region_by_paged,
+    page_at_doc_point, remove_page,
 };
 use crate::workspace_tabs::{CloseOutcome, WorkspaceTab, WorkspaceTabs};
 
@@ -1542,6 +1542,7 @@ impl MathcrabApp {
         self.status_notice = None;
         self.control_edit_before = None;
         self.control_panel = None;
+        self.keep_fitted_margins();
     }
 
     /// Number of open document tabs.
@@ -1741,6 +1742,7 @@ impl MathcrabApp {
             *page = setup.page();
         }
         document.worksheet.page_margins = Some(setup.document_margins());
+        document.worksheet.margins_fitted = true;
         document
     }
 
@@ -2283,7 +2285,10 @@ impl MathcrabApp {
         self.finish_editing();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
-        if !document_regions::resize_image_by(&mut self.document.worksheet, id, dw, dh) {
+        let room = self.room_to_resize(id);
+        let start = self.sheet.bounds_for_id(id);
+        let worksheet = &mut self.document.worksheet;
+        if !document_regions::resize_image_from(worksheet, id, start, (dw, dh), room) {
             return false;
         }
         self.finish_structural("resize image", before)
@@ -2301,6 +2306,8 @@ impl MathcrabApp {
 
     fn apply_loaded_document(&mut self, document: Document) {
         self.document = document;
+        let margins = self.effective_margins();
+        crate::writing_area::center_content(&mut self.document.worksheet, margins);
         self.ribbon_state
             .set_precision(self.document.worksheet.settings.precision as usize);
         self.editor.reset_for_worksheet(&self.document.worksheet);
@@ -2325,6 +2332,7 @@ impl MathcrabApp {
             auto,
             Some(&base_dir),
         );
+        self.keep_fitted_margins();
         self.model.clear_selection();
         self.model.view = ViewState::new(self.preferences.zoom, DEFAULT_PAN);
         self.current_page = 0;
@@ -2587,18 +2595,7 @@ impl MathcrabApp {
     }
 
     fn effective_margins_for(&self, worksheet: &mathcrab_document::Worksheet) -> Margins {
-        if let Some(margins) = worksheet.page_margins {
-            let page = worksheet.pages.first().copied().unwrap_or_default();
-            Margins {
-                top: margins.top,
-                right: margins.right,
-                bottom: margins.bottom,
-                left: margins.left,
-            }
-            .sanitized_for(page.width, page.height)
-        } else {
-            self.preferences.page_setup.margins.sanitized()
-        }
+        Margins::of_worksheet(worksheet, self.preferences.page_setup.margins)
     }
 
     /// Alignment grid of a page: what is drawn, and what blocks snap to.
@@ -2617,8 +2614,8 @@ impl MathcrabApp {
         page: usize,
         position: mathcrab_document::Position,
     ) -> mathcrab_document::Position {
-        self.page_grid(page)
-            .snap(position, (INSERTION_BOX.width, INSERTION_BOX.height))
+        let grid = self.page_grid(page);
+        grid.snap(position, (grid.cell, grid.cell))
     }
 
     fn export_context(&self) -> crate::export::ExportContext {
@@ -3083,9 +3080,14 @@ impl MathcrabApp {
     }
 
     fn finish_structural(&mut self, label: &str, before: DocumentSnapshot) -> bool {
-        let after = self.capture_snapshot();
+        let mut after = self.capture_snapshot();
         if before.worksheet == after.worksheet && before.editor == after.editor {
             return false;
+        }
+        self.structure_revision = self.structure_revision.wrapping_add(1);
+        self.sync_sheet_if_needed();
+        if self.move_overflow_to_next_page() {
+            after = self.capture_snapshot();
         }
         let transaction = StructuralTransaction {
             label: label.to_string(),
@@ -3272,8 +3274,26 @@ impl MathcrabApp {
         if self.editor.dirty() {
             self.document.mark_dirty();
         }
+        self.keep_fitted_margins();
         self.rebuild_active_geometry();
         self.refresh_edited_plot();
+    }
+
+    /// Take over the margins that hold everything in a worksheet that was just
+    /// opened. This is not a change of the worksheet, so it is not undoable.
+    fn keep_fitted_margins(&mut self) {
+        if self.document.worksheet.margins_fitted {
+            return;
+        }
+        let margins = self.sheet.layout.margins;
+        self.document.worksheet.page_margins = Some(mathcrab_document::PageMargins {
+            left: margins.left,
+            top: margins.top,
+            right: margins.right,
+            bottom: margins.bottom,
+        });
+        // Results that are still missing may need more room.
+        self.document.worksheet.margins_fitted = !self.evaluator.is_running();
     }
 
     fn sync_sheet_if_needed(&mut self) {
@@ -5586,6 +5606,7 @@ impl MathcrabApp {
         if self.active_rich_text_editing() {
             self.commit_active_embedded_edit();
         }
+        let edited = self.editor.active_region().is_some();
         self.editor.close_region();
         self.struct_editor = None;
         self.struct_select_all = false;
@@ -5597,6 +5618,13 @@ impl MathcrabApp {
         self.rich_drag_anchor = None;
         self.math_drag_anchor = None;
         self.history.break_coalescing();
+        if edited && (self.sheet.layout.moved_inside.values()).any(|shift| shift.y < 0.0) {
+            self.flush_editor_journal();
+            let before = self.capture_snapshot();
+            if self.move_overflow_to_next_page() {
+                self.finish_structural("move to next page", before);
+            }
+        }
     }
 
     fn perform_undo(&mut self) -> bool {
@@ -6369,18 +6397,6 @@ impl MathcrabApp {
         };
         let offset_x = anchor.x - min_x;
         let offset_y = anchor.y - min_y;
-        let page_width = self
-            .document
-            .worksheet
-            .pages
-            .get(target_page)
-            .map_or(612.0, |page| page.width);
-        let page_height = self
-            .document
-            .worksheet
-            .pages
-            .get(target_page)
-            .map_or(792.0, |page| page.height);
         let mut new_ids = Vec::new();
         for item in &items {
             let raw_pos = mathcrab_document::Position {
@@ -6389,10 +6405,12 @@ impl MathcrabApp {
             };
             let width = item.size.map_or(72.0, |size| size.width.max(24.0));
             let height = item.size.map_or(24.0, |size| size.height.max(24.0));
-            let pos = mathcrab_document::Position {
-                x: raw_pos.x.clamp(0.0, (page_width - width).max(0.0)),
-                y: raw_pos.y.clamp(0.0, (page_height - height).max(0.0)),
-            };
+            let pos = clamp_position_to_page(
+                &self.document.worksheet,
+                target_page,
+                raw_pos,
+                crate::domain::Size { width, height },
+            );
             if let Some(new_id) =
                 insert_clipped_region(&mut self.document.worksheet, item, target_page, pos)
             {
@@ -6582,6 +6600,8 @@ impl MathcrabApp {
         self.flush_editor_journal();
         let before = self.capture_snapshot();
         let bounds = self.selected_region_bounds(id);
+        let shift = (self.sheet.layout.moved_inside.get(&id)).copied();
+        let (dx, dy) = shift.map_or((dx, dy), |shift| (dx + shift.x, dy + shift.y));
         if !move_region_by_paged(&mut self.document.worksheet, id, dx, dy, bounds) {
             return false;
         }
@@ -6600,10 +6620,17 @@ impl MathcrabApp {
         if !self.region_is_resizable(id) {
             return false;
         }
+        let region = document_regions::find_region(&self.document.worksheet, id);
+        if region.is_some_and(|region| matches!(region.kind, RegionKind::Image(_))) {
+            return self.resize_image_region(id, dw, dh);
+        }
         self.finish_editing();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
         let bounds = self.selected_region_bounds(id);
+        let room = self.room_to_resize(id);
+        let dw = dw.min((room.width - bounds.width).max(0.0));
+        let dh = dh.min((room.height - bounds.height).max(0.0));
         if !crate::worksheet_authoring::resize_region_by(
             &mut self.document.worksheet,
             id,
@@ -9943,31 +9970,37 @@ impl MathcrabApp {
                         Some(RegionKind::Image(_))
                     );
                     if is_image {
-                        if document_regions::resize_image_by(
+                        let room = self.room_to_resize(region_id);
+                        if document_regions::resize_image_from(
                             &mut self.document.worksheet,
                             region_id,
-                            delta_x,
-                            delta_y,
+                            Some(start_bounds),
+                            (delta_x, delta_y),
+                            room,
                         ) {
                             self.structure_revision = self.structure_revision.wrapping_add(1);
                             self.sync_sheet_if_needed();
                         }
                     } else {
-                        let (min_width, min_height) = match document_regions::find_region(
-                            &self.document.worksheet,
-                            region_id,
-                        )
-                        .map(|region| &region.kind)
-                        {
+                        let kind =
+                            document_regions::find_region(&self.document.worksheet, region_id)
+                                .map(|region| &region.kind);
+                        // The size of these is that of the whole block.
+                        let padding = match kind {
+                            Some(RegionKind::Table(_) | RegionKind::Control(_)) => 0.0,
+                            _ => 2.0 * REGION_PADDING,
+                        };
+                        let (min_width, min_height) = match kind {
                             Some(mathcrab_document::RegionKind::Plot(_)) => {
                                 (plot_ui::MIN_PLOT_WIDTH_PT, plot_ui::MIN_PLOT_HEIGHT_PT)
                             }
                             _ => (MIN_CONTENT_WIDTH, MIN_CONTENT_HEIGHT),
                         };
-                        let width =
-                            (start_bounds.width + delta_x - 2.0 * REGION_PADDING).max(min_width);
-                        let height =
-                            (start_bounds.height + delta_y - 2.0 * REGION_PADDING).max(min_height);
+                        let room = self.room_to_resize(region_id);
+                        let width = (start_bounds.width + delta_x).min(room.width);
+                        let height = (start_bounds.height + delta_y).min(room.height);
+                        let width = (width - padding).max(min_width);
+                        let height = (height - padding).max(min_height);
                         let new_size = DocSize { width, height };
                         let old_size = self.document.worksheet.region_size(region_id);
                         if old_size != Some(new_size)
@@ -11480,8 +11513,9 @@ impl MathcrabApp {
             content_h = content_h.max(baseline + font_size * 0.25);
         }
         let explicit = self.document.worksheet.region_size(region.id);
-        let explicit_w = explicit.map_or(0.0, |s| s.width.max(0.0));
-        let explicit_h = explicit.map_or(0.0, |s| s.height.max(0.0));
+        let room = |length: f32| (length - 2.0 * REGION_PADDING).max(0.0);
+        let explicit_w = explicit.map_or(0.0, |s| s.width.clamp(0.0, room(region.bounds.width)));
+        let explicit_h = explicit.map_or(0.0, |s| s.height.clamp(0.0, room(region.bounds.height)));
         let width = (content_w.max(explicit_w) + 2.0 * REGION_PADDING).max(24.0);
         let height = (content_h.max(explicit_h) + 2.0 * REGION_PADDING).max(20.0);
         DocRect::new(

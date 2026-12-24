@@ -282,7 +282,10 @@ fn page_setup_window_changes_the_worksheet_and_its_pdf_and_is_undoable() {
     harness.run();
     let worksheet = &harness.state().document().worksheet;
     assert_eq!(worksheet.pages, vec![mathcrab_document::Page::default(); 2]);
-    assert_eq!(worksheet.page_margins, None);
+    let margins = worksheet.page_margins.unwrap();
+    assert_eq!((margins.top, margins.bottom), (72.0, 72.0));
+    assert!((margins.left - 68.4).abs() < 0.01, "{margins:?}");
+    assert_eq!(margins.left, margins.right);
 
     // The PDF follows the worksheet, not the default for new ones.
     assert!(!harness.state_mut().update_page_setup(setup, false));

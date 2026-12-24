@@ -1425,6 +1425,12 @@ fn dragging_from_a_plot_field_moves_the_plot_and_clicking_edits_it() {
     plot.plot.traces = vec![TraceSpec::function("sin(x)")];
     plot.x_expression = Some("x".into());
     let id = ws.add(Position { x: 100.0, y: 100.0 }, RegionKind::Plot(plot));
+    // Settled margins, with the grid lines at multiples of a square.
+    ws.margins_fitted = true;
+    ws.page_margins = Some(mathcrab_document::PageMargins {
+        right: 79.2,
+        ..mathcrab_document::PageMargins::uniform(72.0)
+    });
     let (app, _) = app_for_worksheet(&dir, "field-drag", &ws);
     let mut harness = build_harness(app);
     let canvas_min = harness.get_by_label("Worksheet canvas").rect().min;

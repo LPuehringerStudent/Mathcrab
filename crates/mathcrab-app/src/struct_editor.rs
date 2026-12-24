@@ -11155,7 +11155,119 @@ fn set_label(node: &mut AnnotatedBox, label: NameLabel) {
     mark(&mut node.layout, label);
 }
 
+/// Lay out a part of a formula.
+///
+/// A long sum is nested as deep as it has terms. So operations have a function
+/// of their own, which needs little of the stack for each of them.
 fn layout_node(node: &MathEditNode, path: &NodePath, ctx: &LayoutCtx<'_>) -> AnnotatedBox {
+    match node {
+        MathEditNode::Binary {
+            op,
+            lhs,
+            rhs,
+            line_break,
+        } => {
+            let mut left = layout_node(lhs, &path.with(PathStep::BinaryLhs), ctx);
+            if lhs.precedence() < op.precedence() {
+                left = wrap_delimiters(left, "(", ")", ctx, None);
+            }
+            let mut right = layout_node(rhs, &path.with(PathStep::BinaryRhs), ctx);
+            let right_needs_parens = rhs.precedence() < op.precedence()
+                || (*op == BinaryOp::Sub && rhs.precedence() == 1);
+            if right_needs_parens {
+                right = wrap_delimiters(right, "(", ")", ctx, None);
+            }
+            layout_operation(*op, left, right, *line_break, path, ctx)
+        }
+        _ => layout_other_node(node, path, ctx),
+    }
+}
+
+/// Put an operator between its operands, or on a new line with the second one.
+#[inline(never)]
+fn layout_operation(
+    op: BinaryOp,
+    left: AnnotatedBox,
+    right: AnnotatedBox,
+    line_break: bool,
+    path: &NodePath,
+    ctx: &LayoutCtx<'_>,
+) -> AnnotatedBox {
+    let style = ctx.style;
+    let shaper = ctx.shaper;
+    let op_box = make_text_annotated(
+        op.display_glyph(),
+        style.font_size,
+        // Prime draws a heavy multiplication dot.
+        if op == BinaryOp::Mul {
+            TextStyle::BOLD
+        } else {
+            TextStyle::NORMAL
+        },
+        shaper,
+        None,
+        false,
+    );
+    if line_break {
+        // Equation break: first operand on top, operator + second
+        // operand on the wrapped line (Prime `LB_ADDITION` et al.).
+        let line_gap = non_neg(style.font_size * 0.15);
+        let line2 = make_row_annotated(
+            vec![op_box, right],
+            non_neg(style.font_size * style.operator_gap),
+            style.font_size,
+            None,
+        );
+        let left_metrics = left.layout.metrics();
+        let line2_metrics = line2.layout.metrics();
+        let width = left_metrics.width.0.max(line2_metrics.width.0);
+        let height = left_metrics.height.0 + line_gap + line2_metrics.height.0;
+        let baseline = left_metrics.height.0 + line_gap + line2_metrics.baseline.0;
+        let matrix = Matrix {
+            metrics: Metrics::new(
+                Width(width),
+                Height(height),
+                Baseline(baseline.clamp(0.0, height)),
+            ),
+            rows: vec![vec![left.layout.clone()], vec![line2.layout.clone()]],
+            column_widths: vec![Width(width)],
+            row_heights: vec![
+                Height(left_metrics.height.0),
+                Height(line2_metrics.height.0),
+            ],
+            row_baselines: vec![left_metrics.baseline, line2_metrics.baseline],
+            column_gap: Width::ZERO,
+            row_gap: Height(line_gap),
+        };
+        let children = vec![
+            (Point { x: 0.0, y: 0.0 }, left),
+            (
+                Point {
+                    x: 0.0,
+                    y: left_metrics.height.0 + line_gap,
+                },
+                line2,
+            ),
+        ];
+        AnnotatedBox {
+            layout: LayoutBox::Matrix(Box::new(matrix)),
+            path: Some(path.clone()),
+            font_size: style.font_size,
+            is_leaf: false,
+            children,
+        }
+    } else {
+        make_row_annotated(
+            vec![left, op_box, right],
+            style.font_size * style.operator_gap,
+            style.font_size,
+            Some(path.clone()),
+        )
+    }
+}
+
+#[inline(never)]
+fn layout_other_node(node: &MathEditNode, path: &NodePath, ctx: &LayoutCtx<'_>) -> AnnotatedBox {
     let style = ctx.style;
     let shaper = ctx.shaper;
     match node {
@@ -11236,92 +11348,7 @@ fn layout_node(node: &MathEditNode, path: &NodePath, ctx: &LayoutCtx<'_>) -> Ann
                 Some(path.clone()),
             )
         }
-        MathEditNode::Binary {
-            op,
-            lhs,
-            rhs,
-            line_break,
-        } => {
-            let mut left = layout_node(lhs, &path.with(PathStep::BinaryLhs), ctx);
-            if lhs.precedence() < op.precedence() {
-                left = wrap_delimiters(left, "(", ")", ctx, None);
-            }
-            let mut right = layout_node(rhs, &path.with(PathStep::BinaryRhs), ctx);
-            let right_needs_parens = rhs.precedence() < op.precedence()
-                || (*op == BinaryOp::Sub && rhs.precedence() == 1);
-            if right_needs_parens {
-                right = wrap_delimiters(right, "(", ")", ctx, None);
-            }
-            let op_box = make_text_annotated(
-                op.display_glyph(),
-                style.font_size,
-                // Prime draws a heavy multiplication dot.
-                if *op == BinaryOp::Mul {
-                    TextStyle::BOLD
-                } else {
-                    TextStyle::NORMAL
-                },
-                shaper,
-                None,
-                false,
-            );
-            if *line_break {
-                // Equation break: first operand on top, operator + second
-                // operand on the wrapped line (Prime `LB_ADDITION` et al.).
-                let line_gap = non_neg(style.font_size * 0.15);
-                let line2 = make_row_annotated(
-                    vec![op_box, right],
-                    non_neg(style.font_size * style.operator_gap),
-                    style.font_size,
-                    None,
-                );
-                let left_metrics = left.layout.metrics();
-                let line2_metrics = line2.layout.metrics();
-                let width = left_metrics.width.0.max(line2_metrics.width.0);
-                let height = left_metrics.height.0 + line_gap + line2_metrics.height.0;
-                let baseline = left_metrics.height.0 + line_gap + line2_metrics.baseline.0;
-                let matrix = Matrix {
-                    metrics: Metrics::new(
-                        Width(width),
-                        Height(height),
-                        Baseline(baseline.clamp(0.0, height)),
-                    ),
-                    rows: vec![vec![left.layout.clone()], vec![line2.layout.clone()]],
-                    column_widths: vec![Width(width)],
-                    row_heights: vec![
-                        Height(left_metrics.height.0),
-                        Height(line2_metrics.height.0),
-                    ],
-                    row_baselines: vec![left_metrics.baseline, line2_metrics.baseline],
-                    column_gap: Width::ZERO,
-                    row_gap: Height(line_gap),
-                };
-                let children = vec![
-                    (Point { x: 0.0, y: 0.0 }, left),
-                    (
-                        Point {
-                            x: 0.0,
-                            y: left_metrics.height.0 + line_gap,
-                        },
-                        line2,
-                    ),
-                ];
-                AnnotatedBox {
-                    layout: LayoutBox::Matrix(Box::new(matrix)),
-                    path: Some(path.clone()),
-                    font_size: style.font_size,
-                    is_leaf: false,
-                    children,
-                }
-            } else {
-                make_row_annotated(
-                    vec![left, op_box, right],
-                    style.font_size * style.operator_gap,
-                    style.font_size,
-                    Some(path.clone()),
-                )
-            }
-        }
+        MathEditNode::Binary { .. } => layout_node(node, path, ctx),
         MathEditNode::Fraction { num, den } => {
             let num_box = layout_node(num, &path.with(PathStep::FractionNum), ctx);
             let den_box = layout_node(den, &path.with(PathStep::FractionDen), ctx);

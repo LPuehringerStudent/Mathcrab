@@ -73,3 +73,4 @@ pub mod text_layout;
 pub mod view_model;
 pub mod worksheet_authoring;
 pub mod workspace_tabs;
+pub mod writing_area;

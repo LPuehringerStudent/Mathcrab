@@ -649,11 +649,12 @@ fn alignment_and_separation_arrange_multi_selected_regions() {
     let c = ws.add(Position { x: 60.0, y: 100.0 }, RegionKind::Text("c".into()));
     let path = write_worksheet(&dir, "arrange.mcrab", &ws);
     let mut app = app_with_path(&path);
+    let leftmost = app.document().worksheet.region(b).unwrap().pos.x;
     assert!(app.select_regions([a, b, c]));
     let report = app.align_selected(AlignmentEdge::Left);
     assert!(report.changed());
     for id in [a, b, c] {
-        assert_eq!(app.document().worksheet.region(id).unwrap().pos.x, 10.0);
+        assert_eq!(app.document().worksheet.region(id).unwrap().pos.x, leftmost);
     }
     assert!(app.select_regions([a, b, c]));
     let report = app.align_selected(AlignmentEdge::Top);

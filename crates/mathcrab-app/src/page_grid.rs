@@ -48,7 +48,6 @@ pub struct PageGrid {
     pub columns: i32,
     /// Whole squares down the content area.
     pub rows: i32,
-    page: Page,
 }
 
 impl PageGrid {
@@ -113,7 +112,6 @@ impl PageGrid {
             major: major * divisions,
             columns: count(page.width - margins.left - margins.right) * divisions,
             rows: count(page.height - margins.top - margins.bottom) * divisions,
-            page,
         }
     }
 
@@ -140,19 +138,17 @@ impl PageGrid {
         }
     }
 
-    /// Nearest grid point at which a `size` box still fits on the page. The
-    /// grid continues into the margins for this, as blocks may be put there.
+    /// Nearest grid point at which a `size` box still fits between the margins.
     pub fn snap(&self, position: Position, size: (f32, f32)) -> Position {
-        let axis = |value: f32, origin: f32, length: f32, page: f32| {
+        let axis = |value: f32, origin: f32, length: f32, cells: i32| {
             let value = if value.is_finite() { value } else { 0.0 };
-            let first = (-origin / self.cell - CELL_TOLERANCE).ceil();
-            let last = ((page - length - origin) / self.cell + CELL_TOLERANCE).floor();
-            let index = ((value - origin) / self.cell).round().min(last).max(first);
-            (origin + index * self.cell).max(0.0)
+            let last = (cells as f32 - length / self.cell + CELL_TOLERANCE).floor();
+            let index = ((value - origin) / self.cell).round().min(last).max(0.0);
+            origin + index * self.cell
         };
         Position {
-            x: axis(position.x, self.origin.x, size.0, self.page.width),
-            y: axis(position.y, self.origin.y, size.1, self.page.height),
+            x: axis(position.x, self.origin.x, size.0, self.columns),
+            y: axis(position.y, self.origin.y, size.1, self.rows),
         }
     }
 

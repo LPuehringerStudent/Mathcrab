@@ -62,7 +62,7 @@ fn structural_authoring_undo_redo_preserves_ids_sizes_and_pages() {
 
     // Create a math region on page 0 and type a live source.
     let id = app
-        .create_region(RegionTool::Math, 0, Position { x: 72.0, y: 72.0 })
+        .create_region(RegionTool::Math, 0, Position { x: 90.0, y: 90.0 })
         .unwrap();
     assert_eq!(id, 0);
     assert_eq!(app.editing_region(), Some(id));
@@ -76,7 +76,7 @@ fn structural_authoring_undo_redo_preserves_ids_sizes_and_pages() {
     assert!(app.move_selected_by(MOVE_STEP_PT, 20.0));
     assert_eq!(
         app.document().worksheet.region(id).unwrap().pos,
-        Position { x: 82.0, y: 92.0 }
+        Position { x: 100.0, y: 110.0 }
     );
     assert_eq!(app.editing_region(), None);
     assert_eq!(outcome_for(&app, id), Some(EvalOutcome::Value("5".into())));
@@ -85,7 +85,7 @@ fn structural_authoring_undo_redo_preserves_ids_sizes_and_pages() {
     assert!(app.undo());
     assert_eq!(
         app.document().worksheet.region(id).unwrap().pos,
-        Position { x: 72.0, y: 72.0 }
+        Position { x: 90.0, y: 90.0 }
     );
     assert_eq!(app.editor().region_source(id), Some("2 + 3 ="));
     assert!(app.undo());
@@ -106,7 +106,7 @@ fn structural_authoring_undo_redo_preserves_ids_sizes_and_pages() {
     assert!(app.redo());
     assert_eq!(
         app.document().worksheet.region(id).unwrap().pos,
-        Position { x: 82.0, y: 92.0 }
+        Position { x: 100.0, y: 110.0 }
     );
     assert_eq!(outcome_for(&app, id), Some(EvalOutcome::Value("5".into())));
     assert!(!app.can_redo());
@@ -159,8 +159,8 @@ fn structural_authoring_undo_redo_preserves_ids_sizes_and_pages() {
     assert_eq!(
         copy_pos,
         Position {
-            x: 82.0 + 16.0,
-            y: 92.0 + 16.0
+            x: 100.0 + 16.0,
+            y: 110.0 + 16.0
         }
     );
 
@@ -190,7 +190,7 @@ fn structural_authoring_undo_redo_preserves_ids_sizes_and_pages() {
     assert_eq!(app.page_count(), 2);
     assert_eq!(app.current_page(), 1);
     let text_id = app
-        .create_region(RegionTool::Text, 1, Position { x: 40.0, y: 5.0 })
+        .create_region(RegionTool::Text, 1, Position { x: 80.0, y: 80.0 })
         .unwrap();
     assert_eq!(app.document().worksheet.region_page(text_id), Some(1));
     assert!(app.edit_selected());
@@ -199,7 +199,7 @@ fn structural_authoring_undo_redo_preserves_ids_sizes_and_pages() {
     // Moving above the top edge of page 1 crosses to page 0's bottom.
     assert!(app.move_selected_by(0.0, -20.0));
     assert_eq!(app.document().worksheet.region_page(text_id), Some(0));
-    assert!(app.document().worksheet.region(text_id).unwrap().pos.y > 700.0);
+    assert!(app.document().worksheet.region(text_id).unwrap().pos.y > 650.0);
     assert_eq!(app.current_page(), 0);
 
     // Undo the move, then remove page 1 (after redoing move page 0 current
@@ -208,7 +208,7 @@ fn structural_authoring_undo_redo_preserves_ids_sizes_and_pages() {
     assert_eq!(app.document().worksheet.region_page(text_id), Some(1));
     assert_eq!(
         app.document().worksheet.region(text_id).unwrap().pos,
-        Position { x: 40.0, y: 5.0 }
+        Position { x: 80.0, y: 80.0 }
     );
     app.go_to_page(1);
     assert!(app.remove_current_page());
@@ -235,7 +235,7 @@ fn moving_region_changes_reading_order_dependencies_and_stale_markers() {
     let mut app = app_with_paths(&dir);
     // Region 0 defines x := 2, region 1 evaluates 10 + x (value 12).
     let def = app
-        .create_region(RegionTool::Math, 0, Position { x: 72.0, y: 72.0 })
+        .create_region(RegionTool::Math, 0, Position { x: 72.0, y: 110.0 })
         .unwrap();
     assert!(app.edit_selected());
     type_active(&mut app, 1, "x := 2");
@@ -252,7 +252,8 @@ fn moving_region_changes_reading_order_dependencies_and_stale_markers() {
     // Move the evaluation above the definition: x is now undefined there.
     assert!(app.select_region(eval));
     assert!(app.move_selected_by(0.0, -200.0));
-    assert_eq!(app.document().worksheet.region(eval).unwrap().pos.y, 0.0);
+    let top = app.document().worksheet.page_margins.unwrap().top;
+    assert_eq!(app.document().worksheet.region(eval).unwrap().pos.y, top);
     let outcome = outcome_for(&app, eval).expect("evaluation outcome");
     assert!(
         outcome.is_error(),

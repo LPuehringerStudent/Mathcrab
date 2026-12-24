@@ -225,6 +225,32 @@ pub struct Margins {
 }
 
 impl Margins {
+    /// The margins of a worksheet, or `fallback` if it has none of its own.
+    pub fn of_worksheet(worksheet: &Worksheet, fallback: Self) -> Self {
+        let Some(margins) = worksheet.page_margins else {
+            return fallback.sanitized();
+        };
+        let page = worksheet.pages.first().copied().unwrap_or_default();
+        Self {
+            top: margins.top,
+            right: margins.right,
+            bottom: margins.bottom,
+            left: margins.left,
+        }
+        .sanitized_for(page.width, page.height)
+    }
+
+    /// The part of a `page` between these margins, where blocks may be.
+    pub fn writing_area(self, page: Page) -> Rect {
+        let margins = self.sanitized_for(page.width, page.height);
+        Rect::new(
+            margins.left,
+            margins.top,
+            page.width - margins.left - margins.right,
+            page.height - margins.top - margins.bottom,
+        )
+    }
+
     /// Construct uniform margins on every side.
     pub fn uniform(value: f32) -> Self {
         Self {

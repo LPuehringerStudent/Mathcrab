@@ -27,6 +27,14 @@ impl MathLook {
         }
     }
 
+    /// This look with everything `scale` times as large, for math that would
+    /// not fit on the page otherwise.
+    #[must_use]
+    pub fn scaled(mut self, scale: f32) -> Self {
+        self.format.font_size = Some(self.font_size() * scale);
+        self
+    }
+
     /// Font size of the block in points.
     pub fn font_size(&self) -> f32 {
         self.format.font_size.unwrap_or(MATH_FONT_SIZE)

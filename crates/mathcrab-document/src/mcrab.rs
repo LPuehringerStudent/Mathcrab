@@ -1817,6 +1817,7 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
         result_format,
         page_presentation,
         page_margins,
+        margins_fitted,
         text_defaults,
         text_styles,
         math_format,
@@ -1869,6 +1870,7 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
         header_footer,
         page_presentation,
         page_margins,
+        margins_fitted,
         text_defaults,
         text_styles,
         math_format,
@@ -1986,6 +1988,7 @@ struct WorksheetSettings {
     result_format: ResultFormat,
     page_presentation: PagePresentation,
     page_margins: Option<PageMargins>,
+    margins_fitted: bool,
     text_defaults: TextDefaults,
     text_styles: TextStyles,
     math_format: MathFormat,
@@ -2048,6 +2051,10 @@ fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, Mcra
         .get("page_margins")
         .map(|value| parse_page_margins(value, &JsonPath::Root("settings.page_margins")))
         .transpose()?;
+    let (page_margins, margins_fitted) = match page_margins {
+        Some((margins, fitted)) => (Some(margins), fitted),
+        None => (None, false),
+    };
     let text_defaults = match object.get("text_defaults") {
         Some(value) => parse_text_defaults(value, &JsonPath::Root("settings.text_defaults"))?,
         None => TextDefaults::default(),
@@ -2071,6 +2078,7 @@ fn parse_worksheet_settings(value: &JsonValue) -> Result<WorksheetSettings, Mcra
         result_format,
         page_presentation,
         page_margins,
+        margins_fitted,
         text_defaults,
         text_styles,
         math_format,
@@ -2235,9 +2243,14 @@ fn validate_spelling(settings: &SpellingSettings, path: &JsonPath<'_>) -> Result
     Ok(())
 }
 
-fn parse_page_margins(value: &JsonValue, path: &JsonPath<'_>) -> Result<PageMargins, McrabError> {
+/// The margins, and whether the blocks were already fitted into them.
+fn parse_page_margins(
+    value: &JsonValue,
+    path: &JsonPath<'_>,
+) -> Result<(PageMargins, bool), McrabError> {
     let object = expect_object(value, path)?;
-    check_unknown_fields(object, &["left", "top", "right", "bottom"], path)?;
+    check_unknown_fields(object, &["left", "top", "right", "bottom", "fitted"], path)?;
+    let fitted = object.get("fitted").is_some() && require_bool(object, "fitted", path)?;
     let margins = PageMargins {
         left: number_to_f32(
             require_f64(object, "left", path)?,
@@ -2254,7 +2267,7 @@ fn parse_page_margins(value: &JsonValue, path: &JsonPath<'_>) -> Result<PageMarg
         )?,
     };
     validate_page_margins(&margins, path)?;
-    Ok(margins)
+    Ok((margins, fitted))
 }
 
 fn validate_page_margins(margins: &PageMargins, path: &JsonPath<'_>) -> Result<(), McrabError> {
@@ -7253,6 +7266,11 @@ impl CanonicalWriter {
                 self.push_json_string(key, &JsonPath::Root("settings.page_margins"))?;
                 self.out.push_str(": ");
                 self.push_f32(value, &JsonPath::Root("settings.page_margins"))?;
+            }
+            if worksheet.margins_fitted {
+                self.out.push_str(",\n");
+                self.push_indent(3);
+                self.out.push_str("\"fitted\": true");
             }
             self.out.push('\n');
             self.push_indent(2);
