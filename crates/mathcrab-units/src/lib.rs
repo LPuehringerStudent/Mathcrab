@@ -24,6 +24,7 @@ use std::fmt;
 use std::ops::{Div, Mul};
 use std::sync::LazyLock;
 
+mod compound;
 pub mod systems;
 
 pub use systems::{BaseUnitSystem, CustomUnitSystem, UnitSystem, canonical_unit_for_dimension};
@@ -1235,6 +1236,12 @@ pub fn lookup_unit_scale(symbol: &str) -> Option<(UnitScale, Dimension)> {
         Some(prefix) => UnitScale::Linear(prefix.factor * unit.factor),
     };
     Some((scale, unit.dim))
+}
+
+/// Scale and dimension of the unit a result is shown in: a unit symbol, or a
+/// product, quotient or power of units such as `kN·m`, `km/hr` or `m^2`.
+pub fn lookup_unit_text(text: &str) -> Option<(UnitScale, Dimension)> {
+    lookup_unit_scale(text).or_else(|| compound::parse(text))
 }
 
 /// True when `symbol` names an absolute (affine) temperature scale such as

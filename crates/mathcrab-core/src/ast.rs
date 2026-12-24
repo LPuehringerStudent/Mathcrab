@@ -514,12 +514,69 @@ pub struct NumericEval {
 }
 
 impl NumericEval {
-    /// Unit symbol such as `km`; `None` without a unit or for a compound one.
-    pub fn unit_symbol(&self) -> Option<&str> {
-        match &self.unit {
-            Some(Expr::Ident(name)) => Some(name),
-            _ => None,
+    /// The unit as text, such as `km` or `kN·m/s^2`; `None` without a unit or
+    /// for an expression that is no product of units.
+    pub fn unit_text(&self) -> Option<String> {
+        unit_text(self.unit.as_ref()?)
+    }
+}
+
+/// Text of a unit expression such as `km` or `kN·m/s^2`. `None` for an
+/// expression other than products, quotients and whole powers of names.
+pub fn unit_text(unit: &Expr) -> Option<String> {
+    let grouped = |expr: &Expr| {
+        let text = unit_text(expr)?;
+        let is_simple = matches!(expr, Expr::Ident(_));
+        Some(if is_simple { text } else { format!("({text})") })
+    };
+    let is_product = |expr: &Expr| matches!(expr, Expr::Binary { op: BinOp::Mul, .. });
+    let is_power = |expr: &Expr| matches!(expr, Expr::Binary { op: BinOp::Pow, .. });
+    let factor = |expr: &Expr| {
+        if is_power(expr) {
+            unit_text(expr)
+        } else {
+            grouped(expr)
         }
+    };
+    match unit {
+        Expr::Ident(name) => Some(NameLabel::base(name).to_string()),
+        Expr::Binary { op, lhs, rhs } => match op {
+            BinOp::Mul => {
+                let lhs = if is_product(lhs) {
+                    unit_text(lhs)?
+                } else {
+                    factor(lhs)?
+                };
+                Some(format!("{lhs}·{}", factor(rhs)?))
+            }
+            BinOp::Div => {
+                let one = matches!(&**lhs, Expr::Number(one) if *one == 1.0);
+                let lhs = if one {
+                    "1".to_string()
+                } else if is_product(lhs) {
+                    unit_text(lhs)?
+                } else {
+                    factor(lhs)?
+                };
+                Some(format!("{lhs}/{}", factor(rhs)?))
+            }
+            BinOp::Pow => {
+                let exponent = whole_number(rhs)?;
+                Some(format!("{}^{exponent}", grouped(lhs)?))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn whole_number(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Number(value) => {
+            (value.fract() == 0.0 && value.abs() < 1000.0).then_some(*value as i64)
+        }
+        Expr::Neg(expr) => whole_number(expr).map(|value| -value),
+        _ => None,
     }
 }
 

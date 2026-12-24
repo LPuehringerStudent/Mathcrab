@@ -688,6 +688,8 @@ struct HyperlinkDialogState {
 /// Serif math font families registered in `install_ui_font` (Mathcad-style
 /// Liberation Serif regular/italic/bold/bold-italic, with sans fallback for
 /// glyphs outside the serif face).
+/// Label of the undo step that changes the unit of a result.
+const CHANGE_UNIT: &str = "Change unit";
 /// Label of the undo step that joins the steps of one wheel zoom.
 const ZOOM_3D_PLOT: &str = "zoom 3D plot";
 
@@ -1180,7 +1182,6 @@ pub struct MathcrabApp {
     ribbon_state: RibbonState,
     /// Edit → Select all was chosen; handled at the start of the next frame.
     select_all_requested: bool,
-    display_units: HashMap<u64, String>,
     evaluator: IncrementalEngine,
     /// How long the window waits for a calculation before it goes on in the
     /// background; `None` always waits.
@@ -1331,7 +1332,6 @@ impl MathcrabApp {
             active_slot_map: None,
             ribbon_state: RibbonState::default(),
             select_all_requested: false,
-            display_units: HashMap::new(),
             evaluator,
             patience,
             last_sheet_revision: 0,
@@ -1421,7 +1421,6 @@ impl MathcrabApp {
         evaluator.set_io_policy(Some(controls::worksheet_io_policy(
             document.path.as_deref(),
         )));
-        let display_units: HashMap<u64, String> = HashMap::new();
         let mut options = self.ribbon_state.to_format_options();
         options.show_units = document.worksheet.settings.show_units;
         let margins = self.effective_margins();
@@ -1431,7 +1430,6 @@ impl MathcrabApp {
             &editor,
             &mut evaluator,
             &options,
-            &display_units,
             margins,
             auto,
             Some(&base_dir),
@@ -1446,7 +1444,6 @@ impl MathcrabApp {
             view,
             history: DocumentHistory::default(),
             sheet,
-            display_units,
             current_page: 0,
         }
     }
@@ -1460,7 +1457,6 @@ impl MathcrabApp {
             view: self.model.clone(),
             history: self.history.clone(),
             sheet: self.sheet.clone(),
-            display_units: self.display_units.clone(),
             current_page: self.current_page,
         }
     }
@@ -1485,7 +1481,6 @@ impl MathcrabApp {
         self.model = state.view;
         self.history = state.history;
         self.sheet = state.sheet;
-        self.display_units = state.display_units;
         self.current_page = state
             .current_page
             .min(self.document.worksheet.pages.len().saturating_sub(1));
@@ -2262,7 +2257,6 @@ impl MathcrabApp {
 
     fn apply_loaded_document(&mut self, document: Document) {
         self.document = document;
-        self.display_units.clear();
         self.ribbon_state
             .set_precision(self.document.worksheet.settings.precision as usize);
         self.editor.reset_for_worksheet(&self.document.worksheet);
@@ -2283,7 +2277,6 @@ impl MathcrabApp {
             &self.editor,
             &mut self.evaluator,
             &opts,
-            &self.display_units,
             margins,
             auto,
             Some(&base_dir),
@@ -3249,7 +3242,6 @@ impl MathcrabApp {
             &self.editor,
             &mut self.evaluator,
             &opts,
-            &self.display_units,
             margins,
             evaluate,
             Some(&base_dir),
@@ -3401,9 +3393,9 @@ impl MathcrabApp {
                 .unwrap_or_else(StructEditor::new_empty),
         };
         if matches!(se.stmt(), MathEditStmt::Evaluate { .. })
-            && let Some(unit) = self.display_units.get(&region_id)
+            && let Some(region) = document_regions::find_region(&self.document.worksheet, region_id)
         {
-            se.set_unit_slot(Some(unit));
+            se.set_unit_slot(region.display_unit.as_deref());
         }
         se.open_keyword_slot();
         se.show_hidden_parts();
@@ -3421,38 +3413,51 @@ impl MathcrabApp {
             self.sync_plot_field();
             return;
         }
-        let Some((region_id, se)) = &self.struct_editor else {
+        let Some((region_id, se)) = self.struct_editor.clone() else {
             return;
         };
-        let region_id = *region_id;
         if self.editor.active_region() != Some(region_id) {
             return;
         }
-        if matches!(se.stmt(), MathEditStmt::Evaluate { .. }) {
-            if let Some(unit) = se
-                .unit_slot_source()
-                .map(|u| u.trim().to_string())
-                .filter(|u| !u.is_empty())
+        let unit = match se.stmt() {
+            MathEditStmt::Evaluate { .. } => se.unit_slot_source(),
+            _ => None,
+        };
+        let unit = unit.map(|unit| unit.trim().to_string());
+        let unit = unit.filter(|unit| !unit.is_empty());
+        let is_incomplete = se.unit_slot_is_incomplete();
+        let changes_unit = !is_incomplete
+            && document_regions::find_region(&self.document.worksheet, region_id)
+                .is_some_and(|region| region.display_unit != unit);
+        if changes_unit {
+            self.flush_editor_journal();
+            let before = self.capture_snapshot();
+            if let Some(region) =
+                document_regions::find_region_mut(&mut self.document.worksheet, region_id)
             {
-                self.display_units.insert(region_id, unit);
-            } else {
-                self.display_units.remove(&region_id);
+                region.display_unit = unit;
             }
-        } else {
-            self.display_units.remove(&region_id);
+            self.document.mark_dirty();
+            if record_history {
+                let after = self.capture_snapshot();
+                self.history.record_structural_step(StructuralTransaction {
+                    label: CHANGE_UNIT.to_string(),
+                    before,
+                    after,
+                });
+            }
         }
         let canonical = if matches!(se.stmt(), MathEditStmt::Bare(MathEditNode::Placeholder)) {
             String::new()
         } else if let Some(stmt) = se.to_statement() {
-            if se.unit_slot_source().is_some() {
-                linear_source_for_statement(&stmt)
+            // The unit is kept beside the source.
+            let mut without_unit = se.clone();
+            without_unit.set_unit_slot(None);
+            let s = without_unit.to_canonical_source();
+            if mathcrab_parser::parse_statement(&s).is_ok() {
+                s
             } else {
-                let s = se.to_canonical_source();
-                if mathcrab_parser::parse_statement(&s).is_ok() {
-                    s
-                } else {
-                    linear_source_for_statement(&stmt)
-                }
+                linear_source_for_statement(&stmt)
             }
         } else {
             se.to_canonical_source()
@@ -3771,7 +3776,6 @@ impl MathcrabApp {
         region.kind = RegionKind::RichText(document.clone());
         region.display_unit = None;
         region.result_format = None;
-        self.display_units.remove(&region_id);
         self.editor.close_region();
         self.editor.register_rich_text_region(region_id, &document);
         self.editor
@@ -10950,11 +10954,10 @@ impl MathcrabApp {
         }
         if let Some(unit) = se.unit_slot_source() {
             let unit = unit.trim();
-            if !unit.is_empty() {
-                let suffix = format!(" {unit}");
-                if let Some(stripped) = val_str.strip_suffix(&suffix) {
-                    return Some(stripped.to_string());
-                }
+            if !unit.is_empty()
+                && let Some(value) = crate::domain::without_unit(val_str, unit)
+            {
+                return Some(value);
             }
         }
         Some(val_str.to_string())

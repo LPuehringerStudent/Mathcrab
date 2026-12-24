@@ -18,7 +18,7 @@ pub mod value;
 pub use ast::{
     BinOp, CompareOp, Expr, IntegralAlgorithm, IterationBounds, LimitDirection, LogicalOp,
     NumericEval, PRIME_OPERATOR, Statement, SymbolicKeyword, SymbolicParts, SymbolicSpec,
-    is_reserved_name, is_valid_identifier, prime_derivative_bases,
+    is_reserved_name, is_valid_identifier, prime_derivative_bases, unit_text,
 };
 pub use calculus::{
     DEFAULT_TOL, INFINITE_BOUND_THRESHOLD, MAX_DERIVATIVE_ORDER, MAX_INTEGRAL_SUBDIVISIONS,
@@ -30,7 +30,7 @@ pub use label::NameLabel;
 pub use linalg::MAX_MATRIX_LEN;
 pub use mathcrab_units::{
     Dimension, Quantity, UnitError, UnitInfo, UnitScale, canonical_si_unit_for_dimension, convert,
-    lookup_unit, lookup_unit_info,
+    lookup_unit, lookup_unit_info, lookup_unit_text,
 };
 pub use program::{ConditionalBranch, ConditionalBranchKind, MAX_PROGRAM_STEPS, ProgramStep};
 pub use solvers::{

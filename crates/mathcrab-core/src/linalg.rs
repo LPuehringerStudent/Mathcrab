@@ -310,7 +310,7 @@ fn build_scalar(c: C64, dim: Dimension, display: Option<String>) -> Result<Value
 }
 
 fn has_dimension(symbol: &str, dim: Dimension) -> bool {
-    mathcrab_units::lookup_unit_scale(symbol).is_some_and(|(_, unit_dim)| unit_dim == dim)
+    mathcrab_units::lookup_unit_text(symbol).is_some_and(|(_, unit_dim)| unit_dim == dim)
 }
 
 /// Scalars sharing one dimension and display unit.

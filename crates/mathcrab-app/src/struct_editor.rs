@@ -3196,6 +3196,9 @@ pub struct SlotMap {
     extent: Rect,
 }
 
+/// Room taken by the `=` between an expression and its result, in points.
+const EQUALS_WIDTH: f32 = 8.0;
+
 impl SlotMap {
     /// Return all recorded slot entries.
     pub fn entries(&self) -> &[SlotEntry] {
@@ -3238,8 +3241,19 @@ impl SlotMap {
         if best_inside.is_some() {
             return best_inside;
         }
+        // A click on the result means its unit.
+        let is_unit = |e: &&SlotEntry| e.path.0.first() == Some(&PathStep::StmtEvalUnit);
+        let expression_end = self
+            .entries
+            .iter()
+            .filter(|e| !is_unit(e))
+            .map(|e| e.rect.right())
+            .fold(f32::NEG_INFINITY, f32::max);
+        let on_result = point.x > expression_end + EQUALS_WIDTH;
         // Fallback: nearest leaf entry.
-        self.entries.iter().filter(|e| e.is_leaf).min_by(|a, b| {
+        let leaves = || self.entries.iter().filter(|e| e.is_leaf);
+        let has_unit = on_result && leaves().any(|e| is_unit(&e));
+        leaves().filter(|e| !has_unit || is_unit(e)).min_by(|a, b| {
             let da = rect_distance_sq(a.rect, point);
             let db = rect_distance_sq(b.rect, point);
             da.total_cmp(&db)
@@ -3647,12 +3661,21 @@ impl StructEditor {
         }
     }
 
+    /// Whether a unit has been started but still has empty boxes (`km/▯`).
+    pub fn unit_slot_is_incomplete(&self) -> bool {
+        matches!(
+            &self.stmt,
+            MathEditStmt::Evaluate { unit_slot: Some(node), .. }
+                if *node != MathEditNode::Placeholder && node.has_placeholders()
+        )
+    }
+
     /// Populate or clear the optional trailing display-unit conversion slot on
     /// an [`MathEditStmt::Evaluate`] statement (no-op for other statement kinds).
     pub fn set_unit_slot(&mut self, unit: Option<&str>) {
         if let MathEditStmt::Evaluate { unit_slot, .. } = &mut self.stmt {
             *unit_slot = match unit.map(str::trim).filter(|u| !u.is_empty()) {
-                Some(sym) => Some(MathEditNode::Token(sym.to_string())),
+                Some(sym) => Some(unit_node(sym)),
                 None => Some(MathEditNode::Placeholder),
             };
         }
@@ -4237,7 +4260,32 @@ impl StructEditor {
             MathEditAction::MatrixDeleteCol => self.matrix_delete_col(),
             MathEditAction::Backspace => self.backspace(),
             MathEditAction::Delete => self.delete(),
-            MathEditAction::InsertChar(ch) => self.insert_char(ch),
+            MathEditAction::InsertChar(ch) => {
+                if matches!(ch, '+' | '-' | '*' | '^') {
+                    self.leave_empty_unit();
+                }
+                self.insert_char(ch)
+            }
+        }
+    }
+
+    /// Go from the empty unit of a result to the end of its expression, where
+    /// an operator belongs.
+    fn leave_empty_unit(&mut self) {
+        let is_empty_unit = self.cursor.path.0 == [PathStep::StmtEvalUnit]
+            && matches!(
+                self.stmt,
+                MathEditStmt::Evaluate {
+                    unit_slot: Some(MathEditNode::Placeholder),
+                    ..
+                }
+            );
+        let leaves = self.leaf_paths();
+        let end = leaves
+            .iter()
+            .rfind(|leaf| leaf.0.first() == Some(&PathStep::StmtEvalExpr));
+        if is_empty_unit && let Some(end) = end {
+            self.cursor = self.cursor_at_end(end, 1);
         }
     }
 
@@ -10557,6 +10605,50 @@ fn layout_stmt(
             )
         }
     }
+}
+
+/// The editable form of a unit, such as a fraction for `kN / m`.
+fn unit_node(unit: &str) -> MathEditNode {
+    match StructEditor::from_source(unit).map(|editor| editor.stmt) {
+        Ok(MathEditStmt::Bare(node)) => without_fraction_parens(node),
+        _ => MathEditNode::Token(unit.to_string()),
+    }
+}
+
+/// The parts of a fraction need no parentheses around them.
+fn without_fraction_parens(node: MathEditNode) -> MathEditNode {
+    let part = |node: Box<MathEditNode>| match *node {
+        MathEditNode::Parens(inner) => inner,
+        _ => node,
+    };
+    match node {
+        MathEditNode::Fraction { num, den } => MathEditNode::Fraction {
+            num: part(num),
+            den: part(den),
+        },
+        node => node,
+    }
+}
+
+/// Lay out a unit made of several ones like an equation. `None` for a single
+/// one.
+pub(crate) fn structured_unit_layout(
+    unit: &str,
+    style: &LayoutStyle,
+    shaper: &dyn TextShaper,
+) -> Option<LayoutBox> {
+    if !unit.contains(['(', '/', '^', '·', '*']) {
+        return None;
+    }
+    let mut editor = StructEditor::from_source(unit).ok()?;
+    let MathEditStmt::Bare(node) = editor.stmt else {
+        return None;
+    };
+    editor.stmt = MathEditStmt::Bare(without_fraction_parens(node));
+    let is_unit = |name: &str| !name.trim().is_empty();
+    let (layout, _) =
+        editor.to_layout_box_with_eval_layout_and_units(style, shaper, None, None, Some(&is_unit));
+    Some(layout)
 }
 
 /// Lay out `=`, the numeric result and the unit slot.

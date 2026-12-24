@@ -7,9 +7,10 @@
 //! `notes/result-formatting.md`, and implements the per-region
 //! [`ResultFormatOverride`] schema from `mathcrab-document`.
 
+use crate::struct_editor::structured_unit_layout;
 use mathcrab_core::{
     BinOp, ComplexForm, Expr, FormatOptions, NameLabel, Number, Value, format_value,
-    lookup_unit_info,
+    lookup_unit_text,
 };
 pub use mathcrab_document::symbolic::symbolic_result_expr;
 use mathcrab_document::{
@@ -272,8 +273,9 @@ pub fn format_value_in_unit_with_result_format(
 ) -> Result<String, String> {
     match value {
         Value::Quantity(quantity) => {
-            let info = lookup_unit_info(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
-            if info.dim != quantity.dim {
+            let (_, dim) =
+                lookup_unit_text(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
+            if dim != quantity.dim {
                 return Err("incompatible units".into());
             }
             let converted = convert_number_to_unit(quantity.value, unit)?;
@@ -288,8 +290,9 @@ pub fn format_value_in_unit_with_result_format(
             Ok(out)
         }
         Value::Number(number) => {
-            let info = lookup_unit_info(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
-            if !info.dim.is_dimensionless() {
+            let (_, dim) =
+                lookup_unit_text(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
+            if !dim.is_dimensionless() {
                 return Err("incompatible units".into());
             }
             let converted = convert_number_to_unit(*number, unit)?;
@@ -348,8 +351,9 @@ fn convert_value_to_unit(
 ) -> Result<Value, String> {
     match value {
         Value::Quantity(quantity) => {
-            let info = lookup_unit_info(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
-            if info.dim != quantity.dim {
+            let (_, dim) =
+                lookup_unit_text(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
+            if dim != quantity.dim {
                 return Err("incompatible units".into());
             }
             let converted = convert_number_to_unit(quantity.value, unit)?;
@@ -369,9 +373,9 @@ fn convert_value_to_unit(
 }
 
 fn convert_number_to_unit(number: Number, unit: &str) -> Result<Number, String> {
-    let info = lookup_unit_info(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
-    let re = info.scale.from_si(number.re());
-    let im = info.scale.from_si(number.im());
+    let (scale, _) = lookup_unit_text(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
+    let re = scale.from_si(number.re());
+    let im = scale.from_si(number.im());
     if !re.is_finite() || !im.is_finite() {
         return Err("non-finite converted value".into());
     }
@@ -385,7 +389,7 @@ fn format_quantity_with_format(
     let mut number = quantity.value;
     let suffix = if format.unit.format_units {
         if let Some(symbol) = &quantity.display {
-            if lookup_unit_info(symbol).is_some() {
+            if lookup_unit_text(symbol).is_some() {
                 let converted = convert_number_to_unit(number, symbol);
                 if let Ok(converted) = converted {
                     number = converted;
@@ -1325,8 +1329,8 @@ fn format_quantity_converted(
     unit: &str,
     format: &ResultFormat,
 ) -> Option<String> {
-    let info = lookup_unit_info(unit)?;
-    if info.dim != quantity.dim {
+    let (_, dim) = lookup_unit_text(unit)?;
+    if dim != quantity.dim {
         return None;
     }
     let converted = convert_number_to_unit(quantity.value, unit).ok()?;
@@ -1768,6 +1772,54 @@ pub fn result_format_from_legacy_options(opts: &FormatOptions) -> ResultFormat {
     fmt.unit.format_units = opts.show_units;
     fmt.unit.simplify_units = opts.simplify_units;
     fmt
+}
+
+/// Unit text with exponents as `^2` instead of in small raised digits.
+pub(crate) fn plain_exponents(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut raised = false;
+    for ch in text.chars() {
+        let digit = "⁰¹²³⁴⁵⁶⁷⁸⁹⁻"
+            .chars()
+            .zip("0123456789-".chars())
+            .find_map(|(small, digit)| (small == ch).then_some(digit));
+        if digit.is_some() && !raised {
+            out.push('^');
+        }
+        raised = digit.is_some();
+        out.push(digit.unwrap_or(ch));
+    }
+    out
+}
+
+/// `(kg·m)/s^2` for `m·kg·s^-2`; any other text stays as it is.
+fn unit_as_fraction(unit: &str) -> String {
+    let (below, above): (Vec<&str>, Vec<&str>) =
+        unit.split('·').partition(|factor| factor.contains("^-"));
+    if below.is_empty() || unit.contains(['/', '(', ' ']) {
+        return unit.to_string();
+    }
+    let below: Vec<String> = below
+        .iter()
+        .map(|factor| {
+            let factor = factor.replace("^-", "^");
+            factor.strip_suffix("^1").unwrap_or(&factor).to_string()
+        })
+        .collect();
+    // The kilogram comes first, as in `kg·m`.
+    let (mass, others): (Vec<&str>, Vec<&str>) = above
+        .into_iter()
+        .partition(|factor| factor.starts_with("kg"));
+    let above = [mass, others].concat();
+    let above = if above.is_empty() {
+        "1".to_string()
+    } else {
+        above.join("·")
+    };
+    match below.as_slice() {
+        [one] => format!("({above})/{one}"),
+        many => format!("({above})/({})", many.join("·")),
+    }
 }
 
 /// Construct a cancellation-friendly canonical source fragment for tests.
@@ -2227,6 +2279,11 @@ fn formatted_generic_layout(text: &str, style: &LayoutStyle, shaper: &dyn TextSh
 }
 
 fn formatted_unit_layout(text: &str, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
+    if let Some(layout) =
+        structured_unit_layout(&unit_as_fraction(&plain_exponents(text)), style, shaper)
+    {
+        return layout;
+    }
     let mut children: Vec<LayoutBox> = Vec::new();
     let mut token = String::new();
     let chars: Vec<char> = text.chars().collect();

@@ -2039,6 +2039,7 @@ fn remove_placeholder_space_at(paragraph: &mut Paragraph, offset_chars: usize) -
 struct MathRegionMeta {
     optimize: bool,
     disable_calc: Option<bool>,
+    display_unit: Option<String>,
     result_format: Option<ResultFormatOverride>,
     math_format: MathFormat,
 }
@@ -2047,6 +2048,7 @@ fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), 
     let mut expression_node = None;
     let mut result_format = None;
     let mut math_format = MathFormat::default();
+    let mut display_unit = None;
     for child in node.children() {
         if !child.is_element() {
             continue;
@@ -2073,6 +2075,11 @@ fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), 
         "globalDefine" => parse_global_define(expression_node, 0)?,
         "symEval" | "eval" => {
             let (expr, tail) = parse_evaluation(expression_node, 0)?;
+            if tail.is_none() {
+                display_unit = parse_unit_override(expression_node, 0)?
+                    .as_ref()
+                    .and_then(mathcrab_core::unit_text);
+            }
             with_tail(Statement::Evaluate(expr), tail)
         }
         _ => Statement::Evaluate(parse_expr(expression_node, 0)?),
@@ -2080,6 +2087,7 @@ fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), 
     let meta = MathRegionMeta {
         optimize: parse_bool_attr(node, "optimize").unwrap_or(false),
         disable_calc: parse_bool_attr(node, "disable-calc"),
+        display_unit,
         result_format,
         math_format,
     };
@@ -2266,23 +2274,26 @@ fn parse_evaluation(node: Node<'_, '_>, depth: usize) -> Result<(Expr, Evaluatio
         }
         "eval" => {
             let mut children = node.children().filter(Node::is_element);
-            let Some(inner) = children
-                .clone()
-                .find(|child| local_name(*child) == "symEval")
-            else {
+            let Some(inner) = children.find(|child| local_name(*child) == "symEval") else {
                 return Ok((parse_eval(node, depth)?, None));
             };
-            let unit = children
-                .find(|child| local_name(*child) == "unitOverride")
-                .and_then(|unit| unit.children().find(Node::is_element))
-                .filter(|unit| local_name(*unit) != "placeholder")
-                .map(|unit| parse_expr(unit, depth + 1))
-                .transpose()?;
+            let unit = parse_unit_override(node, depth)?;
             let (expr, symbolic) = parse_sym_eval(inner, depth + 1)?;
             Ok((expr, Some((symbolic, Some(NumericEval { unit })))))
         }
         _ => Ok((parse_expr(node, depth)?, None)),
     }
+}
+
+/// The unit chosen for the result of an `eval` element, if any.
+fn parse_unit_override(node: Node<'_, '_>, depth: usize) -> Result<Option<Expr>, McdxError> {
+    node.children()
+        .filter(Node::is_element)
+        .find(|child| local_name(*child) == "unitOverride")
+        .and_then(|unit| unit.children().find(Node::is_element))
+        .filter(|unit| local_name(*unit) != "placeholder")
+        .map(|unit| parse_expr(unit, depth + 1))
+        .transpose()
 }
 
 fn parse_sym_eval(node: Node<'_, '_>, depth: usize) -> Result<(Expr, SymbolicSpec), McdxError> {
@@ -5487,6 +5498,7 @@ struct RegionFlags {
     disable_calc: bool,
     show_border: bool,
     optimize: bool,
+    display_unit: Option<String>,
     result_format: Option<ResultFormatOverride>,
     math_format: MathFormat,
 }
@@ -5560,7 +5572,7 @@ fn build_parsed_region(
         disable_calc: flags.disable_calc,
         show_border: flags.show_border,
         optimize: flags.optimize,
-        display_unit: None,
+        display_unit: flags.display_unit.clone(),
         result_format: flags.result_format.clone(),
         math_format: flags.math_format.clone(),
     };
@@ -5621,6 +5633,7 @@ fn base_region_flags(region: Node<'_, '_>) -> RegionFlags {
         disable_calc: parse_bool_attr(region, "disable-calc").unwrap_or(false),
         show_border: parse_bool_attr(region, "show-border").unwrap_or(false),
         optimize: false,
+        display_unit: None,
         result_format: None,
         math_format: MathFormat::default(),
     }
@@ -5718,6 +5731,7 @@ fn handle_region_math(
             flags.optimize = meta.optimize;
             flags.result_format = meta.result_format;
             flags.math_format = meta.math_format;
+            flags.display_unit = meta.display_unit;
             if let Some(disable) = meta.disable_calc {
                 flags.disable_calc = disable;
             }
