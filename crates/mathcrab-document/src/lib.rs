@@ -1555,6 +1555,28 @@ fn is_valid_page(page: Page) -> bool {
         && page.height <= mcrab::MAX_PAGE_DIMENSION_PT
 }
 
+impl Region {
+    /// Regions directly inside this one.
+    fn nested(&self) -> Vec<&Region> {
+        match &self.kind {
+            RegionKind::Area(area) => area.children.iter().collect(),
+            RegionKind::SolveBlock(block) => block.children.iter().map(|c| &c.region).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether `id` is this region or one at any depth inside it.
+    pub fn contains(&self, id: u64) -> bool {
+        self.id == id || self.nested().into_iter().any(|region| region.contains(id))
+    }
+
+    /// Ids of this region and of all regions inside it.
+    pub fn ids(&self) -> Vec<u64> {
+        let nested = self.nested().into_iter().flat_map(Region::ids);
+        std::iter::once(self.id).chain(nested).collect()
+    }
+}
+
 fn assign_nested_region_ids(kind: &mut RegionKind, next_id: &mut u64) -> Option<()> {
     match kind {
         RegionKind::RichText(document) => {
@@ -1796,8 +1818,10 @@ impl Worksheet {
     pub fn remove_region(&mut self, id: u64) -> Option<Region> {
         let index = self.regions.iter().position(|region| region.id == id)?;
         let region = self.regions.remove(index);
-        self.region_sizes.remove(&id);
         self.region_pages.remove(&id);
+        for id in region.ids() {
+            self.region_sizes.remove(&id);
+        }
         Some(region)
     }
 
@@ -1815,7 +1839,7 @@ impl Worksheet {
         let source = self.regions[index].clone();
         let mut kind = source.kind.clone();
         assign_nested_region_ids(&mut kind, &mut next_id)?;
-        let size = self.region_sizes.get(&id).copied();
+        let old_ids = source.ids();
         let page = self.region_pages.get(&id).copied().unwrap_or(0);
         self.regions.push(Region {
             id: new_id,
@@ -1828,8 +1852,11 @@ impl Worksheet {
             result_format: source.result_format,
             math_format: source.math_format,
         });
-        if let Some(size) = size {
-            self.region_sizes.insert(new_id, size);
+        let new_ids = self.regions.last().map(Region::ids).unwrap_or_default();
+        for (old, new) in old_ids.into_iter().zip(new_ids) {
+            if let Some(size) = self.region_sizes.get(&old).copied() {
+                self.region_sizes.insert(new, size);
+            }
         }
         if page != 0 {
             self.region_pages.insert(new_id, page);
@@ -2007,13 +2034,22 @@ impl Worksheet {
         self.region_sizes.get(&id).copied()
     }
 
-    /// Set or clear the optional explicit size of an existing region.
+    /// Explicit sizes of a region and of everything inside it. They are
+    /// forgotten with [`Self::remove_region`], so take them along when a
+    /// region is only moved to another place in the worksheet.
+    pub fn sizes_within(&self, region: &Region) -> Vec<(u64, Size)> {
+        let sized = |id| Some((id, self.region_size(id)?));
+        region.ids().into_iter().filter_map(sized).collect()
+    }
+
+    /// Set or clear the optional explicit size of an existing region, which
+    /// may be inside an area.
     ///
     /// Returns `false` if no region with `id` exists. Values are stored as
     /// given for source compatibility; `.mcrab` serialization validates that
     /// explicit sizes are finite and strictly positive.
     pub fn set_region_size(&mut self, id: u64, size: Option<Size>) -> bool {
-        if !self.regions.iter().any(|region| region.id == id) {
+        if !self.regions.iter().any(|region| region.contains(id)) {
             return false;
         }
         match size {

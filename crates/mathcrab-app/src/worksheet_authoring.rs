@@ -497,11 +497,11 @@ pub fn resize_region_by(
     dw: f32,
     dh: f32,
 ) -> bool {
-    if !dw.is_finite() || !dh.is_finite() || worksheet.region(id).is_none() {
+    if !dw.is_finite() || !dh.is_finite() || find_region(worksheet, id).is_none() {
         return false;
     }
     let whole_block = matches!(
-        worksheet.region(id).map(|region| &region.kind),
+        find_region(worksheet, id).map(|region| &region.kind),
         Some(RegionKind::Control(_))
     );
     let base = worksheet.region_size(id).unwrap_or(if whole_block {

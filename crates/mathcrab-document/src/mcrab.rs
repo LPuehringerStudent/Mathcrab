@@ -124,7 +124,7 @@
 //! # }
 //! ```
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -474,7 +474,10 @@ fn check_json_depth(depth: usize, path: &JsonPath<'_>) -> Result<(), McrabError>
 /// are rejected rather than silently coerced.
 pub fn to_mcrab_string(worksheet: &Worksheet) -> Result<String, McrabError> {
     validate_worksheet(worksheet)?;
-    let mut writer = CanonicalWriter { out: String::new() };
+    let mut writer = CanonicalWriter {
+        out: String::new(),
+        sizes: worksheet.region_sizes.clone(),
+    };
     writer.write_worksheet(worksheet)?;
     writer.out.push('\n');
     Ok(writer.out)
@@ -1783,7 +1786,7 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
 
     let title = require_string(object, "title", &JsonPath::DOCUMENT)?.to_string();
     let pages = parse_pages(require_field(object, "pages", &JsonPath::DOCUMENT)?)?;
-    let regions = parse_regions(
+    let (regions, region_sizes) = parse_regions(
         require_field(object, "regions", &JsonPath::DOCUMENT)?,
         pages.len(),
     )?;
@@ -1807,7 +1810,6 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
     };
 
     let mut next_id = 0u64;
-    let mut region_sizes = std::collections::BTreeMap::new();
     let mut region_pages = std::collections::BTreeMap::new();
     for (index, parsed) in regions.iter().enumerate() {
         let max_next = parsed.id.checked_add(1).ok_or_else(|| {
@@ -1829,9 +1831,6 @@ fn parse_worksheet(object: &JsonObject) -> Result<Worksheet, McrabError> {
                 index_path(&JsonPath::Root("regions"), index),
                 "nested region id u64::MAX leaves no representable next id",
             ));
-        }
-        if let Some(size) = parsed.size {
-            region_sizes.insert(parsed.id, size);
         }
         if parsed.page != 0 {
             region_pages.insert(parsed.id, parsed.page);
@@ -1916,8 +1915,14 @@ fn max_nested_region_id(kind: &RegionKind) -> Option<u64> {
 struct ParsedRegion {
     id: u64,
     page: usize,
-    size: Option<Size>,
     region: Region,
+}
+
+/// What the regions read so far have in common.
+#[derive(Default)]
+struct SeenRegions {
+    ids: HashSet<u64>,
+    sizes: BTreeMap<u64, Size>,
 }
 
 fn parse_pages(value: &JsonValue) -> Result<Vec<Page>, McrabError> {
@@ -2985,6 +2990,7 @@ fn check_region_fields(
     const COMMON_NESTED: &[&str] = &[
         "id",
         "position",
+        "size",
         "kind",
         "disable_calc",
         "show_border",
@@ -3007,7 +3013,10 @@ fn check_region_fields(
     }
 }
 
-fn parse_regions(value: &JsonValue, page_count: usize) -> Result<Vec<ParsedRegion>, McrabError> {
+/// Regions of the file, and explicit sizes by region id.
+type ParsedRegions = (Vec<ParsedRegion>, BTreeMap<u64, Size>);
+
+fn parse_regions(value: &JsonValue, page_count: usize) -> Result<ParsedRegions, McrabError> {
     let array = value
         .as_array()
         .ok_or_else(|| validation("regions", "expected an array of regions"))?;
@@ -3017,7 +3026,7 @@ fn parse_regions(value: &JsonValue, page_count: usize) -> Result<Vec<ParsedRegio
             format!("region count {} exceeds maximum {MAX_REGIONS}", array.len()),
         ));
     }
-    let mut seen_ids = HashSet::with_capacity(array.len());
+    let mut seen = SeenRegions::default();
     let mut total = 0usize;
     let mut regions = Vec::with_capacity(array.len());
     for (index, value) in array.iter().enumerate() {
@@ -3025,16 +3034,15 @@ fn parse_regions(value: &JsonValue, page_count: usize) -> Result<Vec<ParsedRegio
             continue;
         }
         let path = index_path(&JsonPath::Root("regions"), index);
-        let (region, size, page) =
-            parse_region_object(value, &path, Some(page_count), &mut seen_ids, &mut total, 1)?;
+        let (region, page) =
+            parse_region_object(value, &path, Some(page_count), &mut seen, &mut total, 1)?;
         regions.push(ParsedRegion {
             id: region.id,
             page: page.unwrap_or(0),
-            size,
             region,
         });
     }
-    Ok(regions)
+    Ok((regions, seen.sizes))
 }
 
 /// Page break markers were removed: a new page takes their place. Files that
@@ -3048,10 +3056,10 @@ fn parse_region_object(
     value: &JsonValue,
     path: &JsonPath<'_>,
     page_count: Option<usize>,
-    seen_ids: &mut HashSet<u64>,
+    seen: &mut SeenRegions,
     total: &mut usize,
     depth: usize,
-) -> Result<(Region, Option<Size>, Option<usize>), McrabError> {
+) -> Result<(Region, Option<usize>), McrabError> {
     if depth > MAX_CONTAINER_DEPTH {
         return Err(validation(
             path,
@@ -3068,7 +3076,7 @@ fn parse_region_object(
             "region id u64::MAX leaves no representable next id",
         ));
     }
-    if !seen_ids.insert(id) {
+    if !seen.ids.insert(id) {
         return Err(validation(id_path, format!("duplicate region id {id}")));
     }
     *total = total
@@ -3081,7 +3089,6 @@ fn parse_region_object(
         ));
     }
     let mut page_out = None;
-    let mut size = None;
     if let Some(page_count) = page_count {
         let page_path = child_path(path, "page");
         let page_u64 = require_u64(object, "page", path)?;
@@ -3097,15 +3104,14 @@ fn parse_region_object(
                 format!("page index {page} out of range for {page_count} page(s)"),
             ));
         }
-        let size_path = child_path(path, "size");
-        size = match object.get("size") {
-            Some(value) => Some(parse_size(value, &size_path)?),
-            None => None,
-        };
         page_out = Some(page);
     }
-    let region = parse_region_body(object, path, id, nested, seen_ids, total, depth)?;
-    Ok((region, size, page_out))
+    if let Some(value) = object.get("size") {
+        let size = parse_size(value, &child_path(path, "size"))?;
+        seen.sizes.insert(id, size);
+    }
+    let region = parse_region_body(object, path, id, nested, seen, total, depth)?;
+    Ok((region, page_out))
 }
 
 fn parse_region_body(
@@ -3113,7 +3119,7 @@ fn parse_region_body(
     path: &JsonPath<'_>,
     id: u64,
     nested: bool,
-    seen_ids: &mut HashSet<u64>,
+    seen: &mut SeenRegions,
     total: &mut usize,
     depth: usize,
 ) -> Result<Region, McrabError> {
@@ -3159,7 +3165,7 @@ fn parse_region_body(
             // Embedded math ids share the worksheet id space with region ids so
             // reading/evaluation order items have unique stable identifiers.
             for embedded in document.embedded_math() {
-                if !seen_ids.insert(embedded.id) {
+                if !seen.ids.insert(embedded.id) {
                     let paragraphs_path = child_path(&rich_text_path, "paragraphs");
                     let paragraph_path = index_path(&paragraphs_path, embedded.paragraph);
                     let inlines_path = child_path(&paragraph_path, "inlines");
@@ -3214,11 +3220,11 @@ fn parse_region_body(
                     continue;
                 }
                 let child_path_value = index_path(&children_path, index);
-                let (child, _, _) = parse_region_object(
+                let (child, _) = parse_region_object(
                     child_value,
                     &child_path_value,
                     None,
-                    seen_ids,
+                    seen,
                     total,
                     depth + 1,
                 )?;
@@ -3375,11 +3381,11 @@ fn parse_region_body(
                     )
                 })?;
                 let region_path = child_path(&child_path_value, "region");
-                let (region, _, _) = parse_region_object(
+                let (region, _) = parse_region_object(
                     require_field(child_object, "region", &child_path_value)?,
                     &region_path,
                     None,
-                    seen_ids,
+                    seen,
                     total,
                     depth + 1,
                 )?;
@@ -6569,17 +6575,13 @@ fn validate_worksheet(worksheet: &Worksheet) -> Result<(), McrabError> {
                 ),
             ));
         }
-        if let Some(size) = worksheet.region_sizes.get(&region.id) {
-            validate_positive_f32(
-                size.width,
-                &child_path(&child_path(&path, "size"), "width"),
-                None,
-            )?;
-            validate_positive_f32(
-                size.height,
-                &child_path(&child_path(&path, "size"), "height"),
-                None,
-            )?;
+        for id in region.ids() {
+            let Some(size) = worksheet.region_sizes.get(&id) else {
+                continue;
+            };
+            let size_path = child_path(&path, "size");
+            validate_positive_f32(size.width, &child_path(&size_path, "width"), None)?;
+            validate_positive_f32(size.height, &child_path(&size_path, "height"), None)?;
         }
         validate_region_model(region, &path, &mut seen, &mut total, 1)?;
     }
@@ -6772,6 +6774,8 @@ fn validate_metadata_value(
 
 struct CanonicalWriter {
     out: String,
+    /// Explicit sizes by region id.
+    sizes: BTreeMap<u64, Size>,
 }
 
 impl CanonicalWriter {
@@ -6867,11 +6871,9 @@ impl CanonicalWriter {
                     self.out.push_str(",\n");
                 }
                 let page = worksheet.region_pages.get(&region.id).copied().unwrap_or(0);
-                let size = worksheet.region_sizes.get(&region.id).copied();
                 self.write_region(
                     region,
                     Some(page),
-                    size,
                     2,
                     3,
                     &index_path(&JsonPath::Root("regions"), index),
@@ -7374,20 +7376,18 @@ impl CanonicalWriter {
         &mut self,
         region: &Region,
         page: Option<usize>,
-        size: Option<Size>,
         indent: usize,
         json_depth: usize,
         path: &JsonPath<'_>,
     ) -> Result<(), McrabError> {
         self.push_indent(indent);
-        self.write_region_object(region, page, size, indent, json_depth, path)
+        self.write_region_object(region, page, indent, json_depth, path)
     }
 
     fn write_region_object(
         &mut self,
         region: &Region,
         page: Option<usize>,
-        size: Option<Size>,
         indent: usize,
         json_depth: usize,
         path: &JsonPath<'_>,
@@ -7414,7 +7414,7 @@ impl CanonicalWriter {
             field_indent,
             path,
         )?;
-        if let Some(size) = size {
+        if let Some(size) = self.sizes.get(&region.id).copied() {
             self.out.push_str(",\n");
             self.write_number_pair(
                 "size",
@@ -7526,7 +7526,6 @@ impl CanonicalWriter {
                         self.write_region(
                             child,
                             None,
-                            None,
                             field_indent + 1,
                             json_depth + 2,
                             &index_path(&children_path, index),
@@ -7635,7 +7634,6 @@ impl CanonicalWriter {
                         let region_path = child_path(&child_path_value, "region");
                         self.write_region_object(
                             &child.region,
-                            None,
                             None,
                             entry_field_indent,
                             json_depth + 3,

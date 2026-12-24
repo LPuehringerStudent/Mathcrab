@@ -24,7 +24,7 @@ use mathcrab_document::{
     Size, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData, Worksheet,
 };
 
-use crate::controls::{control_accessible_label, control_definition, control_size};
+use crate::controls::{control_accessible_label, control_definition};
 use crate::domain::{PageLayout, Size as DisplaySize};
 use crate::include_sheets::{self, IncludeStatus};
 use crate::page_setup::Margins;
@@ -498,7 +498,7 @@ pub fn compute_layout(
                         visual_pos,
                         &area.children,
                         measured,
-                        &layout.disabled,
+                        worksheet,
                         children_hidden,
                         1,
                         &mut child_placements,
@@ -623,16 +623,7 @@ pub fn compute_layout(
                     );
                 }
                 RegionKind::Table(table) => {
-                    let default = table_size(table);
-                    let bounds = worksheet
-                        .region_size(region.id)
-                        .map(|size| DisplaySize {
-                            width: size.width.max(40.0),
-                            height: size
-                                .height
-                                .max(TABLE_HEADER_HEIGHT_PT + TABLE_UNIT_HEIGHT_PT),
-                        })
-                        .unwrap_or(default);
+                    let bounds = table_bounds(worksheet, region.id, table);
                     layout.placements.insert(
                         region.id,
                         RegionPlacement {
@@ -712,7 +703,7 @@ fn layout_area_children(
     base: Position,
     children: &[Region],
     measured: &BTreeMap<u64, DisplaySize>,
-    _disabled: &BTreeSet<u64>,
+    worksheet: &Worksheet,
     parent_hidden: bool,
     depth: usize,
     placements: &mut Vec<RegionPlacement>,
@@ -754,7 +745,7 @@ fn layout_area_children(
                     visual_pos,
                     &area.children,
                     measured,
-                    _disabled,
+                    worksheet,
                     hidden || area.collapsed,
                     depth + 1,
                     &mut nested_placements,
@@ -833,7 +824,7 @@ fn layout_area_children(
                 *max_bottom = max_bottom.max(local_pos.y + bounds.height);
             }
             RegionKind::Table(table) => {
-                let bounds = table_size(table);
+                let bounds = table_bounds(worksheet, child.id, table);
                 placements.push(RegionPlacement {
                     id: child.id,
                     parent: Some(parent_id),
@@ -890,17 +881,17 @@ fn layout_area_children(
                 *max_bottom = max_bottom.max(local_pos.y + 38.0);
             }
             RegionKind::Control(control) => {
-                let (width, height) = control_size(control);
+                let bounds = control_bounds(worksheet, child.id, control);
                 placements.push(RegionPlacement {
                     id: child.id,
                     parent: Some(parent_id),
                     page,
                     pos: visual_pos,
-                    bounds: DisplaySize { width, height },
+                    bounds,
                     hidden,
                     depth,
                 });
-                *max_bottom = max_bottom.max(local_pos.y + height);
+                *max_bottom = max_bottom.max(local_pos.y + bounds.height);
             }
             RegionKind::Math(_)
             | RegionKind::Text(_)
@@ -1003,6 +994,36 @@ pub fn area_child_ids(worksheet: &Worksheet) -> BTreeSet<u64> {
     let mut out = BTreeSet::new();
     visit(worksheet.regions(), &mut out);
     out
+}
+
+/// Title of an area. How much is in it only matters while that is hidden.
+pub fn area_title(child_count: usize, collapsed: bool, locked: bool) -> String {
+    let mut title = "Area".to_string();
+    if collapsed {
+        title.push_str(&format!(" · {}", counted(child_count, "block")));
+    }
+    if locked {
+        title.push_str(" · locked");
+    }
+    title
+}
+
+/// `1 block`, `2 blocks`.
+pub fn counted(count: usize, name: &str) -> String {
+    format!("{count} {name}{}", if count == 1 { "" } else { "s" })
+}
+
+/// Size of an input table: the one it was given, or room for its cells.
+fn table_bounds(worksheet: &Worksheet, id: u64, table: &TableData) -> DisplaySize {
+    worksheet.region_size(id).map_or_else(
+        || table_size(table),
+        |size| DisplaySize {
+            width: size.width.max(40.0),
+            height: size
+                .height
+                .max(TABLE_HEADER_HEIGHT_PT + TABLE_UNIT_HEIGHT_PT),
+        },
+    )
 }
 
 /// Default visual size of an input table region.
@@ -1359,9 +1380,14 @@ pub fn adopt_region_into_area(
     let is_area = worksheet
         .region(area_id)
         .is_some_and(|region| matches!(region.kind, RegionKind::Area(_)));
-    if !is_area || worksheet.region(region_id).is_none() {
+    let Some(region) = worksheet.region(region_id) else {
+        return false;
+    };
+    // As in Prime, areas do not go into areas.
+    if !is_area || matches!(region.kind, RegionKind::Area(_)) {
         return false;
     }
+    let sizes = worksheet.sizes_within(region);
     let Some(mut child) = worksheet.remove_region(region_id) else {
         return false;
     };
@@ -1377,6 +1403,9 @@ pub fn adopt_region_into_area(
     };
     area.children.push(child);
     recompute_area_height(area);
+    for (id, size) in sizes {
+        worksheet.set_region_size(id, Some(size));
+    }
     true
 }
 
@@ -1416,11 +1445,11 @@ pub fn detach_area_child(
     child_id: u64,
     page: usize,
     pos: Position,
-    size: Option<Size>,
 ) -> Option<u64> {
     if page >= worksheet.pages.len() {
         return None;
     }
+    let sizes = worksheet.sizes_within(find_region(worksheet, child_id)?);
     let parent_area = parent_area_of(worksheet, child_id);
     let child = remove_region_anywhere(worksheet, child_id)?;
     if let Some(area_id) = parent_area
@@ -1449,12 +1478,14 @@ pub fn detach_area_child(
         region.optimize = child.optimize;
         region.display_unit = child.display_unit;
         region.result_format = child.result_format;
+        region.math_format = child.math_format;
     }
     if page > 0 {
         worksheet.set_region_page(new_id, page);
     }
-    if let Some(size) = size {
-        worksheet.set_region_size(new_id, Some(size));
+    for (id, size) in sizes {
+        let id = if id == child_id { new_id } else { id };
+        worksheet.set_region_size(id, Some(size));
     }
     Some(new_id)
 }
@@ -1751,7 +1782,7 @@ pub fn resize_image_by(worksheet: &mut Worksheet, id: u64, dw: f32, dh: f32) -> 
     if !dw.is_finite() || !dh.is_finite() {
         return false;
     }
-    let Some(region) = worksheet.region(id) else {
+    let Some(region) = find_region(worksheet, id) else {
         return false;
     };
     let RegionKind::Image(content) = &region.kind else {
@@ -1802,7 +1833,7 @@ pub fn resize_image_by(worksheet: &mut Worksheet, id: u64, dw: f32, dh: f32) -> 
     if worksheet.region_size(id) == Some(size) {
         return false;
     }
-    if let Some(region) = worksheet.region_mut(id)
+    if let Some(region) = find_region_mut(worksheet, id)
         && let RegionKind::Image(content) = &mut region.kind
     {
         content.display_width = new_width;

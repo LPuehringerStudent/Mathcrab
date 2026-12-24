@@ -688,6 +688,9 @@ struct HyperlinkDialogState {
 /// Label of the undo step that joins the steps of one wheel zoom.
 const ZOOM_3D_PLOT: &str = "zoom 3D plot";
 
+/// Room between a solve block and what is inserted below it.
+const SOLVE_BLOCK_GAP_PT: f32 = 12.0;
+
 /// A calculation this fast shows its results at once, without a frame in
 /// which they are missing.
 const CALCULATION_PATIENCE: std::time::Duration = std::time::Duration::from_millis(40);
@@ -2358,10 +2361,11 @@ impl MathcrabApp {
                 self.status_error = None;
                 self.status_notice = if is_mcdx {
                     let mut notice = format!(
-                        "Imported {} as an unsaved Mathcrab worksheet ({region_count} region(s))",
+                        "Imported {} as an unsaved worksheet with {}",
                         path.file_name()
                             .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string())
+                            .unwrap_or_else(|| path.display().to_string()),
+                        document_regions::counted(region_count, "block")
                     );
                     if !warnings.is_empty() {
                         let _ = write!(
@@ -3940,19 +3944,29 @@ impl MathcrabApp {
             }
             area_id
         } else {
-            let page = self
-                .current_page
-                .min(self.document.worksheet.pages.len().saturating_sub(1));
-            let existing_point = self.insertion_point().filter(|point| point.page == page);
-            let free_y = self.free_band_insert_y(page, document_regions::AREA_DEFAULT_HEIGHT_PT);
-            let y = existing_point
-                .filter(|point| point.pos.y >= free_y - 2.0)
-                .map_or(free_y, |point| point.pos.y);
-            document_regions::insert_collapsible_area(
+            let (page, pos) = self.next_free_insert_position();
+            // Areas do not go into areas.
+            let y = self
+                .insertion_point()
+                .and_then(|point| self.sheet.layout.area(point.parent_area?))
+                .map_or(pos.y, |area| {
+                    self.snap_to_grid(
+                        page,
+                        mathcrab_document::Position {
+                            x: margins.left,
+                            y: area.pos.y + area.height + document_regions::AREA_CONTENT_PADDING_PT,
+                        },
+                    )
+                    .y
+                });
+            let id = document_regions::insert_collapsible_area(
                 &mut self.document.worksheet,
                 page,
                 mathcrab_document::Position { x: margins.left, y },
-            )?
+            )?;
+            self.insertion = None;
+            self.settle_new_block(id);
+            id
         };
         self.model.set_selection(Some(id));
         self.current_page = self
@@ -3963,45 +3977,6 @@ impl MathcrabApp {
         self.insertion = None;
         self.finish_structural("insert collapsible area", before);
         Some(id)
-    }
-
-    fn free_band_insert_y(&self, page: usize, band_height: f32) -> f32 {
-        let margins = self.effective_margins();
-        let page_height = self
-            .document
-            .worksheet
-            .pages
-            .get(page)
-            .map_or(792.0, |info| info.height);
-        let mut bottom = margins.top.max(24.0);
-        for region in self.document.worksheet.regions() {
-            if self.document.worksheet.region_page(region.id).unwrap_or(0) != page {
-                continue;
-            }
-            let Some(placement) = self.sheet.layout.placement(region.id) else {
-                continue;
-            };
-            if placement.hidden || placement.parent.is_some() {
-                continue;
-            }
-            let height = match &region.kind {
-                RegionKind::Area(_) => self
-                    .sheet
-                    .layout
-                    .area(region.id)
-                    .map_or(placement.bounds.height, |area| area.expanded_height),
-                _ => placement.bounds.height,
-            };
-            // Stored coordinates describe the expanded layout; collapsing an
-            // area shifts following regions up only at display time.
-            bottom = bottom.max(region.pos.y + height);
-        }
-        let base = if bottom <= margins.top.max(24.0) {
-            margins.top
-        } else {
-            bottom + 12.0
-        };
-        base.min((page_height - band_height).max(margins.top))
     }
 
     /// Selected top-level collapsible area id, if the selection is an area.
@@ -4065,20 +4040,13 @@ impl MathcrabApp {
     pub fn insert_solve_block(&mut self) -> Option<u64> {
         self.finish_editing();
         self.flush_editor_journal();
-        let margins = self.effective_margins();
-        let page = self
-            .current_page
-            .min(self.document.worksheet.pages.len().saturating_sub(1));
-        let free_y = self.free_band_insert_y(page, 150.0);
-        let existing_point = self.insertion_point().filter(|point| point.page == page);
-        let y = existing_point
-            .filter(|point| point.pos.y >= free_y - 2.0)
-            .map_or(free_y, |point| point.pos.y);
-        let pos = mathcrab_document::Position { x: margins.left, y };
+        let (page, pos) = self.next_free_insert_position();
         let before = self.capture_snapshot();
         let id = document_regions::insert_solve_block(&mut self.document.worksheet, page, pos)?;
         self.model.set_selection(Some(id));
         self.current_page = page;
+        self.insertion = None;
+        self.settle_new_block(id);
         self.finish_structural("insert solve block", before);
         // Prime opens a new block with the crosshair in Guess Values.
         self.model.clear_selection();
@@ -4376,7 +4344,15 @@ impl MathcrabApp {
 
     fn next_free_insert_position(&self) -> (usize, mathcrab_document::Position) {
         if let Some(point) = self.insertion_point() {
-            return (point.page, point.pos);
+            // Only equations go into a solve block; the rest goes below it.
+            let block = (point.parent_band)
+                .and_then(|(block, _)| self.sheet.layout.placement(block))
+                .map(|block| {
+                    let y = block.pos.y + block.bounds.height + SOLVE_BLOCK_GAP_PT;
+                    let below = mathcrab_document::Position { x: block.pos.x, y };
+                    self.snap_to_grid(point.page, below)
+                });
+            return (point.page, block.unwrap_or(point.pos));
         }
         let page = self
             .current_page
@@ -4511,6 +4487,7 @@ impl MathcrabApp {
         self.model.set_selection(Some(id));
         self.current_page = page;
         self.insertion = None;
+        self.settle_new_block(id);
         self.finish_structural("insert include worksheet", before);
         self.status_error = None;
         self.status_notice = Some(format!("Included worksheet: {relative}"));
@@ -6473,7 +6450,10 @@ impl MathcrabApp {
     /// keeps its arrangement and stops at the page edge.
     pub fn move_selected_by(&mut self, dx: f32, dy: f32) -> bool {
         let ids = self.selected_ids();
-        if ids.len() > 1 {
+        let worksheet = &self.document.worksheet;
+        // Areas span the page, and what is inside one stays in it.
+        let on_its_own = ids.first().and_then(|&id| worksheet.region(id));
+        if ids.len() > 1 || on_its_own.is_none_or(|r| matches!(r.kind, RegionKind::Area(_))) {
             return self.move_selection_by(&ids, dx, dy);
         }
         let Some(id) = self.model.selected_region else {
@@ -6498,6 +6478,9 @@ impl MathcrabApp {
         let Some(id) = self.model.selected_region else {
             return false;
         };
+        if !self.region_is_resizable(id) {
+            return false;
+        }
         self.finish_editing();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
@@ -9603,7 +9586,11 @@ impl MathcrabApp {
                 started = true;
             }
 
-            if !started && let Some((region_id, _)) = press_target {
+            // The free space of an area is a canvas of its own.
+            let grabbed_region = press_target.filter(|&(id, hit)| {
+                hit != RegionChromeHit::Content || !self.is_area_body(id, press_doc)
+            });
+            if !started && let Some((region_id, _)) = grabbed_region {
                 self.begin_region_drag(region_id, press_screen, press_doc, grabbed, &shaper);
                 started = true;
             }
@@ -9745,7 +9732,8 @@ impl MathcrabApp {
                     let delta_x = doc_point.x - start_doc.x;
                     let delta_y = doc_point.y - start_doc.y;
                     let is_image = matches!(
-                        self.document.worksheet.region(region_id).map(|r| &r.kind),
+                        document_regions::find_region(&self.document.worksheet, region_id)
+                            .map(|region| &region.kind),
                         Some(RegionKind::Image(_))
                     );
                     if is_image {
@@ -9759,11 +9747,11 @@ impl MathcrabApp {
                             self.sync_sheet_if_needed();
                         }
                     } else {
-                        let (min_width, min_height) = match self
-                            .document
-                            .worksheet
-                            .region(region_id)
-                            .map(|region| &region.kind)
+                        let (min_width, min_height) = match document_regions::find_region(
+                            &self.document.worksheet,
+                            region_id,
+                        )
+                        .map(|region| &region.kind)
                         {
                             Some(mathcrab_document::RegionKind::Plot(_)) => {
                                 (plot_ui::MIN_PLOT_WIDTH_PT, plot_ui::MIN_PLOT_HEIGHT_PT)
@@ -10365,7 +10353,7 @@ impl MathcrabApp {
                             },
                             background: palette.page,
                             grip: movable,
-                            handle: selected && movable,
+                            handle: selected && self.region_is_resizable(region.id),
                         },
                     );
                 }
@@ -10591,7 +10579,8 @@ impl MathcrabApp {
                             color,
                             background: palette.page,
                             grip: self.region_is_movable(region.id),
-                            handle: selected || editing_region,
+                            handle: (selected || editing_region)
+                                && self.region_is_resizable(region.id),
                         },
                     );
                 }
@@ -12429,6 +12418,7 @@ fn insert_clipped_region(
         region.optimize = item.region.optimize;
         region.display_unit = item.region.display_unit.clone();
         region.result_format = item.region.result_format.clone();
+        region.math_format = item.region.math_format.clone();
     }
     if let Some(size) = item.size {
         worksheet.set_region_size(new_id, Some(size));
@@ -12453,11 +12443,14 @@ fn clipboard_region_summary(kind: &RegionKind) -> String {
         RegionKind::Text(text) => text.clone(),
         RegionKind::RichText(document) => document.plain_text(),
         RegionKind::Plot(plot) => format!("[{:?} plot]", plot.plot.kind),
-        RegionKind::Area(area) => format!("[Area with {} region(s)]", area.children.len()),
+        RegionKind::Area(area) => format!(
+            "[Area with {}]",
+            document_regions::counted(area.children.len(), "block")
+        ),
         RegionKind::SolveBlock(block) => {
             format!(
-                "[Solve Block with {} child region(s)]",
-                block.children.len()
+                "[Solve block with {}]",
+                document_regions::counted(block.children.len(), "equation")
             )
         }
         RegionKind::Table(_) => "[Input Table]".to_string(),
@@ -12541,14 +12534,9 @@ fn paint_document_region(
                     Stroke::new(1.3, palette.area_border),
                 );
             }
-            let mut title = format!(
-                "Area — {} region(s){}{}",
-                child_count,
-                if *collapsed { " (collapsed)" } else { "" },
-                if *locked { " (Locked)" } else { "" }
-            );
+            let mut title = document_regions::area_title(*child_count, *collapsed, *locked);
             if *has_errors {
-                title.push_str(" (!)");
+                title.push_str(" · has errors");
             }
             painter.text(
                 Pos2::new(

@@ -1517,6 +1517,7 @@ impl MathcrabApp {
                         RegionChromeState::Idle
                     },
                     movable: true,
+                    resizable: true,
                     container: false,
                 })
             })

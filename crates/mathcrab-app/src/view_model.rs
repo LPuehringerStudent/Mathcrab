@@ -582,6 +582,8 @@ pub struct RegionChromeCandidate {
     pub state: RegionChromeState,
     /// Whether the pointer can move the region.
     pub movable: bool,
+    /// Whether the pointer can resize the region.
+    pub resizable: bool,
     /// Whether the region is a container (area, solve block) that lies behind
     /// the regions inside it.
     pub container: bool,
@@ -641,6 +643,10 @@ pub fn region_chrome_target(
 ) -> Option<(u64, RegionChromeHit)> {
     let hit = |candidate: &RegionChromeCandidate| {
         let hit = region_chrome_hit(candidate.rect, point, zoom, candidate.state);
+        let hit = match hit {
+            RegionChromeHit::Resize if !candidate.resizable => RegionChromeHit::Move,
+            hit => hit,
+        };
         match hit {
             RegionChromeHit::Move if !candidate.movable => {
                 if candidate.rect.contains(point) {
@@ -739,6 +745,7 @@ mod tests {
             rect,
             state,
             movable: true,
+            resizable: true,
             container: false,
         }
     }
@@ -830,6 +837,7 @@ mod tests {
             rect: Rect::new(60.0, 60.0, 300.0, 200.0),
             state: RegionChromeState::Selected,
             movable: false,
+            resizable: false,
             container: true,
         };
         let candidates = [child, area];

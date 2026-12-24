@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Every block can be dragged with the mouse and moved with the arrow keys, also
+  solve blocks with everything inside and areas, which move up and down. New
+  solve blocks, areas and included worksheets land at the insertion mark. A
+  block put into an open area belongs to it. Near the end of a page a new block
+  moves up instead of onto the next page (#190).
 - All of Mathcad's differential equation solvers: `Adams` (variable order),
   `AdamsBDF`, `BDF`, `Radau`, `Rkadapt`, `rkfixed`, `Bulstoer`, `Stiffb`,
   `Stiffr`, `statespace`, `sbval`, `bvalfit`, `numol`, `relax`, `multigrid` and
@@ -245,6 +250,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- A plot, table or text block keeps its size when it moves into or out of an
+  area, and the size is saved with the file (#190).
+- The result of a solve block is shown behind the solver instead of being cut
+  off (#190).
 - Plots in an exported PDF have the expressions and limits that are around them
   on screen, and an error is no longer printed on top of the expression (#199).
 - Opening an expression of a plot and leaving it again no longer marks the

@@ -79,6 +79,16 @@ impl PageGrid {
         }
     }
 
+    /// Last height above `top`, on the grid of [`Self::free_row`], where the
+    /// block covers none of `taken` and ends above `bottom`.
+    pub fn free_row_above(&self, top: f32, bottom: f32, own: Rect, taken: &[Rect]) -> Option<f32> {
+        let last = ((top.min(bottom - own.height) - self.origin.y) / self.cell).floor();
+        (0..=last.max(-1.0) as i32)
+            .rev()
+            .map(|row| self.origin.y + row as f32 * self.cell)
+            .find(|&y| self.free_row(y, bottom, own, taken) == Some(y))
+    }
+
     /// Grid of a page with these margins.
     pub fn new(page: Page, margins: Margins, size: GridSize) -> Self {
         let margins = margins.sanitized_for(page.width, page.height);
