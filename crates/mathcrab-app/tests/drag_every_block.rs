@@ -9,6 +9,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use mathcrab_app::app::{GRID_PT, MathcrabApp};
 use mathcrab_app::document_regions::{find_region, parent_area_of};
+use mathcrab_app::domain::RegionDisplayKind;
 use mathcrab_app::render_bridge::Point;
 use mathcrab_app::startup::StartupOptions;
 use mathcrab_app::worksheet_authoring::MOVE_STEP_PT;
@@ -286,8 +287,14 @@ fn a_solve_block_has_room_for_its_result() {
     ws.add(Position { x: 100.0, y: 150.0 }, solve_block());
     let (harness, dir) = open(&ws);
     let solver = harness.state().sheet().regions.last().unwrap().clone();
-    let without = solver.kind.math_layout().unwrap().width;
-    assert!(solver.bounds.width > without + 20.0, "{:?}", solver.bounds);
+    let RegionDisplayKind::Math { layout, .. } = &solver.kind else {
+        panic!("{:?}", solver.kind);
+    };
+    assert!(
+        solver.bounds.width > layout.body.width().0 + 20.0,
+        "{:?}",
+        solver.bounds
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 
