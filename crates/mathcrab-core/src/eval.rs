@@ -2,6 +2,7 @@
 
 mod compiled;
 mod derivative;
+mod equations;
 mod lanes;
 mod quick;
 mod variables;
@@ -48,7 +49,7 @@ use crate::value::{
     Value, ValueKind, is_scalar_element,
 };
 use compiled::{CompiledLoop, LoopEnd, Sampler};
-use derivative::UserDerivative;
+use equations::is_equation_builtin;
 use variables::Variables;
 
 enum EvaluatedSequence {
@@ -1305,6 +1306,9 @@ impl Environment {
         if name.eq_ignore_ascii_case("root") {
             return self.eval_root_call(args, ctx).map(Operand::Owned);
         }
+        if name.eq_ignore_ascii_case("Jacob") {
+            return self.eval_jacobian(args, ctx).map(Operand::Owned);
+        }
         if let [arg] = args
             && let Some(function) = fast_unary_builtin(name)
         {
@@ -1802,9 +1806,8 @@ impl Environment {
             _ => {}
         }
         match name {
-            "polyroots" | "polyroots_0" | "polyroots_1" | "polyroots_2" | "rkfixed" | "rkadapt"
-            | "adams" | "radau" | "stiffb" | "sbval" | "odesolve" | "__odesolve_interp" => {
-                self.eval_solver_builtin(name, args, ctx)
+            "polyroots" | "polyroots_0" | "polyroots_1" | "polyroots_2" => {
+                self.eval_polyroots_builtin(args)
             }
             "sin" => unary_number(name, args, Number::sin),
             "cos" => unary_number(name, args, Number::cos),
@@ -1930,6 +1933,7 @@ impl Environment {
             "createspace" | "create_space" | "createspace3" | "mc_createspace" => {
                 self.eval_create_space_builtin(args, ctx)
             }
+            _ if is_equation_builtin(name) => self.eval_equation_builtin(name, args, ctx),
             _ => match crate::stdlib::dispatch(original, name, args, self.origin, self.rng_state())
             {
                 Some(result) => result,
@@ -2742,23 +2746,6 @@ impl Environment {
     }
 
     #[inline(never)]
-    fn eval_solver_builtin(
-        &self,
-        name: &str,
-        args: &[Value],
-        ctx: &EvalContext<'_>,
-    ) -> Result<Value, ValueError> {
-        match name {
-            "polyroots" | "polyroots_0" | "polyroots_1" | "polyroots_2" => {
-                self.eval_polyroots_builtin(args)
-            }
-            "rkfixed" | "rkadapt" | "adams" | "radau" | "stiffb" | "sbval" | "odesolve"
-            | "__odesolve_interp" => self.eval_ode_builtin(name, args, ctx),
-            _ => unreachable!("eval_solver_builtin called for non-solver builtin"),
-        }
-    }
-
-    #[inline(never)]
     fn eval_polyroots_builtin(&self, args: &[Value]) -> Result<Value, ValueError> {
         if args.len() != 1 {
             return Err(wrong_arity("polyroots", "1", args.len()));
@@ -2900,166 +2887,6 @@ impl Environment {
             return Ok(sentinel);
         }
         solvers::root_unbracketed(&guess, evaluate, self.tol)
-    }
-
-    #[inline(never)]
-    fn eval_ode_builtin(
-        &self,
-        name: &str,
-        args: &[Value],
-        ctx: &EvalContext<'_>,
-    ) -> Result<Value, ValueError> {
-        if name == "__odesolve_interp" {
-            if args.len() != 2 {
-                return Err(wrong_arity(name, "2", args.len()));
-            }
-            if let Some(sentinel) = sentinel_many(args.iter()) {
-                return Ok(sentinel);
-            }
-            return solvers::interpolate_solution(&args[0], &args[1]);
-        }
-        if let Some(sentinel) = sentinel_many(args.iter()) {
-            return Ok(sentinel);
-        }
-        let scalar_ctx = ctx.scalar();
-        match name {
-            "rkfixed" => {
-                if args.len() != 5 {
-                    return Err(wrong_arity("rkfixed", "5", args.len()));
-                }
-                let n = parse_positive_count(&args[3], "rkfixed")?;
-                let function = require_function_arg(&args[4], "rkfixed")?;
-                solvers::rkfixed_with(
-                    &args[0],
-                    &args[1],
-                    &args[2],
-                    n,
-                    UserDerivative::new(self, &scalar_ctx, "rkfixed", &function),
-                )
-            }
-            "rkadapt" => {
-                let (n, function, tol) = parse_ode_5_or_6_args("rkadapt", args, self.tol, 3)?;
-                solvers::rkadapt_with(
-                    &args[0],
-                    &args[1],
-                    &args[2],
-                    n,
-                    UserDerivative::new(self, &scalar_ctx, "rkadapt", &function),
-                    tol,
-                )
-            }
-            "adams" => {
-                let (n, function, _tol) = parse_ode_5_or_6_args("adams", args, self.tol, 3)?;
-                solvers::adams_with(
-                    &args[0],
-                    &args[1],
-                    &args[2],
-                    n,
-                    UserDerivative::new(self, &scalar_ctx, "adams", &function),
-                )
-            }
-            "radau" => {
-                let (n, function, tol) = parse_ode_5_or_6_args("radau", args, self.tol, 3)?;
-                solvers::radau_with(
-                    &args[0],
-                    &args[1],
-                    &args[2],
-                    n,
-                    UserDerivative::new(self, &scalar_ctx, "radau", &function),
-                    tol,
-                )
-            }
-            "stiffb" => {
-                let (n, function, jacobian, tol) = if args.len() == 5 {
-                    let n = parse_positive_count(&args[3], "stiffb")?;
-                    let function = require_function_arg(&args[4], "stiffb")?;
-                    (n, function, None, self.tol)
-                } else if args.len() == 6 {
-                    let n = parse_positive_count(&args[3], "stiffb")?;
-                    let function = require_function_arg(&args[4], "stiffb")?;
-                    let jacobian = require_function_arg(&args[5], "stiffb")?;
-                    (n, function, Some(jacobian), self.tol)
-                } else {
-                    return Err(wrong_arity("stiffb", "5 or 6", args.len()));
-                };
-                if let Some(jacobian) = jacobian {
-                    solvers::stiffb_value(
-                        &args[0],
-                        &args[1],
-                        &args[2],
-                        n,
-                        |x, y| self.call_ode_function("stiffb", &function, x, y, &scalar_ctx),
-                        |x, y| self.call_ode_function("stiffb", &jacobian, x, y, &scalar_ctx),
-                        tol,
-                    )
-                } else {
-                    solvers::radau_with(
-                        &args[0],
-                        &args[1],
-                        &args[2],
-                        n,
-                        UserDerivative::new(self, &scalar_ctx, "stiffb", &function),
-                        tol,
-                    )
-                }
-            }
-            "sbval" => {
-                if args.len() != 6 {
-                    return Err(wrong_arity("sbval", "6", args.len()));
-                }
-                let derivative = require_function_arg(&args[3], "sbval")?;
-                let load = require_function_arg(&args[4], "sbval")?;
-                let score = require_function_arg(&args[5], "sbval")?;
-                solvers::sbval_value(
-                    &args[0],
-                    &args[1],
-                    &args[2],
-                    |x, y| self.call_ode_function("sbval", &derivative, x, y, &scalar_ctx),
-                    |x, values| self.call_ode_function("sbval", &load, x, values, &scalar_ctx),
-                    |x, y| self.call_ode_function("sbval", &score, x, y, &scalar_ctx),
-                    self.tol,
-                )
-            }
-            "odesolve" => {
-                let (n, function, method) = match args.len() {
-                    4 => (
-                        100usize,
-                        require_function_arg(&args[3], "odesolve")?,
-                        solvers::OdeMethod::Radau,
-                    ),
-                    5 => (
-                        parse_positive_count(&args[3], "odesolve")?,
-                        require_function_arg(&args[4], "odesolve")?,
-                        solvers::OdeMethod::Radau,
-                    ),
-                    6 => {
-                        let n = parse_positive_count(&args[3], "odesolve")?;
-                        let function = require_function_arg(&args[4], "odesolve")?;
-                        let method_name = match &args[5] {
-                            Value::String(text) => text.as_str(),
-                            other => {
-                                return Err(ValueError::TypeMismatch {
-                                    expected: "a method name string",
-                                    found: other.kind(),
-                                });
-                            }
-                        };
-                        (n, function, parse_ode_method(method_name)?)
-                    }
-                    _ => return Err(wrong_arity("odesolve", "4, 5 or 6", args.len())),
-                };
-                solvers::odesolve_with(
-                    &args[0],
-                    &args[1],
-                    &args[2],
-                    n,
-                    UserDerivative::new(self, &scalar_ctx, "odesolve", &function),
-                    method,
-                    self.tol,
-                )
-            }
-            _ => Err(ValueError::UnknownFunction(name.to_string())),
-        }
     }
 
     #[inline(never)]
@@ -3322,80 +3149,6 @@ impl Environment {
             Value::Vector(ys),
             Value::Vector(zs),
         ]))
-    }
-
-    #[inline(never)]
-    fn call_ode_function(
-        &self,
-        name: &str,
-        function: &Arc<FunctionValue>,
-        x: Value,
-        ys: &[Value],
-        ctx: &EvalContext<'_>,
-    ) -> Result<Value, ValueError> {
-        let y_value = if ys.len() == 1 {
-            ys[0].clone()
-        } else {
-            Value::vector(ys.to_vec())?
-        };
-        self.call_function(name, function, vec![x, y_value], ctx)
-    }
-}
-
-fn parse_positive_count(value: &Value, name: &str) -> Result<usize, ValueError> {
-    let raw = integer_bound(value, "number of steps")?;
-    if raw <= 0 {
-        return Err(ValueError::InvalidArgument(format!(
-            "{name} expects a positive integer number of steps"
-        )));
-    }
-    usize::try_from(raw)
-        .map_err(|_| ValueError::InvalidArgument(format!("{name} step count is too large")))
-}
-
-fn parse_optional_tolerance(value: &Value) -> Result<f64, ValueError> {
-    tol_from_value(value)
-}
-
-fn parse_ode_method(name: &str) -> Result<solvers::OdeMethod, ValueError> {
-    match name.to_ascii_lowercase().as_str() {
-        "fixed" | "rkfixed" | "rk4" => Ok(solvers::OdeMethod::RkFixed),
-        "adaptive" | "rkadapt" | "dormand-prince" => Ok(solvers::OdeMethod::RkAdapt),
-        "adams" | "adams-bashforth-moulton" => Ok(solvers::OdeMethod::Adams),
-        "radau" | "radau5" | "stiff" | "bdf" => Ok(solvers::OdeMethod::Radau),
-        "stiffb" => Ok(solvers::OdeMethod::Stiffb),
-        "auto" | "adams/bdf (auto)" => Ok(solvers::OdeMethod::Radau),
-        other => Err(ValueError::InvalidArgument(format!(
-            "unknown ODE method: {other}"
-        ))),
-    }
-}
-
-fn parse_ode_5_or_6_args(
-    name: &str,
-    args: &[Value],
-    default_tol: f64,
-    n_index: usize,
-) -> Result<(usize, Arc<FunctionValue>, f64), ValueError> {
-    match args.len() {
-        5 => {
-            let n = parse_positive_count(&args[n_index], name)?;
-            let function = require_function_arg(&args[n_index + 1], name)?;
-            Ok((n, function, default_tol))
-        }
-        6 => {
-            let n = parse_positive_count(&args[n_index], name)?;
-            if matches!(args[n_index + 1], Value::Function(_)) {
-                let function = require_function_arg(&args[n_index + 1], name)?;
-                let tol = parse_optional_tolerance(&args[n_index + 2])?;
-                Ok((n, function, tol))
-            } else {
-                let tol = parse_optional_tolerance(&args[n_index + 1])?;
-                let function = require_function_arg(&args[n_index + 2], name)?;
-                Ok((n, function, tol))
-            }
-        }
-        _ => Err(wrong_arity(name, "5 or 6", args.len())),
     }
 }
 
