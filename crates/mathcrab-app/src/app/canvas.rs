@@ -44,8 +44,8 @@ pub(super) struct RegionDrag {
     started: bool,
     /// The region was being edited when it was grabbed.
     was_editing: bool,
-    /// New region without content, which goes back to editing after the move.
-    prune_on_exit: Option<u64>,
+    /// Empty region that goes back to editing after the move.
+    resume_edit: Option<u64>,
 }
 
 /// A block and its place on the page.
@@ -452,27 +452,22 @@ impl MathcrabApp {
     }
 
     /// Leave edit mode because a drag started, returning whether `grabbed` was
-    /// being edited and the region to prune if it is still empty.
+    /// being edited and the region to edit again afterwards if it is empty.
     pub(super) fn commit_edit_for_drag(&mut self, grabbed: Option<u64>) -> (bool, Option<u64>) {
         if !self.editor.is_editing() {
             return (false, None);
         }
         let was_editing = grabbed.is_some() && self.editor.active_region() == grabbed;
-        let is_empty = was_editing
-            && self
-                .editor
-                .active_source()
-                .is_none_or(|source| source.trim().is_empty());
-        // Dragging a region that was just created must not delete it.
-        let prune = if is_empty {
-            self.prune_empty_region_on_exit.take()
+        // Dragging an empty block must not delete it.
+        let resume = grabbed.filter(|_| was_editing && self.active_block_is_blank());
+        if resume.is_some() {
+            self.finish_editing_keeping_block();
         } else {
-            None
-        };
-        self.finish_editing();
+            self.finish_editing();
+        }
         self.flush_editor_journal();
         self.sync_sheet_if_needed();
-        (was_editing, prune)
+        (was_editing, resume)
     }
 
     /// Start moving the selection by dragging region `id`. Returns `false` when
@@ -482,7 +477,7 @@ impl MathcrabApp {
         id: u64,
         press_screen: Pos2,
         press_doc: Point,
-        (was_editing, prune_on_exit): (bool, Option<u64>),
+        (was_editing, resume_edit): (bool, Option<u64>),
         shaper: &EguiShaper<'_>,
     ) -> bool {
         // An equation of a solve block takes the whole block along.
@@ -542,7 +537,7 @@ impl MathcrabApp {
             regions,
             started: false,
             was_editing,
-            prune_on_exit,
+            resume_edit,
         });
         true
     }
@@ -641,7 +636,6 @@ impl MathcrabApp {
             // Held without moving: nothing changes, not even edit mode.
             if drag.was_editing {
                 self.start_editing_region(drag.region_id);
-                self.prune_empty_region_on_exit = drag.prune_on_exit;
             }
             return;
         }
@@ -696,9 +690,8 @@ impl MathcrabApp {
             },
             drag.before,
         );
-        if drag.prune_on_exit.is_some() {
+        if drag.resume_edit.is_some() {
             self.start_editing_region(anchor_id);
-            self.prune_empty_region_on_exit = Some(anchor_id);
         }
     }
 
@@ -788,9 +781,9 @@ impl MathcrabApp {
     /// Abort a running move or resize and put every region back.
     pub(super) fn cancel_region_drag(&mut self) -> bool {
         let (before, resume) = if let Some(drag) = self.region_drag.take() {
-            (drag.before, drag.prune_on_exit)
+            (drag.before, drag.resume_edit)
         } else if let Some(drag) = self.resize_drag.take() {
-            (drag.before, drag.prune_on_exit)
+            (drag.before, drag.resume_edit)
         } else {
             return false;
         };
@@ -800,14 +793,13 @@ impl MathcrabApp {
         self.sync_sheet_if_needed();
         if let Some(id) = resume {
             self.start_editing_region(id);
-            self.prune_empty_region_on_exit = Some(id);
         }
         true
     }
 
     /// Move several selected regions by one shared step as one undo step.
     pub(super) fn move_selection_by(&mut self, ids: &[u64], dx: f32, dy: f32) -> bool {
-        self.finish_editing();
+        self.finish_editing_keeping_block();
         self.flush_editor_journal();
         let before = self.capture_snapshot();
         let mut regions = moved_regions(&self.document.worksheet, ids, |id| {
