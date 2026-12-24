@@ -79,8 +79,8 @@ use mathcrab_core::{
 };
 use mathcrab_plot::{
     AxisScale, AxisSpec, Color as PlotColor, GridSpec, LegendPosition, LegendSpec,
-    LineStyle as PlotLineStyle, MarkerOrientation, MarkerSpec, PlotKind, SymbolKind, TraceSpec,
-    TraceStyle,
+    LineStyle as PlotLineStyle, MAX_TICK_DECIMALS, MarkerOrientation, MarkerSpec, PlotKind,
+    SymbolKind, TickFormat, TraceSpec, TraceStyle,
 };
 use roxmltree::{Document, Node};
 use zip::ZipArchive;
@@ -6743,6 +6743,7 @@ fn parse_plot_content<R: Read + Seek>(
                     line_style: style.line_style,
                     thickness: style.thickness,
                     symbol: style.symbol,
+                    points: style.points,
                     symbol_size: style.symbol_size,
                     color: style.color.unwrap_or_else(|| PlotColor::palette(index)),
                     x_axis: 0,
@@ -6820,6 +6821,7 @@ fn parse_plot_content<R: Read + Seek>(
                     line_style: style.line_style,
                     thickness: style.thickness,
                     symbol: style.symbol,
+                    points: style.points,
                     symbol_size: style.symbol_size,
                     color: style.color.unwrap_or_else(|| PlotColor::palette(index)),
                     x_axis: 0,
@@ -6935,6 +6937,7 @@ fn parse_plot_content<R: Read + Seek>(
                     line_style: style.line_style,
                     thickness: style.thickness,
                     symbol: style.symbol,
+                    points: style.points,
                     symbol_size: style.symbol_size,
                     color: style.color.unwrap_or_else(|| PlotColor::palette(index)),
                     x_axis: 0,
@@ -7135,11 +7138,31 @@ fn parse_plot_axis(node: Node<'_, '_>, depth: usize) -> Result<ParsedPlotAxis, M
     let equations = parse_plot_equations(node, depth)?;
     let mut grid_lines = None;
     let mut grid_color = None;
-    if let Some(axis_grid) = find_child_local(node, "axisGrid")
-        && let Some(lines) = find_child_local(axis_grid, "gridLines")
-    {
-        grid_lines = parse_bool_attr(lines, "display");
-        grid_color = attr_local(lines, "color").and_then(parse_plot_color);
+    if let Some(axis_grid) = find_child_local(node, "axisGrid") {
+        // Mathcad leaves the attribute out for everything that is hidden.
+        let shown = |name| {
+            find_child_local(axis_grid, name)
+                .map(|child| parse_bool_attr(child, "display").unwrap_or(false))
+        };
+        grid_lines = shown("gridLines");
+        grid_color = find_child_local(axis_grid, "gridLines")
+            .and_then(|lines| attr_local(lines, "color"))
+            .and_then(parse_plot_color);
+        spec.show_ticks = shown("tickMarks").unwrap_or(true);
+        spec.show_tick_values = shown("gridLabels").unwrap_or(true);
+    }
+    if let Some(number_format) = find_child_local(node, "numberFormat") {
+        let mut format = ResultFormat::default();
+        apply_result_format_node(number_format, &mut format);
+        spec.tick_format = match format.number_style {
+            NumberStyle::Decimal => TickFormat::Decimal,
+            NumberStyle::Scientific => TickFormat::Scientific,
+            NumberStyle::Engineering => TickFormat::Engineering,
+            _ => TickFormat::Automatic,
+        };
+        if spec.tick_format != TickFormat::Automatic && format.show_trailing_zeros {
+            spec.tick_decimals = Some(format.precision.min(MAX_TICK_DECIMALS));
+        }
     }
     let mut markers = Vec::new();
     if let Some(markers_node) = find_child_local(node, "markers") {
@@ -7585,6 +7608,7 @@ struct TraceStyleInfo {
     symbol: SymbolKind,
     symbol_size: f64,
     color: Option<PlotColor>,
+    points: Option<usize>,
 }
 
 impl TraceStyleInfo {
@@ -7594,16 +7618,17 @@ impl TraceStyleInfo {
             style: TraceStyle::Lines,
             line_style: PlotLineStyle::Solid,
             thickness: 1.0,
-            symbol: SymbolKind::Circle,
+            symbol: SymbolKind::None,
             symbol_size: 3.0,
             color: Some(PlotColor::palette(index)),
+            points: None,
         }
     }
 }
 
 fn parse_plot_trace_styles(
     kind_node: Node<'_, '_>,
-    _kind: PlotKind,
+    kind: PlotKind,
 ) -> Result<Vec<TraceStyleInfo>, McdxError> {
     let mut styles = Vec::new();
     let Some(traces_node) = find_child_local(kind_node, "traces") else {
@@ -7616,35 +7641,25 @@ fn parse_plot_trace_styles(
         let mut info = TraceStyleInfo::default_for(styles.len());
         if let Some(style_node) = find_child_local(trace, "traceStyle") {
             let style_text = element_text(style_node).trim().to_ascii_lowercase();
-            let symbol = attr_local(style_node, "symbol")
-                .map(parse_plot_symbol)
-                .unwrap_or(SymbolKind::Circle);
-            let has_symbol = attr_local(style_node, "symbol")
-                .is_some_and(|value| !value.trim().eq_ignore_ascii_case("none"));
             info.style = match style_text.as_str() {
-                "columns" | "bars" | "boxes" => TraceStyle::Bar,
+                "columns" => TraceStyle::Column,
+                "bars" => TraceStyle::Bar,
+                "boxes" => TraceStyle::Box,
+                "errors" => TraceStyle::Error,
                 "stems" => TraceStyle::Stem,
-                "effects" => TraceStyle::Lines,
-                "lines" | "" => {
-                    if has_symbol {
-                        TraceStyle::LinesAndPoints
-                    } else {
-                        TraceStyle::Lines
-                    }
-                }
-                "curve" | "surface" | "waterfall" => TraceStyle::Lines,
+                "effects" => TraceStyle::Effects,
+                "waterfall" => TraceStyle::Waterfall,
                 _ => TraceStyle::Lines,
             };
-            if has_symbol {
-                info.symbol = symbol;
-                if let Some(weight) = parse_f64_attr(style_node, "symbol-weight")
-                    && weight.is_finite()
-                    && weight > 0.0
-                {
-                    info.symbol_size = weight.clamp(0.5, 9.0) * 2.0;
-                }
-            } else if info.style == TraceStyle::Points {
-                info.symbol = symbol;
+            info.symbol = attr_local(style_node, "symbol")
+                .map(parse_plot_symbol)
+                .unwrap_or_default();
+            if let Some(weight) = parse_f64_attr(style_node, "symbol-weight")
+                && info.symbol != SymbolKind::None
+                && weight.is_finite()
+                && weight > 0.0
+            {
+                info.symbol_size = weight.clamp(0.5, 9.0) * 2.0;
             }
             info.line_style = attr_local(style_node, "line-style")
                 .map(parse_plot_line_style)
@@ -7657,6 +7672,16 @@ fn parse_plot_trace_styles(
                 info.color.get_or_insert(text);
             }
         }
+        // The usual numbers of points are left out, so that Mathcrab chooses
+        // the points where the curve needs them.
+        let usual = if kind == PlotKind::Xy || kind == PlotKind::Polar {
+            500
+        } else {
+            41
+        };
+        info.points = attr_local(trace, "num-of-points")
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|points| *points >= 2 && *points != usual);
         if let Some(label) = find_child_local(trace, "traceLabel") {
             let text = element_text(label).trim().to_string();
             if !text.is_empty() {
@@ -7717,7 +7742,11 @@ fn parse_plot_line_style(raw: &str) -> PlotLineStyle {
         .filter(|ch| !ch.is_whitespace() && *ch != '-' && *ch != '_')
         .flat_map(char::to_lowercase)
         .collect();
-    if normalized.contains("dashdot") {
+    if normalized == "none" {
+        PlotLineStyle::None
+    } else if normalized.contains("dashdotdot") {
+        PlotLineStyle::DashDotDot
+    } else if normalized.contains("dashdot") {
         PlotLineStyle::DashDot
     } else if normalized.contains("dash") {
         PlotLineStyle::Dashed
@@ -7732,10 +7761,17 @@ fn parse_plot_symbol(raw: &str) -> SymbolKind {
     match raw.trim().to_ascii_lowercase().as_str() {
         "x" => SymbolKind::Cross,
         "plus" => SymbolKind::Plus,
-        "rectangle" | "filledrectangle" | "box" => SymbolKind::Square,
-        "rhombus" | "filledrhombus" => SymbolKind::Diamond,
-        "triangle" | "filledtriangle" => SymbolKind::Triangle,
-        _ => SymbolKind::Circle,
+        "point" | "filledcircle" => SymbolKind::Circle,
+        "filledrectangle" | "box" => SymbolKind::Square,
+        "filledrhombus" => SymbolKind::Diamond,
+        "filledtriangle" => SymbolKind::Triangle,
+        "filledstar" => SymbolKind::Star,
+        "circle" => SymbolKind::HollowCircle,
+        "rectangle" => SymbolKind::HollowSquare,
+        "rhombus" => SymbolKind::HollowDiamond,
+        "triangle" => SymbolKind::HollowTriangle,
+        "star" => SymbolKind::HollowStar,
+        _ => SymbolKind::None,
     }
 }
 

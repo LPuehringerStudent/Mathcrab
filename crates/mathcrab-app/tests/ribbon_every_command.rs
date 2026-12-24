@@ -125,7 +125,20 @@ impl Fixture {
     fn choose(&mut self, command: &str, entry: &str) -> bool {
         self.click(command);
         let before = self.content();
+        let is_box = |node: &egui_kittest::Node<'_>| {
+            node.accesskit_node().role() == egui::accesskit::Role::CheckBox
+        };
+        let is_box = self
+            .harness
+            .query_all_by_label(entry)
+            .next()
+            .is_some_and(|node| is_box(&node));
         self.click(entry);
+        if is_box {
+            // Several boxes can be ticked before the menu is closed.
+            self.harness.key_press(egui::Key::Escape);
+            self.harness.run_ok();
+        }
         assert!(
             !egui::Popup::is_any_open(&self.harness.ctx),
             "{command} stays open after {entry}"

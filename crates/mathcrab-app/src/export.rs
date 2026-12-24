@@ -50,7 +50,7 @@ use mathcrab_core::NameLabel;
 use mathcrab_document::{ControlRegion, HeaderFooterSet, Page, Worksheet};
 use mathcrab_plot::{
     Color as PlotColor, LineStyle as PlotLineStyle, PlotDrawOp, SymbolKind as PlotSymbolKind,
-    TextAnchor as PlotTextAnchor, measure_text as measure_plot_text,
+    SymbolShape, TextAnchor as PlotTextAnchor, measure_text as measure_plot_text,
 };
 use mathcrab_render::{
     Baseline, Height, LayoutOptions, LayoutStyle, Metrics, TextShaper, TextStyle, Width,
@@ -1260,101 +1260,66 @@ fn draw_plot_symbol(
     origin: Point,
     budget: &mut ExportBudget,
 ) -> Result<(), ExportError> {
-    let cx = center.x as f32 + origin.x;
-    let cy = center.y as f32 + origin.y;
-    let r = finite_or_zero(size as f32).max(0.5);
-    match symbol {
-        PlotSymbolKind::Cross | PlotSymbolKind::Plus => {
-            let (a, b) = if symbol == PlotSymbolKind::Cross {
-                ((-r, -r, r, r), (-r, r, r, -r))
-            } else {
-                ((0.0, -r, 0.0, r), (-r, 0.0, r, 0.0))
-            };
-            for (x1, y1, x2, y2) in [a, b] {
-                budget.record_op()?;
-                let mut builder = PathBuilder::new();
-                builder.move_to(cx + x1, cy + y1);
-                builder.line_to(cx + x2, cy + y2);
-                if let Some(path) = builder.finish() {
-                    surface.set_fill(None);
-                    surface.set_stroke(Some(Stroke {
-                        paint: plot_paint(color).into(),
-                        width: (r * 0.35).max(0.5),
-                        line_cap: LineCap::Round,
-                        line_join: LineJoin::Round,
-                        opacity: plot_opacity(color),
-                        ..Stroke::default()
-                    }));
-                    surface.draw_path(&path);
-                }
+    let center = mathcrab_plot::Point::new(
+        center.x + f64::from(origin.x),
+        center.y + f64::from(origin.y),
+    );
+    let size = if size.is_finite() { size.max(0.5) } else { 0.5 };
+    let at = |point: mathcrab_plot::Point| (point.x as f32, point.y as f32);
+    let (outlines, filled): (Vec<Vec<(f32, f32)>>, bool) =
+        match mathcrab_plot::symbol_shape(symbol, center, size) {
+            None => return Ok(()),
+            Some(SymbolShape::Circle {
+                center,
+                radius,
+                filled,
+            }) => {
+                let corners = (0..24).map(|index| {
+                    let angle = std::f64::consts::TAU * f64::from(index) / 24.0;
+                    at(mathcrab_plot::Point::new(
+                        center.x + radius * angle.cos(),
+                        center.y + radius * angle.sin(),
+                    ))
+                });
+                (vec![corners.collect()], filled)
             }
-            Ok(())
-        }
-        PlotSymbolKind::Circle => {
-            budget.record_op()?;
-            let points: Vec<(f32, f32)> = (0..16)
-                .map(|index| {
-                    let angle = std::f32::consts::TAU * index as f32 / 16.0;
-                    (cx + r * angle.cos(), cy + r * angle.sin())
-                })
-                .collect();
-            let mut builder = PathBuilder::new();
-            push_polygon_path(&mut builder, &points);
-            if let Some(path) = builder.finish() {
-                surface.set_fill(Some(plot_fill(color)));
-                surface.set_stroke(None);
-                surface.draw_path(&path);
+            Some(SymbolShape::Polygon { points, filled }) => {
+                (vec![points.into_iter().map(at).collect()], filled)
             }
-            Ok(())
+            Some(SymbolShape::Strokes(strokes)) => (
+                strokes
+                    .into_iter()
+                    .map(|ends| ends.map(at).to_vec())
+                    .collect(),
+                false,
+            ),
+        };
+    for outline in outlines {
+        budget.record_op()?;
+        let mut builder = PathBuilder::new();
+        if let [from, to] = outline.as_slice() {
+            builder.move_to(from.0, from.1);
+            builder.line_to(to.0, to.1);
+        } else {
+            push_polygon_path(&mut builder, &outline);
         }
-        PlotSymbolKind::Square => {
-            budget.record_op()?;
-            let mut builder = PathBuilder::new();
-            push_polygon_path(
-                &mut builder,
-                &[
-                    (cx - r, cy - r),
-                    (cx + r, cy - r),
-                    (cx + r, cy + r),
-                    (cx - r, cy + r),
-                ],
-            );
-            if let Some(path) = builder.finish() {
-                surface.set_fill(Some(plot_fill(color)));
-                surface.set_stroke(None);
-                surface.draw_path(&path);
-            }
-            Ok(())
+        let Some(path) = builder.finish() else {
+            continue;
+        };
+        if filled {
+            surface.set_fill(Some(plot_fill(color)));
+            surface.set_stroke(None);
+        } else {
+            surface.set_fill(None);
+            surface.set_stroke(Some(plot_stroke(
+                color,
+                mathcrab_plot::symbol_line_width(size),
+                PlotLineStyle::Solid,
+            )));
         }
-        PlotSymbolKind::Diamond => {
-            budget.record_op()?;
-            let mut builder = PathBuilder::new();
-            push_polygon_path(
-                &mut builder,
-                &[(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)],
-            );
-            if let Some(path) = builder.finish() {
-                surface.set_fill(Some(plot_fill(color)));
-                surface.set_stroke(None);
-                surface.draw_path(&path);
-            }
-            Ok(())
-        }
-        PlotSymbolKind::Triangle => {
-            budget.record_op()?;
-            let mut builder = PathBuilder::new();
-            push_polygon_path(
-                &mut builder,
-                &[(cx, cy - r), (cx + r, cy + r), (cx - r, cy + r)],
-            );
-            if let Some(path) = builder.finish() {
-                surface.set_fill(Some(plot_fill(color)));
-                surface.set_stroke(None);
-                surface.draw_path(&path);
-            }
-            Ok(())
-        }
+        surface.draw_path(&path);
     }
+    Ok(())
 }
 
 /// Expression of a plot field, without the box it is edited in.

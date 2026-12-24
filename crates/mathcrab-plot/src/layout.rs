@@ -3,7 +3,9 @@
 use mathcrab_core::{Environment, lookup_unit_info};
 
 use crate::error::PlotError;
-use crate::eval::{EvaluatedPlot, EvaluatedTrace, ResolvedAxis, evaluate_plot_with_env};
+use crate::eval::{
+    EFFECT_OFFSET, EvaluatedPlot, EvaluatedTrace, ResolvedAxis, evaluate_plot_with_env,
+};
 use crate::geometry::{
     Point, PolygonPoints, Rect, TextMetrics, clip_polyline, clip_segment, measure_text,
     rects_overlap,
@@ -361,7 +363,7 @@ pub(crate) fn compute_layout(
     let secondary_x = plot.x_axes.get(1);
     let secondary_y = plot.y_axes.get(1);
 
-    let x_tick_height = if primary_x.is_some_and(|axis| !axis.ticks.is_empty()) {
+    let x_tick_height = if primary_x.is_some_and(shows_tick_values) {
         base_metrics.height
     } else {
         0.0
@@ -405,10 +407,10 @@ pub(crate) fn compute_layout(
     }
 
     if let Some(axis) = secondary_x {
-        let tick_height = if axis.ticks.is_empty() {
-            0.0
-        } else {
+        let tick_height = if shows_tick_values(axis) {
             base_metrics.height
+        } else {
+            0.0
         };
         let label_height = axis
             .spec
@@ -475,7 +477,40 @@ pub(crate) fn compute_layout(
     })
 }
 
+fn shows_tick_values(axis: &ResolvedAxis) -> bool {
+    axis.spec.show_tick_values && !axis.ticks.is_empty()
+}
+
+/// Whether the signs for low and high fit beside every name. Names are `room`
+/// apart, and the signs stand a quarter of that beside them.
+fn signs_fit(axis: &ResolvedAxis, font_size: f64, room: f64) -> bool {
+    let sign = measure_text("(+)", font_size).width;
+    let widths = axis.categories.iter();
+    let widest = widths
+        .map(|name| measure_text(name, font_size).width)
+        .fold(0.0, f64::max);
+    (widest + sign) * 0.5 + 1.0 <= room * EFFECT_OFFSET
+}
+
+/// Shorten `text` until it fits into `width`.
+fn fit_label(text: &str, font_size: f64, width: f64) -> String {
+    if measure_text(text, font_size).width <= width {
+        return text.to_string();
+    }
+    let mut kept: String = text.to_string();
+    while kept.pop().is_some() {
+        let short = format!("{}…", kept.trim_end());
+        if measure_text(&short, font_size).width <= width {
+            return short;
+        }
+    }
+    String::new()
+}
+
 fn max_tick_width(axis: &ResolvedAxis, font_size: f64) -> f64 {
+    if !axis.spec.show_tick_values {
+        return 0.0;
+    }
     axis.ticks
         .iter()
         .map(|tick| measure_text(&tick.label, font_size).width)
@@ -671,11 +706,29 @@ pub(crate) fn draw_axes_xy(
                     Point::new(px, area.bottom() + options.tick_length),
                 )
             };
-            ops.push(PlotDrawOp::Line {
-                from,
-                to,
-                stroke: axis_stroke,
-            });
+            if axis.spec.show_ticks {
+                ops.push(PlotDrawOp::Line {
+                    from,
+                    to,
+                    stroke: axis_stroke,
+                });
+            }
+            if !axis.spec.show_tick_values {
+                continue;
+            }
+            let text = if axis.categories.is_empty() {
+                tick.label.clone()
+            } else {
+                let room = area.width / (axis.max - axis.min).max(1.0);
+                let is_name = |label| axis.categories.contains(label);
+                if is_name(&tick.label) {
+                    fit_label(&tick.label, options.font_size, room * 0.95)
+                } else if signs_fit(axis, options.font_size, room) {
+                    tick.label.clone()
+                } else {
+                    continue;
+                }
+            };
             let metrics = measure_text(&tick.label, options.font_size);
             let baseline = if is_secondary {
                 tick_y - options.label_gap - metrics.descent
@@ -684,7 +737,7 @@ pub(crate) fn draw_axes_xy(
             };
             ops.push(PlotDrawOp::Text {
                 position: Point::new(px, baseline),
-                text: tick.label.clone(),
+                text,
                 color: Color::BLACK,
                 font_size: options.font_size,
                 anchor: TextAnchor::Middle,
@@ -746,11 +799,16 @@ pub(crate) fn draw_axes_xy(
                     Point::new(area.left() - options.tick_length, py),
                 )
             };
-            ops.push(PlotDrawOp::Line {
-                from,
-                to,
-                stroke: axis_stroke,
-            });
+            if axis.spec.show_ticks {
+                ops.push(PlotDrawOp::Line {
+                    from,
+                    to,
+                    stroke: axis_stroke,
+                });
+            }
+            if !axis.spec.show_tick_values {
+                continue;
+            }
             let metrics = measure_text(&tick.label, options.font_size);
             let baseline = py + (metrics.ascent - metrics.descent) * 0.5;
             let (x, anchor) = if is_secondary {
@@ -885,7 +943,7 @@ fn draw_axes_polar(
             });
         }
     }
-    if let Some(angular) = plot.x_axes.first() {
+    if let Some(angular) = plot.x_axes.first().filter(|axis| axis.spec.show_ticks) {
         for tick in &angular.ticks {
             let Some(theta) = angular_tick_radians(angular, tick.value) else {
                 continue;
@@ -917,7 +975,7 @@ fn draw_axes_polar_labels(
     let center = Point::new(area.x + area.width * 0.5, area.y + area.height * 0.5);
     let half = area.width.min(area.height) * 0.5;
     let mut placed_labels: Vec<Rect> = Vec::new();
-    if let Some(angular) = plot.x_axes.first() {
+    if let Some(angular) = plot.x_axes.first().filter(|axis| shows_tick_values(axis)) {
         for tick in &angular.ticks {
             let Some(theta) = angular_tick_radians(angular, tick.value) else {
                 continue;
@@ -941,7 +999,7 @@ fn draw_axes_polar_labels(
     if let Some(radial) = plot.y_axes.first() {
         let extent = polar_radius_extent(radial);
         for tick in &radial.ticks {
-            if tick.value <= 0.0 {
+            if tick.value <= 0.0 || !radial.spec.show_tick_values {
                 continue;
             }
             let radius = tick.value / extent * half;
@@ -1069,10 +1127,10 @@ pub(crate) fn rect_inside(rect: Rect, area: Rect) -> bool {
 }
 
 fn max_tick_height(axis: &ResolvedAxis, font_size: f64) -> f64 {
-    if axis.ticks.is_empty() {
-        0.0
-    } else {
+    if shows_tick_values(axis) {
         measure_text("0", font_size).height
+    } else {
+        0.0
     }
 }
 
@@ -1198,7 +1256,7 @@ fn draw_traces(
     ops: &mut Vec<PlotDrawOp>,
 ) {
     let area = layout.plot_area;
-    for trace in &plot.traces {
+    for (index, trace) in plot.traces.iter().enumerate() {
         let screen_segments = match plot.kind {
             PlotKind::Xy => {
                 let Some(x_axis) = plot.x_axes.get(trace.x_axis) else {
@@ -1229,63 +1287,296 @@ fn draw_traces(
                     .collect::<Vec<_>>()
             }
         };
+        let drawing = TraceDrawing {
+            plot,
+            trace,
+            index,
+            area,
+            layout,
+            options,
+        };
+        drawing.draw(&screen_segments, ops);
+    }
+}
+
+/// Widest box and widest cap of an error bar in document points.
+const WIDEST_BOX: f64 = 30.0;
+const WIDEST_CAP: f64 = 7.5;
+
+/// One trace while it is drawn.
+struct TraceDrawing<'a> {
+    plot: &'a EvaluatedPlot,
+    trace: &'a EvaluatedTrace,
+    index: usize,
+    area: Rect,
+    layout: &'a LayoutInfo,
+    options: &'a PlotLayoutOptions,
+}
+
+impl TraceDrawing<'_> {
+    fn draw(&self, segments: &[Vec<Point>], ops: &mut Vec<PlotDrawOp>) {
+        let trace = self.trace;
         let stroke = Stroke::new(trace.color, trace.thickness, trace.line_style);
+        if self.plot.kind == PlotKind::Polar {
+            emit_polylines(segments, self.area, stroke, ops);
+            self.symbols(segments, trace.symbol, ops);
+            return;
+        }
         match trace.style {
-            TraceStyle::Lines => {
-                emit_polylines(&screen_segments, area, stroke, ops);
-            }
-            TraceStyle::Points => {
-                emit_points(trace, &screen_segments, area, ops);
-            }
-            TraceStyle::LinesAndPoints => {
-                emit_polylines(&screen_segments, area, stroke, ops);
-                emit_points(trace, &screen_segments, area, ops);
+            TraceStyle::Lines | TraceStyle::Waterfall | TraceStyle::Effects => {
+                emit_polylines(segments, self.area, stroke, ops);
+                // A single point has no line that would show it.
+                let symbol = match trace.symbol {
+                    SymbolKind::None if trace.point_count == 1 => SymbolKind::Cross,
+                    symbol => symbol,
+                };
+                self.symbols(segments, symbol, ops);
             }
             TraceStyle::Step => {
-                let stepped: Vec<Vec<Point>> = screen_segments
+                let stepped: Vec<Vec<Point>> = segments
                     .iter()
                     .map(|segment| step_points(segment))
                     .collect();
-                emit_polylines(&stepped, area, stroke, ops);
+                emit_polylines(&stepped, self.area, stroke, ops);
+                self.symbols(segments, trace.symbol, ops);
             }
             TraceStyle::Stem => {
-                let baseline = baseline_y(plot, layout, trace);
-                for segment in &screen_segments {
-                    for point in segment {
-                        if let Some((from, to)) =
-                            clip_segment(Point::new(point.x, baseline), *point, area)
-                        {
-                            ops.push(PlotDrawOp::Line { from, to, stroke });
-                        }
-                        if area.contains(*point) {
-                            ops.push(PlotDrawOp::Point {
-                                center: *point,
-                                symbol: trace.symbol,
-                                size: trace.symbol_size,
-                                color: trace.color,
-                            });
-                        }
-                    }
+                let zero = baseline_y(self.plot, self.layout, trace);
+                for point in segments.iter().flatten() {
+                    self.line(Point::new(point.x, zero), *point, stroke, ops);
+                }
+                self.symbols(segments, trace.symbol, ops);
+            }
+            TraceStyle::Column => {
+                let zero = baseline_y(self.plot, self.layout, trace);
+                let (offset, width) = self.slot(segments);
+                for point in segments.iter().flatten() {
+                    let left = point.x + offset - width * 0.5;
+                    let (top, bottom) = (point.y.min(zero), point.y.max(zero));
+                    self.bar(Rect::from_ltrb(left, top, left + width, bottom), ops);
                 }
             }
             TraceStyle::Bar => {
-                let baseline = baseline_y(plot, layout, trace);
-                let half_width = bar_half_width(&screen_segments, options, area);
-                for segment in &screen_segments {
-                    for point in segment {
-                        let left = point.x - half_width;
-                        let right = point.x + half_width;
-                        let top = point.y.min(baseline);
-                        let bottom = point.y.max(baseline);
-                        let bar = Rect::from_ltrb(left, top, right, bottom);
-                        if let Some(rect) = bar.intersect(area) {
-                            ops.push(PlotDrawOp::Bar {
-                                rect,
-                                color: trace.color,
-                            });
-                        }
-                    }
+                let zero = baseline_x(self.plot, self.layout, trace);
+                let (offset, width) = self.slot(segments);
+                for point in segments.iter().flatten() {
+                    let top = point.y - offset - width * 0.5;
+                    let (left, right) = (point.x.min(zero), point.x.max(zero));
+                    self.bar(Rect::from_ltrb(left, top, right, top + width), ops);
                 }
+            }
+            TraceStyle::Error => self.errors(segments, stroke, ops),
+            TraceStyle::Box => self.boxes(segments, stroke, ops),
+        }
+    }
+
+    fn line(&self, from: Point, to: Point, stroke: Stroke, ops: &mut Vec<PlotDrawOp>) {
+        if stroke.line_style == LineStyle::None {
+            return;
+        }
+        if let Some((from, to)) = clip_segment(from, to, self.area) {
+            ops.push(PlotDrawOp::Line { from, to, stroke });
+        }
+    }
+
+    fn bar(&self, rect: Rect, ops: &mut Vec<PlotDrawOp>) {
+        if let Some(rect) = rect.intersect(self.area) {
+            let color = self.trace.color;
+            ops.push(PlotDrawOp::Bar { rect, color });
+        }
+    }
+
+    fn symbols(&self, segments: &[Vec<Point>], symbol: SymbolKind, ops: &mut Vec<PlotDrawOp>) {
+        if symbol == SymbolKind::None {
+            return;
+        }
+        // Rounding must not remove a point on the edge.
+        const EDGE: f64 = 1.0e-6;
+        let area = self.area;
+        for point in segments.iter().flatten() {
+            let nearest = Point::new(
+                point.x.clamp(area.left(), area.right()),
+                point.y.clamp(area.top(), area.bottom()),
+            );
+            if (nearest.x - point.x).abs() < EDGE && (nearest.y - point.y).abs() < EDGE {
+                ops.push(PlotDrawOp::Point {
+                    center: nearest,
+                    symbol,
+                    size: self.trace.symbol_size,
+                    color: self.trace.color,
+                });
+            }
+        }
+    }
+
+    /// Where the columns of this trace are beside their x values, and how wide
+    /// they are. Traces of the same type share the room between two values.
+    fn slot(&self, own: &[Vec<Point>]) -> (f64, f64) {
+        let trace = self.trace;
+        let along_y = trace.style == TraceStyle::Bar;
+        let same = |style: TraceStyle| {
+            let traces = self.plot.traces.iter().enumerate();
+            traces.filter(move |(_, other)| {
+                other.style == style && (other.x_axis, other.y_axis) == (trace.x_axis, trace.y_axis)
+            })
+        };
+        let place = |style| {
+            same(style)
+                .take_while(|(index, _)| *index < self.index)
+                .count()
+        };
+        let mut count = same(trace.style).count().max(1);
+        let own_place = place(trace.style);
+        let axes = if along_y {
+            &self.plot.y_axes
+        } else {
+            &self.plot.x_axes
+        };
+        let axis = axes.get(if along_y { trace.y_axis } else { trace.x_axis });
+        let has_texts = axis.is_some_and(|axis| !axis.categories.is_empty());
+        // Error bars belong on the columns they were measured for, or else
+        // exactly on their x value.
+        let columns = same(TraceStyle::Column).count();
+        if trace.style == TraceStyle::Error && columns != count && !has_texts {
+            count = 1;
+        }
+        let room = self.room(own, along_y) * self.options.bar_width_ratio;
+        let width = room / count as f64;
+        let offset = if count == 1 {
+            0.0
+        } else {
+            (own_place as f64 - (count as f64 - 1.0) * 0.5) * width
+        };
+        let gap = if count > 1 { 0.92 } else { 1.0 };
+        (offset, (width * gap).max(1.0))
+    }
+
+    /// Smallest distance between two values of this trace.
+    fn room(&self, own: &[Vec<Point>], along_y: bool) -> f64 {
+        let mut places: Vec<f64> = own
+            .iter()
+            .filter_map(|segment| match self.trace.style {
+                // All values of a box or an error bar are at one place.
+                TraceStyle::Box | TraceStyle::Error => segment.first().map(|p| vec![p.x]),
+                _ => Some(
+                    segment
+                        .iter()
+                        .map(|p| if along_y { p.y } else { p.x })
+                        .collect(),
+                ),
+            })
+            .flatten()
+            .filter(|place: &f64| place.is_finite())
+            .collect();
+        places.sort_by(f64::total_cmp);
+        let gap = places
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .filter(|gap| *gap > 1.0e-9)
+            .reduce(f64::min);
+        let extent = if along_y {
+            self.area.height
+        } else {
+            self.area.width
+        };
+        gap.unwrap_or(extent * 0.1)
+    }
+
+    fn errors(&self, segments: &[Vec<Point>], stroke: Stroke, ops: &mut Vec<PlotDrawOp>) {
+        let (offset, width) = self.slot(segments);
+        let half = width.min(WIDEST_CAP) * 0.5;
+        let cap = Stroke {
+            line_style: match stroke.line_style {
+                LineStyle::None => LineStyle::None,
+                _ => LineStyle::Solid,
+            },
+            ..stroke
+        };
+        let shifted: Vec<Vec<Point>> = segments
+            .iter()
+            .map(|segment| {
+                segment
+                    .iter()
+                    .map(|p| Point::new(p.x + offset, p.y))
+                    .collect()
+            })
+            .collect();
+        for segment in &shifted {
+            let [low, high] = segment.as_slice() else {
+                continue;
+            };
+            self.line(*low, *high, stroke, ops);
+            for end in [low, high] {
+                let (from, to) = (
+                    Point::new(end.x - half, end.y),
+                    Point::new(end.x + half, end.y),
+                );
+                self.line(from, to, cap, ops);
+            }
+        }
+        self.symbols(&shifted, self.trace.symbol, ops);
+    }
+
+    fn boxes(&self, segments: &[Vec<Point>], stroke: Stroke, ops: &mut Vec<PlotDrawOp>) {
+        let trace = self.trace;
+        let (offset, width) = self.slot(segments);
+        let half = width.min(WIDEST_BOX) * 0.5;
+        let solid = Stroke {
+            line_style: LineStyle::Solid,
+            ..stroke
+        };
+        let whisker = match stroke.line_style {
+            LineStyle::None => solid,
+            _ => stroke,
+        };
+        for segment in segments {
+            let [first, median, third, low, high, outliers @ ..] = segment.as_slice() else {
+                continue;
+            };
+            let x = first.x + offset;
+            let across = |y: f64, half: f64| (Point::new(x - half, y), Point::new(x + half, y));
+            // Heights on the screen grow downward.
+            let (top, bottom) = (first.y.min(third.y), first.y.max(third.y));
+            for (end, side) in [(low.y, first.y), (high.y, third.y)] {
+                // A whisker that ends inside the box is not drawn.
+                if (top..=bottom).contains(&end) {
+                    continue;
+                }
+                self.line(Point::new(x, side), Point::new(x, end), whisker, ops);
+                let (from, to) = across(end, half * 0.6);
+                self.line(from, to, solid, ops);
+            }
+            if let Some(rect) =
+                Rect::from_ltrb(x - half, top, x + half, bottom).intersect(self.area)
+            {
+                let faint = Color {
+                    a: trace.color.a / 5,
+                    ..trace.color
+                };
+                ops.push(PlotDrawOp::Rect {
+                    rect,
+                    fill: Some(faint),
+                    stroke: Some(solid),
+                });
+            }
+            let (from, to) = across(median.y, half);
+            let bold = Stroke {
+                thickness: solid.thickness * 2.0,
+                ..solid
+            };
+            self.line(from, to, bold, ops);
+            let symbol = match trace.symbol {
+                SymbolKind::None => SymbolKind::HollowCircle,
+                symbol => symbol,
+            };
+            // Equal outliers are drawn beside each other.
+            for (at, outlier) in outliers.iter().enumerate() {
+                let equal = |other: &&Point| other.y == outlier.y;
+                let count = outliers.iter().filter(equal).count();
+                let before = outliers[..at].iter().filter(equal).count();
+                let step = 2.0 * half / (count + 1) as f64;
+                let center = Point::new(x - half + step * (before + 1) as f64, outlier.y);
+                self.symbols(&[vec![center]], symbol, ops);
             }
         }
     }
@@ -1319,32 +1610,15 @@ fn map_trace_xy(
 }
 
 fn emit_polylines(segments: &[Vec<Point>], area: Rect, stroke: Stroke, ops: &mut Vec<PlotDrawOp>) {
+    if stroke.line_style == LineStyle::None {
+        return;
+    }
     for segment in segments {
         for clipped in clip_polyline(segment, area) {
             ops.push(PlotDrawOp::Polyline {
                 points: clipped,
                 stroke,
             });
-        }
-    }
-}
-
-fn emit_points(
-    trace: &EvaluatedTrace,
-    segments: &[Vec<Point>],
-    area: Rect,
-    ops: &mut Vec<PlotDrawOp>,
-) {
-    for segment in segments {
-        for point in segment {
-            if area.contains(*point) {
-                ops.push(PlotDrawOp::Point {
-                    center: *point,
-                    symbol: trace.symbol,
-                    size: trace.symbol_size,
-                    color: trace.color,
-                });
-            }
         }
     }
 }
@@ -1384,28 +1658,16 @@ fn baseline_y(plot: &EvaluatedPlot, layout: &LayoutInfo, trace: &EvaluatedTrace)
     }
 }
 
-fn bar_half_width(segments: &[Vec<Point>], options: &PlotLayoutOptions, area: Rect) -> f64 {
-    let mut xs: Vec<f64> = segments
-        .iter()
-        .flatten()
-        .map(|point| point.x)
-        .filter(|x| x.is_finite())
-        .collect();
-    xs.sort_by(f64::total_cmp);
-    xs.dedup_by(|a, b| (*a - *b).abs() <= 1.0e-9);
-    let spacing = xs
-        .windows(2)
-        .map(|pair| pair[1] - pair[0])
-        .filter(|diff| *diff > 1.0e-9)
-        .reduce(f64::min);
-    let base = spacing.unwrap_or_else(|| {
-        if xs.len() <= 1 {
-            area.width * 0.1
-        } else {
-            area.width / xs.len() as f64
-        }
-    });
-    (base * 0.5 * options.bar_width_ratio).max(0.5)
+/// Position of zero from left to right, where horizontal bars start.
+fn baseline_x(plot: &EvaluatedPlot, layout: &LayoutInfo, trace: &EvaluatedTrace) -> f64 {
+    let area = layout.plot_area;
+    let Some(axis) = plot.x_axes.get(trace.x_axis) else {
+        return area.left();
+    };
+    if axis.spec.scale == AxisScale::Log10 {
+        return area.left();
+    }
+    zero_line_position(Some(axis), area.left(), area.right()).unwrap_or(area.left())
 }
 
 fn draw_legend(
@@ -1465,39 +1727,36 @@ fn draw_legend(
         let sample_start = Point::new(x + padding, center_y);
         let sample_end = Point::new(x + padding + sample_width, center_y);
         let stroke = Stroke::new(trace.color, trace.thickness, trace.line_style);
-        match trace.style {
-            TraceStyle::Points => {
-                ops.push(PlotDrawOp::Point {
-                    center: Point::new((sample_start.x + sample_end.x) * 0.5, center_y),
-                    symbol: trace.symbol,
-                    size: trace.symbol_size.min(4.0),
-                    color: trace.color,
-                });
-            }
-            TraceStyle::LinesAndPoints | TraceStyle::Stem => {
+        let middle = Point::new((sample_start.x + sample_end.x) * 0.5, center_y);
+        if matches!(
+            trace.style,
+            TraceStyle::Column | TraceStyle::Bar | TraceStyle::Box
+        ) && plot.kind == PlotKind::Xy
+        {
+            let size = metrics.height * 0.7;
+            let rect = Rect::new(middle.x - size * 0.5, middle.y - size * 0.5, size, size);
+            let color = trace.color;
+            ops.push(PlotDrawOp::Bar { rect, color });
+        } else {
+            if trace.line_style != LineStyle::None {
                 ops.push(PlotDrawOp::Line {
                     from: sample_start,
                     to: sample_end,
                     stroke,
                 });
+            }
+            if trace.symbol != SymbolKind::None {
                 ops.push(PlotDrawOp::Point {
-                    center: Point::new((sample_start.x + sample_end.x) * 0.5, center_y),
+                    center: middle,
                     symbol: trace.symbol,
                     size: trace.symbol_size.min(4.0),
                     color: trace.color,
-                });
-            }
-            TraceStyle::Lines | TraceStyle::Bar | TraceStyle::Step => {
-                ops.push(PlotDrawOp::Line {
-                    from: sample_start,
-                    to: sample_end,
-                    stroke,
                 });
             }
         }
         if let Some(name) = trace.name.as_deref() {
             ops.push(PlotDrawOp::Text {
-                position: Point::new(sample_end.x + 6.0, row_top + metrics.ascent),
+                position: Point::new(sample_end.x + 6.0, center_y + font_size * 0.35),
                 text: name.to_string(),
                 color: plot.legend.text_color,
                 font_size,

@@ -140,10 +140,10 @@ use mathcrab_core::{
 use mathcrab_plot::{
     AxisScale, AxisSpec, AxisStyle, BackgroundSpec, Color, ColorMap, ContourLevels, ContourSpec,
     GridSpec, LegendPosition, LegendSpec, LineStyle, MAX_CONTOUR_GRID_RESOLUTION,
-    MAX_CONTOUR_LEVELS, MAX_PITCH_DEG, MAX_PLOT3D_GRID_RESOLUTION, MAX_ZOOM,
+    MAX_CONTOUR_LEVELS, MAX_PITCH_DEG, MAX_PLOT3D_GRID_RESOLUTION, MAX_TICK_DECIMALS, MAX_ZOOM,
     MIN_CONTOUR_GRID_RESOLUTION, MIN_PITCH_DEG, MIN_PLOT3D_GRID_RESOLUTION, MIN_ZOOM,
-    MarkerOrientation, MarkerSpec, Plot, Plot3DSpec, PlotKind, Projection, SymbolKind, TraceDomain,
-    TraceSpec, TraceStyle,
+    MarkerOrientation, MarkerSpec, Plot, Plot3DSpec, PlotKind, Projection, SymbolKind, TickFormat,
+    TraceDomain, TraceSpec, TraceStyle,
 };
 use serde_json::{Number, Value};
 
@@ -3797,6 +3797,10 @@ fn parse_plot_axis(value: &JsonValue, path: &JsonPath<'_>) -> Result<AxisSpec, M
             "unit",
             "label",
             "axis_style",
+            "show_ticks",
+            "show_tick_values",
+            "tick_format",
+            "tick_decimals",
         ],
         path,
     )?;
@@ -3836,7 +3840,28 @@ fn parse_plot_axis(value: &JsonValue, path: &JsonPath<'_>) -> Result<AxisSpec, M
             ));
         }
     };
+    let tick_format = match object.get("tick_format") {
+        None | Some(JsonValue::Null) => TickFormat::Automatic,
+        Some(JsonValue::String(token)) => TickFormat::from_key(token).ok_or_else(|| {
+            validation(
+                child_path(path, "tick_format"),
+                format!("unknown tick format {token:?}"),
+            )
+        })?,
+        Some(_) => {
+            return Err(validation(
+                child_path(path, "tick_format"),
+                "expected a string",
+            ));
+        }
+    };
+    let tick_decimals = parse_plot_optional_usize(object, "tick_decimals", path)?
+        .map(|decimals| decimals.min(usize::from(MAX_TICK_DECIMALS)) as u8);
     Ok(AxisSpec {
+        show_ticks: parse_plot_bool_field(object, "show_ticks", path, true)?,
+        show_tick_values: parse_plot_bool_field(object, "show_tick_values", path, true)?,
+        tick_format,
+        tick_decimals,
         min: parse_plot_optional_f64(object, "min", path)?,
         max: parse_plot_optional_f64(object, "max", path)?,
         tick_step: parse_plot_optional_f64(object, "tick_step", path)?,
@@ -3886,16 +3911,12 @@ fn parse_plot_line_style(
 ) -> Result<LineStyle, McrabError> {
     match object.get(key) {
         None | Some(JsonValue::Null) => Ok(default),
-        Some(JsonValue::String(token)) => match *token {
-            "solid" => Ok(LineStyle::Solid),
-            "dashed" => Ok(LineStyle::Dashed),
-            "dotted" => Ok(LineStyle::Dotted),
-            "dash_dot" => Ok(LineStyle::DashDot),
-            other => Err(validation(
+        Some(JsonValue::String(token)) => LineStyle::from_key(token).ok_or_else(|| {
+            validation(
                 child_path(path, key),
-                format!("unknown line style {other:?}"),
-            )),
-        },
+                format!("unknown line style {token:?}"),
+            )
+        }),
         Some(_) => Err(validation(child_path(path, key), "expected a string")),
     }
 }
@@ -3920,6 +3941,48 @@ fn parse_plot_traces(value: &JsonValue, path: &JsonPath<'_>) -> Result<Vec<Trace
     Ok(traces)
 }
 
+/// Trace style with this name in a file, and whether its symbol is shown.
+///
+/// The names say if there are symbols, because older files name a symbol for
+/// every trace, also when none is drawn.
+fn trace_style_from_key(key: &str) -> Option<(TraceStyle, bool)> {
+    Some(match key {
+        "lines" => (TraceStyle::Lines, false),
+        "points" | "lines_and_points" => (TraceStyle::Lines, true),
+        "step" => (TraceStyle::Step, false),
+        "step_and_points" => (TraceStyle::Step, true),
+        "stem" => (TraceStyle::Stem, true),
+        // Called "bar" before there were horizontal bars.
+        "bar" => (TraceStyle::Column, false),
+        "column" => (TraceStyle::Column, true),
+        "horizontal_bar" => (TraceStyle::Bar, true),
+        "waterfall" => (TraceStyle::Waterfall, true),
+        "error" => (TraceStyle::Error, true),
+        "box" => (TraceStyle::Box, true),
+        "effects" => (TraceStyle::Effects, true),
+        _ => return None,
+    })
+}
+
+/// Name of the style of a trace in a file.
+fn trace_style_key(trace: &TraceSpec) -> &'static str {
+    let plain = trace.symbol == SymbolKind::None;
+    match trace.style {
+        TraceStyle::Lines if plain => "lines",
+        TraceStyle::Lines if trace.line_style == LineStyle::None => "points",
+        TraceStyle::Lines => "lines_and_points",
+        TraceStyle::Step if plain => "step",
+        TraceStyle::Step => "step_and_points",
+        TraceStyle::Stem => "stem",
+        TraceStyle::Column => "column",
+        TraceStyle::Bar => "horizontal_bar",
+        TraceStyle::Waterfall => "waterfall",
+        TraceStyle::Error => "error",
+        TraceStyle::Box => "box",
+        TraceStyle::Effects => "effects",
+    }
+}
+
 fn parse_plot_trace(value: &JsonValue, path: &JsonPath<'_>) -> Result<TraceSpec, McrabError> {
     let object = expect_object(value, path)?;
     check_unknown_fields(
@@ -3941,48 +4004,44 @@ fn parse_plot_trace(value: &JsonValue, path: &JsonPath<'_>) -> Result<TraceSpec,
             "y_axis",
             "parameter",
             "domain",
+            "points",
         ],
         path,
     )?;
-    let style = match object.get("style") {
-        None | Some(JsonValue::Null) => TraceStyle::Lines,
-        Some(JsonValue::String(token)) => match *token {
-            "lines" => TraceStyle::Lines,
-            "points" => TraceStyle::Points,
-            "lines_and_points" => TraceStyle::LinesAndPoints,
-            "stem" => TraceStyle::Stem,
-            "bar" => TraceStyle::Bar,
-            "step" => TraceStyle::Step,
-            other => {
-                return Err(validation(
-                    child_path(path, "style"),
-                    format!("unknown trace style {other:?}"),
-                ));
-            }
-        },
+    let style_token = match object.get("style") {
+        None | Some(JsonValue::Null) => "lines",
+        Some(JsonValue::String(token)) => token,
         Some(_) => {
             return Err(validation(child_path(path, "style"), "expected a string"));
         }
     };
+    let Some((style, shows_symbol)) = trace_style_from_key(style_token) else {
+        return Err(validation(
+            child_path(path, "style"),
+            format!("unknown trace style {style_token:?}"),
+        ));
+    };
     let symbol = match object.get("symbol") {
         None | Some(JsonValue::Null) => SymbolKind::Circle,
-        Some(JsonValue::String(token)) => match *token {
-            "circle" => SymbolKind::Circle,
-            "square" => SymbolKind::Square,
-            "diamond" => SymbolKind::Diamond,
-            "cross" => SymbolKind::Cross,
-            "plus" => SymbolKind::Plus,
-            "triangle" => SymbolKind::Triangle,
-            other => {
-                return Err(validation(
-                    child_path(path, "symbol"),
-                    format!("unknown trace symbol {other:?}"),
-                ));
-            }
-        },
+        Some(JsonValue::String(token)) => SymbolKind::from_key(token).ok_or_else(|| {
+            validation(
+                child_path(path, "symbol"),
+                format!("unknown trace symbol {token:?}"),
+            )
+        })?,
         Some(_) => {
             return Err(validation(child_path(path, "symbol"), "expected a string"));
         }
+    };
+    let symbol = if shows_symbol {
+        symbol
+    } else {
+        SymbolKind::None
+    };
+    let line_style = if style_token == "points" {
+        LineStyle::None
+    } else {
+        parse_plot_line_style(object, "line_style", path, LineStyle::Solid)?
     };
     let color = match object.get("color") {
         None | Some(JsonValue::Null) => Color::BLUE,
@@ -4001,7 +4060,7 @@ fn parse_plot_trace(value: &JsonValue, path: &JsonPath<'_>) -> Result<TraceSpec,
         r_expr: parse_plot_optional_string(object, "r_expr", path)?,
         theta_expr: parse_plot_optional_string(object, "theta_expr", path)?,
         style,
-        line_style: parse_plot_line_style(object, "line_style", path, LineStyle::Solid)?,
+        line_style,
         thickness: parse_plot_optional_f64(object, "thickness", path)?.unwrap_or(1.0),
         symbol,
         symbol_size: parse_plot_optional_f64(object, "symbol_size", path)?.unwrap_or(3.0),
@@ -4011,6 +4070,7 @@ fn parse_plot_trace(value: &JsonValue, path: &JsonPath<'_>) -> Result<TraceSpec,
         parameter: parse_plot_optional_string(object, "parameter", path)?,
         domain,
         data_expr: parse_plot_optional_string(object, "data_expr", path)?,
+        points: parse_plot_optional_usize(object, "points", path)?,
     })
 }
 
@@ -8402,12 +8462,7 @@ impl CanonicalWriter {
             &mut grid_first,
             grid_indent,
             "line_style",
-            match region.plot.gridlines.line_style {
-                LineStyle::Solid => "solid",
-                LineStyle::Dashed => "dashed",
-                LineStyle::Dotted => "dotted",
-                LineStyle::DashDot => "dash_dot",
-            },
+            region.plot.gridlines.line_style.key(),
             &child_path(&gridlines_path, "line_style"),
         )?;
         self.out.push('\n');
@@ -8554,12 +8609,7 @@ impl CanonicalWriter {
             &mut field_first,
             field_indent,
             "line_style",
-            match contour.line_style {
-                LineStyle::Solid => "solid",
-                LineStyle::Dashed => "dashed",
-                LineStyle::Dotted => "dotted",
-                LineStyle::DashDot => "dash_dot",
-            },
+            contour.line_style.key(),
             &child_path(path, "line_style"),
         )?;
         self.write_plot_f64_field(
@@ -8791,6 +8841,33 @@ impl CanonicalWriter {
             },
             &child_path(path, "axis_style"),
         )?;
+        for (key, shown) in [
+            ("show_ticks", axis.show_ticks),
+            ("show_tick_values", axis.show_tick_values),
+        ] {
+            if !shown {
+                let path = child_path(path, key);
+                self.write_plot_bool_field(&mut first, field_indent, key, false, &path)?;
+            }
+        }
+        if axis.tick_format != TickFormat::Automatic {
+            self.write_plot_string_field(
+                &mut first,
+                field_indent,
+                "tick_format",
+                axis.tick_format.key(),
+                &child_path(path, "tick_format"),
+            )?;
+        }
+        if let Some(decimals) = axis.tick_decimals {
+            self.write_plot_usize_field(
+                &mut first,
+                field_indent,
+                "tick_decimals",
+                usize::from(decimals),
+                &child_path(path, "tick_decimals"),
+            )?;
+        }
         self.out.push('\n');
         self.push_indent(indent);
         self.out.push('}');
@@ -8879,26 +8956,14 @@ impl CanonicalWriter {
             &mut first,
             field_indent,
             "style",
-            match trace.style {
-                TraceStyle::Lines => "lines",
-                TraceStyle::Points => "points",
-                TraceStyle::LinesAndPoints => "lines_and_points",
-                TraceStyle::Stem => "stem",
-                TraceStyle::Bar => "bar",
-                TraceStyle::Step => "step",
-            },
+            trace_style_key(trace),
             &child_path(path, "style"),
         )?;
         self.write_plot_string_field(
             &mut first,
             field_indent,
             "line_style",
-            match trace.line_style {
-                LineStyle::Solid => "solid",
-                LineStyle::Dashed => "dashed",
-                LineStyle::Dotted => "dotted",
-                LineStyle::DashDot => "dash_dot",
-            },
+            trace.line_style.key(),
             &child_path(path, "line_style"),
         )?;
         self.write_plot_f64_field(
@@ -8912,14 +8977,7 @@ impl CanonicalWriter {
             &mut first,
             field_indent,
             "symbol",
-            match trace.symbol {
-                SymbolKind::Circle => "circle",
-                SymbolKind::Square => "square",
-                SymbolKind::Diamond => "diamond",
-                SymbolKind::Cross => "cross",
-                SymbolKind::Plus => "plus",
-                SymbolKind::Triangle => "triangle",
-            },
+            trace.symbol.key(),
             &child_path(path, "symbol"),
         )?;
         self.write_plot_f64_field(
@@ -8957,6 +9015,15 @@ impl CanonicalWriter {
             trace.parameter.as_deref(),
             &child_path(path, "parameter"),
         )?;
+        if let Some(points) = trace.points {
+            self.write_plot_usize_field(
+                &mut first,
+                field_indent,
+                "points",
+                points,
+                &child_path(path, "points"),
+            )?;
+        }
         let domain_path = child_path(path, "domain");
         self.separate_field(&mut first, field_indent);
         self.out.push_str("\"domain\": ");
@@ -9068,12 +9135,7 @@ impl CanonicalWriter {
             &mut first,
             field_indent,
             "line_style",
-            match marker.line_style {
-                LineStyle::Solid => "solid",
-                LineStyle::Dashed => "dashed",
-                LineStyle::Dotted => "dotted",
-                LineStyle::DashDot => "dash_dot",
-            },
+            marker.line_style.key(),
             &child_path(path, "line_style"),
         )?;
         self.write_plot_f64_field(

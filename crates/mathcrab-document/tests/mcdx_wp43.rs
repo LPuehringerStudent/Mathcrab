@@ -2027,3 +2027,88 @@ fn prime_marks_in_names_import_evaluate_and_round_trip() {
         }
     }
 }
+
+#[test]
+fn plot_types_symbols_lines_and_axis_numbers_import() {
+    use mathcrab_plot::{LineStyle, SymbolKind, TickFormat, TraceStyle};
+    let expected = [
+        ("lines", TraceStyle::Lines),
+        ("columns", TraceStyle::Column),
+        ("bars", TraceStyle::Bar),
+        ("stems", TraceStyle::Stem),
+        ("waterfall", TraceStyle::Waterfall),
+        ("errors", TraceStyle::Error),
+        ("boxes", TraceStyle::Box),
+        ("effects", TraceStyle::Effects),
+    ];
+    let symbols = [
+        ("none", SymbolKind::None),
+        ("x", SymbolKind::Cross),
+        ("plus", SymbolKind::Plus),
+        ("point", SymbolKind::Circle),
+        ("circle", SymbolKind::HollowCircle),
+        ("star", SymbolKind::HollowStar),
+        ("filledStar", SymbolKind::Star),
+        ("filledRhombus", SymbolKind::Diamond),
+    ];
+    let lines = [
+        ("None", LineStyle::None),
+        ("Solid", LineStyle::Solid),
+        ("Dash", LineStyle::Dashed),
+        ("Dot", LineStyle::Dotted),
+        ("DashDot", LineStyle::DashDot),
+        ("DashDotDot", LineStyle::DashDotDot),
+        ("Solid", LineStyle::Solid),
+        ("Solid", LineStyle::Solid),
+    ];
+    let equations = "<plotEquation><math><ml:id>a</ml:id></math></plotEquation>".repeat(8);
+    let traces: String = expected
+        .iter()
+        .zip(&symbols)
+        .zip(&lines)
+        .enumerate()
+        .map(|(index, (((style, _), (symbol, _)), (line, _)))| {
+            let points = if index == 0 { 40 } else { 500 };
+            format!(
+                r#"<trace num-of-points="{points}"><traceStyle symbol="{symbol}" line-style="{line}">{style}</traceStyle></trace>"#
+            )
+        })
+        .collect();
+    let xml = worksheet_xml(&format!(
+        r#"<region region-id="0" top="0" left="0" width="300" height="200"><plot><xyPlot><axes>
+        <xAxis rank="1"><axisGrid><gridLabels/><gridLines/><tickMarks/></axisGrid>
+          <plotEquations>{equations}</plotEquations></xAxis>
+        <yAxis rank="1"><axisGrid><gridLabels display="true"/><gridLines display="true"/><tickMarks display="true"/></axisGrid>
+          <numberFormat><engineering precision="2" show-trailing-zeros="true"/></numberFormat>
+          <plotEquations>{equations}</plotEquations></yAxis>
+        </axes><traces>{traces}</traces></xyPlot></plot></region>"#
+    ));
+    let archive = build_zip(&[
+        ("[Content_Types].xml", b"<Types/>".to_vec()),
+        ("mathcad/worksheet.xml", xml.into_bytes()),
+    ]);
+    let worksheet = read_mcdx_bytes(&archive).unwrap();
+    let RegionKind::Plot(region) = &worksheet.regions()[0].kind else {
+        panic!("expected a plot");
+    };
+    let plot = &region.plot;
+    assert_eq!(plot.traces.len(), 8);
+    for (index, trace) in plot.traces.iter().enumerate() {
+        assert_eq!(trace.style, expected[index].1);
+        assert_eq!(trace.symbol, symbols[index].1);
+        assert_eq!(trace.line_style, lines[index].1);
+        // 500 is what Mathcad saves when nobody chose a number.
+        assert_eq!(trace.points, (index == 0).then_some(40));
+    }
+    // Mathcad leaves out what is hidden.
+    let (x, y) = (&plot.x_axes[0], &plot.y_axes[0]);
+    assert!(!plot.gridlines.x && plot.gridlines.y);
+    assert!(!x.show_ticks && !x.show_tick_values);
+    assert!(y.show_ticks && y.show_tick_values);
+    assert_eq!(x.tick_format, TickFormat::Automatic);
+    assert_eq!(
+        (y.tick_format, y.tick_decimals),
+        (TickFormat::Engineering, Some(2))
+    );
+    round_trip(&worksheet);
+}

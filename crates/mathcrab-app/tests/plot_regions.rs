@@ -33,7 +33,8 @@ use mathcrab_document::{
 };
 use mathcrab_parser::parse_statement;
 use mathcrab_plot::{
-    AxisSpec, AxisStyle, Color, LineStyle, MarkerSpec, PlotKind, SymbolKind, TraceSpec, TraceStyle,
+    AxisScale, AxisSpec, AxisStyle, Color, LegendPosition, LineStyle, MarkerSpec, PlotKind,
+    SymbolKind, TickFormat, TraceSpec, TraceStyle,
 };
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -81,7 +82,6 @@ fn live_plots_worksheet() -> Worksheet {
             .with_name("g(x) m")
             .with_color(Color::ORANGE)
             .with_line_style(LineStyle::Dashed)
-            .with_style(TraceStyle::LinesAndPoints)
             .with_symbol(SymbolKind::Diamond),
     ];
     xy.x_expression = Some("x".into());
@@ -111,7 +111,6 @@ fn live_plots_worksheet() -> Worksheet {
             .with_name("2 cos(3θ)")
             .with_color(Color::GREEN)
             .with_thickness(1.5)
-            .with_style(TraceStyle::LinesAndPoints)
             .with_symbol(SymbolKind::Circle),
     ];
     polar.plot.legend.visible = false;
@@ -478,13 +477,16 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
         "Symbol",
         "Color",
         "Legend",
-        "Log scale X",
-        "Log scale Y",
+        "Points",
+        "Titles",
+        "X axis",
+        "Y axis",
         "Boxed",
-        "Gridlines",
+        "Limits",
+        "Grid color",
+        "Background",
         "Markers",
         "Crosshair",
-        "Axis expr",
     ] {
         assert!(
             harness.query_by_label(label).is_some(),
@@ -492,7 +494,7 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
         );
     }
     let rightmost = harness
-        .get_by_label("Axis expr")
+        .get_by_label("Crosshair")
         .rect()
         .max
         .x
@@ -528,13 +530,20 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
     harness.state_mut().select_plot_trace(0);
     harness.run();
 
-    // Trace Type -> Scatter (Points).
+    // Trace type -> Column.
     harness.get_by_label("Trace type").click();
     harness.run();
-    harness.get_by_label("Scatter").click();
+    harness.get_by_label("Column").click();
     harness.run();
     let (plot, _) = plot_display(harness.state(), xy_id);
-    assert_eq!(plot.plot.traces[0].style, TraceStyle::Points);
+    assert_eq!(plot.plot.traces[0].style, TraceStyle::Column);
+    // A stem gets a symbol, because its end is the value.
+    harness
+        .state_mut()
+        .apply_plot_ribbon_action(RibbonAction::PlotSetTraceStyle(TraceStyle::Stem));
+    harness.run();
+    let (plot, _) = plot_display(harness.state(), xy_id);
+    assert_eq!(plot.plot.traces[0].symbol, SymbolKind::Circle);
 
     // Line Style -> Dashed.
     harness.get_by_label("Line style").click();
@@ -552,14 +561,14 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
     let (plot, _) = plot_display(harness.state(), xy_id);
     assert!((plot.plot.traces[0].thickness - 4.0).abs() < 1e-9);
 
-    // Symbol -> Triangle (switches Lines/Bar/Step to visible symbols).
+    // Symbol -> Triangle, which keeps the type.
     harness.get_by_label("Symbol").click();
     harness.run();
     harness.get_by_label("Triangle").click();
     harness.run();
     let (plot, _) = plot_display(harness.state(), xy_id);
     assert_eq!(plot.plot.traces[0].symbol, SymbolKind::Triangle);
-    assert_eq!(plot.plot.traces[0].style, TraceStyle::Points);
+    assert_eq!(plot.plot.traces[0].style, TraceStyle::Stem);
 
     // Color -> Red.
     harness.get_by_label("Color").click();
@@ -567,17 +576,36 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
     harness.get_by_label("Red").click();
     harness.run();
     let (plot, _) = plot_display(harness.state(), xy_id);
-    assert_eq!(plot.plot.traces[0].color, Color::rgb(255, 0, 0));
+    assert_eq!(plot.plot.traces[0].color, Color::RED);
 
     // Axes controls: log scale, crossed style, gridlines, markers, crosshair.
-    harness.get_by_label("Log scale X").click();
+    harness.get_by_label("X axis").click();
+    harness.run();
+    for expected in [AxisScale::Log10, AxisScale::Linear] {
+        // The menu stays open, so that several things can be changed.
+        harness.get_by_label("Logarithmic scale").click();
+        harness.run();
+        let (plot, _) = plot_display(harness.state(), xy_id);
+        assert_eq!(plot.plot.x_axes[0].scale, expected);
+    }
+    harness.get_by_label("Grid lines").click();
+    harness.run();
+    harness.get_by_label("Tick marks").click();
+    harness.run();
+    harness.get_by_label("Tick values").click();
+    harness.run();
+    harness.get_by_label("Scientific").click();
+    harness.run();
+    harness.get_by_label("X axis").click();
+    harness.run();
+    harness.get_by_label("2 decimal places").click();
     harness.run();
     let (plot, _) = plot_display(harness.state(), xy_id);
-    assert_eq!(plot.plot.x_axes[0].scale, mathcrab_plot::AxisScale::Log10);
-    harness.get_by_label("Log scale X").click();
-    harness.run();
-    let (plot, _) = plot_display(harness.state(), xy_id);
-    assert_eq!(plot.plot.x_axes[0].scale, mathcrab_plot::AxisScale::Linear);
+    let axis = &plot.plot.x_axes[0];
+    assert!(!plot.plot.gridlines.x && plot.plot.gridlines.y);
+    assert!(!axis.show_ticks && !axis.show_tick_values);
+    assert_eq!(axis.tick_format, TickFormat::Scientific);
+    assert_eq!(axis.tick_decimals, Some(2));
 
     harness.get_by_label("Crossed").click();
     harness.run();
@@ -588,16 +616,6 @@ fn plots_ribbon_tab_inserts_edits_styles_markers_and_undoes_headless() {
     harness.run();
     let (plot, _) = plot_display(harness.state(), xy_id);
     assert_eq!(plot.plot.x_axes[0].axis_style, AxisStyle::Boxed);
-
-    let grid_before = {
-        let (plot, _) = plot_display(harness.state(), xy_id);
-        plot.plot.gridlines.x
-    };
-    harness.get_by_label("Gridlines").click();
-    harness.run();
-    let (plot, _) = plot_display(harness.state(), xy_id);
-    assert_eq!(plot.plot.gridlines.x, !grid_before);
-    assert_eq!(plot.plot.gridlines.y, !grid_before);
 
     let markers_before = plot_display(harness.state(), xy_id).0.plot.markers.len();
     harness.get_by_label("Markers").click();
@@ -1291,6 +1309,8 @@ fn plot_tab_cycle_ctrl_g_addtrace_focus_and_legend_toggle_headless() {
     // toggling it OFF removes the legend again.
     harness.get_by_label("Legend").click();
     harness.run();
+    harness.get_by_label("Top left").click();
+    harness.run();
     let (plot, render) = plot_display(harness.state(), 0);
     assert!(plot.plot.legend.visible);
     for label in ["sin(x)", "cos(x)"] {
@@ -1303,6 +1323,8 @@ fn plot_tab_cycle_ctrl_g_addtrace_focus_and_legend_toggle_headless() {
         );
     }
     harness.get_by_label("Legend").click();
+    harness.run();
+    harness.get_by_label("No legend").click();
     harness.run();
     let (plot, render) = plot_display(harness.state(), 0);
     assert!(!plot.plot.legend.visible);
@@ -1348,7 +1370,7 @@ fn plot_tab_cycle_ctrl_g_addtrace_focus_and_legend_toggle_headless() {
     assert!(
         harness
             .state_mut()
-            .apply_plot_ribbon_action(RibbonAction::PlotToggleLegend)
+            .apply_plot_ribbon_action(RibbonAction::PlotSetLegend(Some(LegendPosition::TopLeft)))
     );
     harness.run();
     let (polar, polar_render) = plot_display(harness.state(), polar_id);
@@ -1668,5 +1690,44 @@ fn opening_a_plot_expression_does_not_change_the_worksheet() {
     assert!(!app.document().dirty);
     let trace = &plot_display(&app, id).0.plot.traces[0];
     assert_eq!(trace.y_expr.as_deref(), Some("2*sin(x)+1"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn titles_and_names_are_typed_in_one_window() {
+    let dir = temp_dir("titles");
+    let mut ws = Worksheet::new("Titles");
+    let mut plot = PlotRegion::xy();
+    plot.plot.traces = vec![TraceSpec::function("sin(x)")];
+    let id = ws.add(Position { x: 100.0, y: 100.0 }, RegionKind::Plot(plot));
+    let (app, _) = app_for_worksheet(&dir, "titles", &ws);
+    let mut harness = build_harness(app);
+    assert!(harness.state_mut().select_region(id));
+    harness.state_mut().open_plot_titles();
+    harness.run();
+    harness.run();
+    // The first field has the keyboard, Tab goes to the next one.
+    for text in ["Load", "Time", "Force", "Beam"] {
+        harness.event(egui::Event::Text(text.into()));
+        harness.run();
+        harness.key_press(egui::Key::Tab);
+        harness.run();
+    }
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    let (plot, render) = plot_display(harness.state(), id);
+    assert_eq!(plot.plot.title, "Load");
+    assert_eq!(plot.plot.x_axes[0].label.as_deref(), Some("Time"));
+    assert_eq!(plot.plot.y_axes[0].label.as_deref(), Some("Force"));
+    assert_eq!(plot.plot.traces[0].name.as_deref(), Some("Beam"));
+    for label in ["Load", "Time", "Force", "Beam"] {
+        assert!(render.scene.ops.iter().any(|op| matches!(
+            op,
+            mathcrab_plot::PlotDrawOp::Text { text, .. } if text == label
+        )));
+    }
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    assert_eq!(plot_display(harness.state(), id).0.plot.title, "");
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1,5 +1,6 @@
 //! Error types for plot configuration, evaluation, and layout.
 
+use crate::model::TraceStyle;
 use std::fmt;
 
 use mathcrab_core::Dimension;
@@ -56,6 +57,13 @@ pub enum PlotError {
         x_len: usize,
         /// Length of the y series.
         y_len: usize,
+    },
+    /// The data of a trace has too few values for its type.
+    TooFewValues {
+        /// Index of the offending trace.
+        trace: usize,
+        /// Type of the trace.
+        style: TraceStyle,
     },
     /// A trace expression produced a non-scalar value.
     NonScalar {
@@ -197,6 +205,23 @@ impl fmt::Display for PlotError {
                 "trace {number} x and y series differ in length ({x_len} vs {y_len})",
                 number = trace.saturating_add(1)
             ),
+            Self::TooFewValues { trace, style } => {
+                let number = trace.saturating_add(1);
+                match style {
+                    TraceStyle::Box => write!(
+                        f,
+                        "trace {number}: a box needs at least five values in each row: first quartile, median, third quartile, lower and upper end of the whiskers"
+                    ),
+                    TraceStyle::Effects => write!(
+                        f,
+                        "trace {number}: effects need two values for each x, as a matrix with two columns"
+                    ),
+                    _ => write!(
+                        f,
+                        "trace {number}: error bars need two values for each x, as a matrix with two columns"
+                    ),
+                }
+            }
             Self::NonScalar { trace, context } => {
                 write!(
                     f,
