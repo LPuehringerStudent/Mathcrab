@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Symbolic keywords `cauchy` (principal value of an integral), `decomp` (names
+  the repeated parts of a long result) and `using` (names for the generated
+  variables of `solve, fully`); `combine` and `rewrite` know every function
+  family; `solve` takes `generated`, `coeffs` takes `degree`, `fourier` and
+  `invfourier` take `nfact` and `ofact`, and `assume` takes `even`, `odd`,
+  `integer`, `RealRange` and bounds on both sides (`0 < x < 5`). The Symbolics
+  menu lists each modifier under the keyword it belongs to and writes it behind
+  that keyword (#215).
 - `=` behind a definition shows its value: `F := m·a = 20 N`, with a unit of your
   choice. Mathcad files keep it too.
 - A result shows an empty box for its unit while it is edited, and a click on the
@@ -235,6 +243,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place (#196).
 
 ### Changed
+- The keywords `fourier` and `invfourier` use the same sign and the same
+  variable `ω` as Mathcad: `exp(-2t)·Φ(t)` becomes `1/(2 - iω)` (#215).
+- `solve` keeps only the solutions that fit the assumptions, and solves systems
+  with more unknowns than equations (#215).
 - Comparisons are exact in new worksheets, as in Mathcad: `0.1 + 0.2 = 0.3` is
   false unless "Approximate equality" is on. `search` and `substr` count from 0
   unless "Text positions from ORIGIN" is on (#206).
@@ -290,6 +302,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- `(-x)^2 →` lost its parentheses and gave `-x^2`, and `atan2` had its arguments
+  swapped in symbolic results (#215).
+- Integrals over a pole no longer give a finite value (#215).
 - The unit chosen for a result is part of the worksheet: it is saved, can be
   undone, and is read from Mathcad files and written to HTML and RTF.
 - Units such as `m/s²` are shown as a fraction instead of `m·s⁻²`.

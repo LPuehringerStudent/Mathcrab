@@ -13,17 +13,20 @@ use mathcrab_core::{
     is_valid_identifier, prime_derivative_bases,
 };
 use mathcrab_symbolic::{
-    BuiltinFunction, CommandResult, Domain, Equation, ExactRational, LimitDirection, LimitResult,
-    NoCancel, RewriteTarget, SolveModifier, SolveResult, SolveSystemResult, Symbol,
-    SymbolicContext, SymbolicError, SymbolicExpr, format_dimension_unit, parse_command,
-    parse_symbolic, render_canonical,
+    BuiltinFunction, CommandResult, DIVERGENT_INTEGRAL, Domain, Equation, ExactRational,
+    FourierFactors, LimitDirection, LimitResult, NoCancel, RewriteTarget, SolveModifier,
+    SolveResult, SolveSystemResult, Symbol, SymbolicContext, SymbolicError, SymbolicExpr,
+    format_dimension_unit, parse_command, parse_symbolic, render_canonical,
 };
 
 use crate::settings::CalculationSettings;
 
+mod decomp;
 pub mod display;
+mod steps;
 
 use display::{TermOrder, render_worksheet_ordered};
+use steps::{Step, stack};
 
 /// Series order when the statement gives none.
 const DEFAULT_SERIES_ORDER: u32 = 6;
@@ -52,6 +55,8 @@ pub struct SymbolicSeeds {
     /// Names of units and constants stand for their values, so that
     /// `1 km + 1 m` is `1001·m`. Otherwise they are names like any other.
     pub units_and_constants: bool,
+    /// Equations defined by `parts := … → decomp, parts`, for `substitute`.
+    equations: BTreeMap<String, Vec<(SymbolicExpr, SymbolicExpr)>>,
     /// Names the worksheet defines. They hide units and constants.
     defined: BTreeSet<String>,
 }
@@ -138,6 +143,7 @@ impl SymbolicSeeds {
         self.scalars.remove(&symbol(name));
         self.functions.remove(name);
         self.expanded.remove(name);
+        self.equations.remove(name);
     }
 
     /// Record the definition made by `statement`, resolved before by
@@ -146,9 +152,14 @@ impl SymbolicSeeds {
         self.define(&resolved.statement);
         if let Statement::SymbolicChain { base, .. } = statement
             && let Statement::Define { name, .. } | Statement::GlobalDefine { name, .. } = &**base
-            && matches!(resolved.symbolic, Some(Ok(_)))
+            && let Some(Ok(value)) = &resolved.symbolic
         {
-            self.expanded.insert(NameLabel::base(name).to_string());
+            let name = NameLabel::base(name).to_string();
+            if let Some(equations) = value.equations() {
+                self.equations.insert(name, equations);
+            } else {
+                self.expanded.insert(name);
+            }
         }
     }
 
@@ -162,6 +173,7 @@ impl SymbolicSeeds {
             Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
                 let name = NameLabel::base(name);
                 self.expanded.remove(name);
+                self.equations.remove(name);
                 let symbol = Symbol::new(name);
                 self.functions.remove(name);
                 let definition = expr_to_symbolic_text(expr)
@@ -370,6 +382,17 @@ impl SymbolicValue {
         }
     }
 
+    /// Both sides of a list that has nothing but equations.
+    fn equations(&self) -> Option<Vec<(SymbolicExpr, SymbolicExpr)>> {
+        let Shape::List(items) = &self.0 else {
+            return None;
+        };
+        items
+            .iter()
+            .map(|item| Some((item.lhs.clone(), item.rhs.clone()?)))
+            .collect()
+    }
+
     /// One value on its own, several as a list.
     fn from_values(mut values: Vec<SymbolicExpr>) -> Self {
         if values.len() == 1 {
@@ -428,13 +451,16 @@ pub fn evaluate_symbolic(
         // A definition beyond the engine's limits only disables `explicit`.
         let _ = context.define(symbol, definition.clone());
     }
-    let steps = stack(keywords);
+    let steps = stack(keywords)?;
     // An operator inside the expression may need the assumptions, wherever
     // the statement gives them.
     for step in steps.iter().filter(|step| step.name == "assume") {
         assume(&mut context, step)?;
     }
     let mut lowering = Lowering::new(&context, seeds);
+    lowering.principal_value = steps
+        .iter()
+        .any(|step| step.name == "cauchy" || step.has("cauchy"));
     // `solve, x` is about `x` itself, whatever it is defined as.
     for argument in steps.iter().flat_map(|step| &step.arguments) {
         match argument {
@@ -449,8 +475,12 @@ pub fn evaluate_symbolic(
     }
     let mut current = lowering.value(expr)?;
     let evaluated_operator = lowering.evaluated_operator;
+    if lowering.principal_value && !lowering.evaluated_integral {
+        return Err("cauchy needs an integral with limits".into());
+    }
     let raw = steps.iter().any(|step| step.has("raw"));
-    if steps.iter().all(|step| step.name == "assume") {
+    let changes_nothing = |step: &Step<'_>| matches!(step.name, "assume" | "cauchy");
+    if steps.iter().all(changes_nothing) {
         if evaluated_operator {
             return if raw {
                 Ok(current)
@@ -461,10 +491,10 @@ pub fn evaluate_symbolic(
         return current.try_map(|expr| Ok(context.simplify(&expr, &NoCancel).map_err(text)?.expr));
     }
     for step in &steps {
-        if step.name == "assume" {
+        if changes_nothing(step) {
             continue;
         }
-        current = apply(&mut context, current, step)?;
+        current = apply(&mut context, current, step, seeds)?;
         current.set_order(match step.name {
             "series" => TermOrder::Series,
             "confrac" => TermOrder::ContinuedFraction,
@@ -483,91 +513,50 @@ fn present(context: &SymbolicContext, value: SymbolicValue) -> Result<SymbolicVa
     value.try_map(|expr| Ok(context.present(&expr, &NoCancel).unwrap_or(expr)))
 }
 
-/// A keyword with its arguments and the modifiers attached to it.
-struct Step<'a> {
-    name: &'a str,
-    arguments: Vec<&'a Expr>,
-    modifiers: Vec<&'a str>,
-}
-
-impl Step<'_> {
-    fn has(&self, modifier: &str) -> bool {
-        self.modifiers.contains(&modifier)
-    }
-
-    /// Whether the result is a computed value rather than a requested form.
-    fn presents_result(&self) -> bool {
-        matches!(
-            self.name,
-            "solve"
-                | "limit"
-                | "diff"
-                | "integrate"
-                | "laplace"
-                | "invlaplace"
-                | "fourier"
-                | "invfourier"
-                | "ztrans"
-                | "invztrans"
-        )
-    }
-}
-
-fn is_modifier(name: &str) -> bool {
-    matches!(
-        name,
-        "fully" | "all" | "raw" | "complex" | "real" | "domain"
-    )
-}
-
-/// Group the keyword stack into steps. A modifier on its own belongs to the
-/// keyword before it: `solve, x, fully` and `solve, x → fully` are the same.
-fn stack(keywords: &[SymbolicKeyword]) -> Vec<Step<'_>> {
-    let mut steps: Vec<Step<'_>> = Vec::new();
-    for keyword in keywords {
-        let name = keyword.name.trim();
-        if matches!(name, "" | "hide_lhs" | "hide_keywords") {
-            continue;
-        }
-        if is_modifier(name) && keyword.arguments.is_empty() {
-            match steps.last_mut() {
-                Some(step) => step.modifiers.push(name),
-                // `→ complex` alone splits into real and imaginary parts.
-                None => steps.push(Step {
-                    name: if name == "complex" {
-                        "rectangular"
-                    } else {
-                        "simplify"
-                    },
-                    arguments: Vec::new(),
-                    modifiers: vec![name],
-                }),
-            }
-            continue;
-        }
-        let mut step = Step {
-            name: match name {
-                "differentiate" => "diff",
-                "int" => "integrate",
-                other => other,
-            },
-            arguments: Vec::new(),
-            modifiers: Vec::new(),
-        };
-        for argument in &keyword.arguments {
-            match argument {
-                Expr::Ident(modifier) if is_modifier(modifier) => step.modifiers.push(modifier),
-                other => step.arguments.push(other),
-            }
-        }
-        steps.push(step);
-    }
-    steps
-}
-
 fn assume(context: &mut SymbolicContext, step: &Step<'_>) -> Result<(), String> {
-    let predicates = argument_texts(step)?.join(", ");
+    let mut predicates = Vec::new();
+    for argument in &step.arguments {
+        push_predicates(argument, &mut predicates)?;
+    }
+    for modifier in &step.modifiers {
+        // `assume, real` on its own is about every name.
+        predicates.push(format!("ALL = {}", modifier.name));
+    }
+    let predicates = predicates.join(", ");
     context.assume_str(&predicates).map(|_| ()).map_err(text)
+}
+
+/// `0 < x < 5` as `x > 0` and `x < 5`, with the name in front.
+fn push_predicates(argument: &Expr, predicates: &mut Vec<String>) -> Result<(), String> {
+    let Expr::Compare { op, lhs, rhs } = argument else {
+        predicates.push(expr_to_symbolic_text(argument)?);
+        return Ok(());
+    };
+    let mut lhs = &**lhs;
+    if let Expr::Compare { rhs: middle, .. } = lhs {
+        push_predicates(lhs, predicates)?;
+        lhs = middle;
+    }
+    let is_name = |expr: &Expr| matches!(expr, Expr::Ident(name) if !matches!(meaning(name), "π" | "∞" | "e"));
+    let (op, lhs, rhs) = if !is_name(lhs) && is_name(rhs) {
+        let flipped = match op {
+            CompareOp::Lt => CompareOp::Gt,
+            CompareOp::Le => CompareOp::Ge,
+            CompareOp::Gt => CompareOp::Lt,
+            CompareOp::Ge => CompareOp::Le,
+            CompareOp::Eq | CompareOp::Ne => *op,
+        };
+        (flipped, &**rhs, lhs)
+    } else {
+        (*op, lhs, &**rhs)
+    };
+    predicates.push(format!(
+        "{} {} {}",
+        expr_to_symbolic_text(lhs)?,
+        comparison_text(op),
+        expr_to_symbolic_text(rhs)?
+    ));
+    Ok(())
 }
 
 fn argument_texts(step: &Step<'_>) -> Result<Vec<String>, String> {
@@ -581,15 +570,38 @@ fn apply(
     context: &mut SymbolicContext,
     current: SymbolicValue,
     step: &Step<'_>,
+    seeds: &SymbolicSeeds,
 ) -> Result<SymbolicValue, String> {
     match step.name {
         "solve" => return solve(context, &current, step),
+        "decomp" => return decomp::decompose(current, step),
+        "using" => return rename_generated(context, current, step),
+        "substitute" => {
+            if let Some(equations) = named_equations(step, seeds)? {
+                return current.try_map(|expr| {
+                    // A definition can use the ones before it.
+                    equations.iter().rev().try_fold(expr, |expr, equation| {
+                        context
+                            .substitute(&expr, std::slice::from_ref(equation), &NoCancel)
+                            .map_err(text)
+                    })
+                });
+            }
+        }
         "coeffs" => {
             let SymbolicValue(Shape::Single(item)) = &current else {
                 return Err("coeffs expects a single expression".into());
             };
             let result = run(context, &item.difference()?, step)?;
             return match result {
+                CommandResult::Coefficients(values) if step.has("degree") => {
+                    let rows = (0..).zip(values).map(|(degree, value)| {
+                        let degree = ExactRational::integer(degree).map_err(text)?;
+                        Ok(vec![value.into(), SymbolicExpr::Exact(degree).into()])
+                    });
+                    rows.collect::<Result<_, String>>()
+                        .map(|rows| SymbolicValue(Shape::Table(rows)))
+                }
                 CommandResult::Coefficients(values) => Ok(SymbolicValue(Shape::List(
                     values.into_iter().map(Item::from).collect(),
                 ))),
@@ -643,6 +655,8 @@ fn apply_to_expression(
             let variable = only_symbol("parfrac", &expr)?;
             context.parfrac(&expr, &variable, &NoCancel).map_err(text)
         }
+        "rewrite" => rewrite(context, &expr, step),
+        "fourier" | "invfourier" => fourier(context, &expr, step),
         "series" => series(context, &expr, arguments),
         "limit" => {
             let (variable, point, rest) = variable_and_point(context, "limit", &expr, arguments)?;
@@ -657,6 +671,194 @@ fn apply_to_expression(
         }
         _ => single_expression(&run(context, &expr, step)?),
     }
+}
+
+/// Definitions meant by `substitute, parts` and `substitute, parts[2]`.
+fn named_equations(
+    step: &Step<'_>,
+    seeds: &SymbolicSeeds,
+) -> Result<Option<Vec<(SymbolicExpr, SymbolicExpr)>>, String> {
+    let mut found = Vec::new();
+    for argument in &step.arguments {
+        let (name, index) = match argument {
+            Expr::Ident(name) => (name, None),
+            Expr::Index { target, indices } => match (&**target, indices.as_slice()) {
+                (Expr::Ident(name), [index]) => (name, Some(index)),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let Some(equations) = seeds.equations.get(meaning(name)) else {
+            return Ok(None);
+        };
+        let Some(index) = index else {
+            found.extend_from_slice(equations);
+            continue;
+        };
+        let origin = match seeds.scalars.get(&Symbol::new("ORIGIN")) {
+            Some(SymbolicExpr::Exact(origin)) => origin.as_integer().unwrap_or(0),
+            _ => 0,
+        };
+        let equation = match index {
+            Expr::Number(index) if index.fract() == 0.0 => usize::try_from(*index as i128 - origin)
+                .ok()
+                .and_then(|at| equations.get(at)),
+            _ => None,
+        };
+        found.push(
+            equation
+                .cloned()
+                .ok_or_else(|| format!("{name} has no such equation"))?,
+        );
+    }
+    Ok((!found.is_empty()).then_some(found))
+}
+
+/// `using, _n = k` gives a generated variable another name or value.
+fn rename_generated(
+    context: &SymbolicContext,
+    current: SymbolicValue,
+    step: &Step<'_>,
+) -> Result<SymbolicValue, String> {
+    if step.arguments.is_empty() {
+        return Err("using needs the new name: using, _n = k".into());
+    }
+    let mut current = current;
+    for argument in &step.arguments {
+        let Expr::Compare {
+            op: CompareOp::Eq,
+            lhs,
+            rhs,
+        } = argument
+        else {
+            return Err("using needs the new name: using, _n = k".into());
+        };
+        let from = variable("using", lhs)?;
+        if !current
+            .items()
+            .iter()
+            .any(|item| item.contains_symbol(&from))
+        {
+            return Err(format!("the result does not contain {from}"));
+        }
+        let to = Lowering::new(context, &SymbolicSeeds::default()).expression(rhs)?;
+        let replacement = [(SymbolicExpr::Symbol(from), to)];
+        current = current.try_map(|expr| {
+            context
+                .substitute(&expr, &replacement, &NoCancel)
+                .map_err(text)
+        })?;
+    }
+    Ok(current)
+}
+
+/// `rewrite, exp`: identities only, and then the shortest form unless `raw`.
+fn rewrite(
+    context: &SymbolicContext,
+    expr: &SymbolicExpr,
+    step: &Step<'_>,
+) -> Result<SymbolicExpr, String> {
+    let known = "exp, ln, log, sin, cos, tan, cot, sincos, sinh, cosh, tanh, coth, sinhcosh, \
+                 asin, acos, atan, acot, atan2, arg, gamma, fact, sign or Φ";
+    let [Expr::Ident(target)] = step.arguments.as_slice() else {
+        return Err(format!("rewrite needs a function: {known}"));
+    };
+    let target = RewriteTarget::from_name(meaning(target))
+        .ok_or_else(|| format!("rewrite does not know {target}; use {known}"))?;
+    let rewritten = context.rewrite(expr, target, &NoCancel).map_err(text)?;
+    let is_requested_form = matches!(target, RewriteTarget::Polar | RewriteTarget::Rectangular);
+    if step.has("raw") || is_requested_form {
+        return Ok(rewritten);
+    }
+    let short = simplify_around_calls(context, &rewritten).unwrap_or(rewritten);
+    Ok(context.present(&short, &NoCancel).unwrap_or(short))
+}
+
+/// Simplify a fraction of function calls as if the calls were names.
+fn simplify_around_calls(
+    context: &SymbolicContext,
+    expr: &SymbolicExpr,
+) -> Result<SymbolicExpr, String> {
+    fn collect(expr: &SymbolicExpr, calls: &mut BTreeSet<SymbolicExpr>) {
+        match expr {
+            SymbolicExpr::Call { .. } => {
+                calls.insert(expr.clone());
+            }
+            SymbolicExpr::Add(children) | SymbolicExpr::Mul(children) => {
+                children.iter().for_each(|child| collect(child, calls));
+            }
+            SymbolicExpr::Pow { base, .. } => collect(base, calls),
+            _ => {}
+        }
+    }
+    let mut calls = BTreeSet::new();
+    collect(expr, &mut calls);
+    let names: Vec<_> = calls
+        .into_iter()
+        .enumerate()
+        .map(|(index, call)| (call, SymbolicExpr::symbol(format!("__mc_call{index}"))))
+        .collect();
+    let back: Vec<_> = names
+        .iter()
+        .map(|(call, name)| (name.clone(), call.clone()))
+        .collect();
+    if names.is_empty() {
+        return Ok(expr.clone());
+    }
+    let named = context.substitute(expr, &names, &NoCancel).map_err(text)?;
+    let simplified = context.simplify(&named, &NoCancel).map_err(text)?.expr;
+    if simplified.node_count() >= named.node_count() {
+        return Ok(expr.clone());
+    }
+    context
+        .substitute(&simplified, &back, &NoCancel)
+        .map_err(text)
+}
+
+/// Fourier transform or its inverse, by default between `t` and `ω`.
+fn fourier(
+    context: &SymbolicContext,
+    expr: &SymbolicExpr,
+    step: &Step<'_>,
+) -> Result<SymbolicExpr, String> {
+    let inverse = step.name == "invfourier";
+    let uses = |name: &str| expr.contains_symbol(&Symbol::new(name));
+    let (time, frequency) = (Symbol::new("t"), Symbol::new("ω"));
+    let latin = Symbol::new("w");
+    let mut names = step.arguments.iter();
+    let source = match names.next() {
+        Some(name) => variable(step.name, name)?,
+        None if !inverse => time.clone(),
+        None if uses("w") && !uses("ω") => latin.clone(),
+        None => frequency.clone(),
+    };
+    let target = match names.next() {
+        Some(name) => variable(step.name, name)?,
+        None if inverse => time,
+        None if source == frequency || uses("ω") => latin,
+        None => frequency,
+    };
+    if names.next().is_some() {
+        return Err(format!("{} accepts two variables", step.name));
+    }
+    let factor = |name: &str| -> Result<Option<SymbolicExpr>, String> {
+        match step.setting(name)? {
+            None => Ok(None),
+            Some(Expr::Vector(_) | Expr::Matrix { .. }) => {
+                Err(format!("{name} must be a single value"))
+            }
+            Some(value) => Lowering::new(context, &SymbolicSeeds::default())
+                .expression(value)
+                .map(Some),
+        }
+    };
+    let factors = FourierFactors {
+        normalization: factor("nfact")?,
+        oscillation: factor("ofact")?,
+    };
+    context
+        .fourier(expr, inverse, (&source, &target), &factors, &NoCancel)
+        .map_err(text)
 }
 
 /// Execute a keyword that maps directly to an engine command.
@@ -820,6 +1022,11 @@ fn solve(
     }
     let every_value = || Err("the equation holds for every value of the unknown".to_string());
     let none = || Err("no solution was found".to_string());
+    let assumed = !context.assumptions().is_empty();
+    let filtered = |values: Result<SymbolicValue, String>| match step.modifier("generated") {
+        Some(modifier) => restrict_generated(context, values?, &unknowns, modifier.setting),
+        None => values,
+    };
     match (items.as_slice(), unknowns.as_slice()) {
         (_, []) => Err("equation has no free solution variable".into()),
         ([item], [unknown]) => {
@@ -833,46 +1040,195 @@ fn solve(
                 SolveResult::Solutions {
                     residual: Some(_), ..
                 } => Err("only some of the solutions have a closed form".into()),
-                SolveResult::Solutions { roots, .. } if !roots.is_empty() => Ok(
-                    SymbolicValue::from_values(roots.into_iter().map(|root| root.value).collect()),
-                ),
+                SolveResult::Solutions { roots, .. } if !roots.is_empty() => {
+                    let roots = roots.into_iter().map(|root| root.value).collect();
+                    let roots = context
+                        .admissible_solutions(unknown, roots, &NoCancel)
+                        .map_err(text)?;
+                    if roots.is_empty() {
+                        return Err("no solution fits the assumptions".into());
+                    }
+                    filtered(Ok(SymbolicValue::from_values(roots)))
+                }
                 SolveResult::Solutions { .. } | SolveResult::NoSolution => none(),
                 SolveResult::Identity { .. } => every_value(),
             }
         }
         _ => {
             let equations: Vec<Equation> = items.iter().map(|item| item.equation()).collect();
-            let result = context
-                .solve_system(&equations, &unknowns, modifier, &NoCancel)
-                .map_err(text)?;
+            let result = solve_system(context, &equations, &unknowns, modifier)?;
             match result {
                 SolveSystemResult::Solutions { solutions, .. } if !solutions.is_empty() => {
-                    let mut rows: Vec<Vec<Item>> = solutions
-                        .into_iter()
-                        .map(|mut solution| {
-                            unknowns
-                                .iter()
-                                .map(|unknown| {
-                                    solution
-                                        .remove(unknown)
-                                        // An unknown left free stands for itself.
-                                        .unwrap_or_else(|| SymbolicExpr::Symbol(unknown.clone()))
-                                        .into()
-                                })
-                                .collect()
-                        })
-                        .collect();
-                    Ok(SymbolicValue(if rows.len() == 1 {
+                    let mut rows = Vec::with_capacity(solutions.len());
+                    for solution in solutions {
+                        let row = system_solution(context, solution, &unknowns, step.has("fully"))?;
+                        let pairs: Vec<_> = unknowns.iter().cloned().zip(row.clone()).collect();
+                        if !assumed || context.admits(&pairs, &NoCancel).map_err(text)? {
+                            rows.push(row.into_iter().map(Item::from).collect::<Vec<_>>());
+                        }
+                    }
+                    if rows.is_empty() {
+                        return Err("no solution fits the assumptions".into());
+                    }
+                    filtered(Ok(SymbolicValue(if rows.len() == 1 {
                         Shape::List(rows.remove(0))
                     } else {
                         Shape::Table(rows)
-                    }))
+                    })))
                 }
                 SolveSystemResult::Solutions { .. } | SolveSystemResult::NoSolution => none(),
                 SolveSystemResult::Identity { .. } => every_value(),
             }
         }
     }
+}
+
+/// Solve a system. When the equations leave unknowns open, the last ones that
+/// can be are free.
+fn solve_system(
+    context: &SymbolicContext,
+    equations: &[Equation],
+    unknowns: &[Symbol],
+    modifier: SolveModifier,
+) -> Result<SolveSystemResult, String> {
+    let failure = match context.solve_system(equations, unknowns, modifier, &NoCancel) {
+        Err(SymbolicError::Unsupported { reason, .. }) if reason.contains("underdetermined") => {
+            reason
+        }
+        other => return other.map_err(text),
+    };
+    let last = unknowns.len();
+    let singles = (0..last).rev().map(|at| at..at + 1);
+    let tails = (1..last.saturating_sub(1)).rev().map(|at| at..last);
+    for free in singles.chain(tails) {
+        let kept: Vec<_> = unknowns
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| !free.contains(at))
+            .map(|(_, unknown)| unknown.clone())
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        if let Ok(found @ SolveSystemResult::Solutions { .. }) =
+            context.solve_system(equations, &kept, modifier, &NoCancel)
+        {
+            return Ok(found);
+        }
+    }
+    Err(failure)
+}
+
+/// Values of all unknowns. An unknown that can have any value stands for
+/// itself, or for a generated variable such as `_z` in the full solution.
+fn system_solution(
+    context: &SymbolicContext,
+    mut solution: BTreeMap<Symbol, SymbolicExpr>,
+    unknowns: &[Symbol],
+    fully: bool,
+) -> Result<Vec<SymbolicExpr>, String> {
+    let generated = |unknown: &Symbol| SymbolicExpr::symbol(format!("_{unknown}"));
+    let free: Vec<_> = unknowns
+        .iter()
+        .filter(|unknown| fully && !solution.contains_key(unknown))
+        .map(|unknown| (SymbolicExpr::Symbol(unknown.clone()), generated(unknown)))
+        .collect();
+    unknowns
+        .iter()
+        .map(|unknown| {
+            let value = solution
+                .remove(unknown)
+                .unwrap_or_else(|| SymbolicExpr::Symbol(unknown.clone()));
+            if free.is_empty() {
+                return Ok(value);
+            }
+            context.substitute(&value, &free, &NoCancel).map_err(text)
+        })
+        .collect()
+}
+
+/// `generated = eval(6)` puts a value into the solutions; a comparison keeps
+/// the solutions that still fit the assumptions with it.
+fn restrict_generated(
+    context: &SymbolicContext,
+    solutions: SymbolicValue,
+    unknowns: &[Symbol],
+    setting: Option<(CompareOp, &Expr)>,
+) -> Result<SymbolicValue, String> {
+    let Some((op, value)) = setting else {
+        return Err("generated needs a condition: generated > 0".into());
+    };
+    let mut names = BTreeSet::new();
+    for item in solutions.items() {
+        names.extend(item.lhs.symbols());
+    }
+    names.retain(|name| name.as_str().starts_with('_'));
+    if names.is_empty() {
+        return Err("the solution has no generated variable".into());
+    }
+    let put = |value: &Expr| -> Result<Vec<(SymbolicExpr, SymbolicExpr)>, String> {
+        let value = Lowering::new(context, &SymbolicSeeds::default()).expression(value)?;
+        Ok(names
+            .iter()
+            .map(|name| (SymbolicExpr::Symbol(name.clone()), value.clone()))
+            .collect())
+    };
+    let substituted = |values: SymbolicValue, put: &[(SymbolicExpr, SymbolicExpr)]| {
+        values.try_map(|expr| context.substitute(&expr, put, &NoCancel).map_err(text))
+    };
+    let mut scoped = context.clone();
+    let mut checked = solutions.clone();
+    let mut result = solutions;
+    match (op, value) {
+        (CompareOp::Eq, Expr::Call { name, args }) if name == "eval" && args.len() == 1 => {
+            result = substituted(result, &put(&args[0])?)?;
+            checked = result.clone();
+        }
+        (CompareOp::Eq, Expr::Ident(domain))
+            if matches!(domain.as_str(), "real" | "complex" | "integer") =>
+        {
+            for name in &names {
+                scoped
+                    .assume_str(&format!("{name} = {domain}"))
+                    .map_err(text)?;
+            }
+        }
+        (CompareOp::Eq, value) => checked = substituted(checked, &put(value)?)?,
+        (op, value) => {
+            let value = expr_to_symbolic_text(value)?;
+            for name in &names {
+                scoped
+                    .assume_str(&format!("{name} {} {value}", comparison_text(op)))
+                    .map_err(text)?;
+            }
+        }
+    }
+    // One row holds a value for each unknown of a system.
+    let width = if unknowns.len() == 1 {
+        1
+    } else {
+        unknowns.len()
+    };
+    let checked: Vec<SymbolicExpr> = checked
+        .items()
+        .into_iter()
+        .map(|item| item.lhs.clone())
+        .collect();
+    let mut kept = Vec::new();
+    let values: Vec<Item> = result.items().into_iter().cloned().collect();
+    for (row, values) in checked.chunks(width).zip(values.chunks(width)) {
+        let pairs: Vec<_> = unknowns.iter().cloned().zip(row.iter().cloned()).collect();
+        if scoped.admits(&pairs, &NoCancel).map_err(text)? {
+            kept.push(values.to_vec());
+        }
+    }
+    Ok(SymbolicValue(match (kept.len(), width) {
+        (0, _) => Shape::Single(SymbolicExpr::symbol(UNDEFINED).into()),
+        (1, 1) => Shape::Single(kept.remove(0).remove(0)),
+        (1, _) => Shape::List(kept.remove(0)),
+        (_, 1) => Shape::List(kept.into_iter().flatten().collect()),
+        _ => Shape::Table(kept),
+    }))
 }
 
 fn first_symbol(expr: &SymbolicExpr) -> Option<Symbol> {
@@ -902,6 +1258,9 @@ struct Lowering<'a> {
     bound: Vec<String>,
     placeholders: usize,
     evaluated_operator: bool,
+    evaluated_integral: bool,
+    /// Integrals over a pole have their Cauchy principal value.
+    principal_value: bool,
 }
 
 impl<'a> Lowering<'a> {
@@ -913,6 +1272,8 @@ impl<'a> Lowering<'a> {
             bound: Vec::new(),
             placeholders: 0,
             evaluated_operator: false,
+            evaluated_integral: false,
+            principal_value: false,
         }
     }
 
@@ -1131,9 +1492,23 @@ impl<'a> Lowering<'a> {
                 let body = self.expression_over(var, body)?;
                 let lower = self.expression(lower)?;
                 let upper = self.expression(upper)?;
-                self.context
-                    .integrate(&body, &symbol(var), Some(&lower), Some(&upper), &NoCancel)
-                    .map_err(text)?
+                self.evaluated_integral = true;
+                let var = symbol(var);
+                let value = if self.principal_value {
+                    self.context
+                        .principal_value(&body, &var, (&lower, &upper), &NoCancel)
+                } else {
+                    self.context
+                        .integrate(&body, &var, Some(&lower), Some(&upper), &NoCancel)
+                };
+                match value {
+                    Err(SymbolicError::Unsupported { reason, .. })
+                        if reason == DIVERGENT_INTEGRAL =>
+                    {
+                        SymbolicExpr::symbol(UNDEFINED)
+                    }
+                    value => value.map_err(text)?,
+                }
             }
             Expr::Limit {
                 var,
@@ -1416,18 +1791,20 @@ pub fn expr_to_symbolic_text(expr: &Expr) -> Result<String, String> {
             "∞" => "infinity".into(),
             other => other.into(),
         }),
-        Expr::Neg(inner) => Ok(format!("-({})", expr_to_symbolic_text(inner)?)),
+        Expr::Neg(inner) => Ok(format!("(-({}))", expr_to_symbolic_text(inner)?)),
         Expr::Not(_) => Err("logical not is not supported in symbolic evaluation".into()),
         Expr::Call { name, args } => {
             let args = args
                 .iter()
                 .map(expr_to_symbolic_text)
                 .collect::<Result<Vec<_>, _>>()?;
-            let name = match meaning(name) {
-                "conjugate" => "conj",
-                name => name,
-            };
-            Ok(format!("{name}({})", args.join(", ")))
+            Ok(match (meaning(name), args.as_slice()) {
+                ("conjugate", _) => format!("conj({})", args.join(", ")),
+                // The engine takes the ordinate first.
+                ("atan2", [x, y]) => format!("atan2({y}, {x})"),
+                ("log", [x, base]) => format!("(log({x})/log({base}))"),
+                (name, _) => format!("{name}({})", args.join(", ")),
+            })
         }
         Expr::Binary { op, lhs, rhs } => {
             let symbol = match op {
@@ -1476,19 +1853,23 @@ fn expr_to_symbolic_argument(expr: &Expr) -> Result<String, String> {
     let Expr::Compare { op, lhs, rhs } = expr else {
         return expr_to_symbolic_text(expr);
     };
-    let symbol = match op {
+    Ok(format!(
+        "{} {} {}",
+        expr_to_symbolic_text(lhs)?,
+        comparison_text(*op),
+        expr_to_symbolic_text(rhs)?
+    ))
+}
+
+const fn comparison_text(op: CompareOp) -> &'static str {
+    match op {
         CompareOp::Eq => "=",
         CompareOp::Ne => "!=",
         CompareOp::Lt => "<",
         CompareOp::Le => "<=",
         CompareOp::Gt => ">",
         CompareOp::Ge => ">=",
-    };
-    Ok(format!(
-        "{} {symbol} {}",
-        expr_to_symbolic_text(lhs)?,
-        expr_to_symbolic_text(rhs)?
-    ))
+    }
 }
 
 /// Replace the engine names of `π` and `∞` by their symbols.

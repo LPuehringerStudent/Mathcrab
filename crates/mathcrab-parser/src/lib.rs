@@ -1271,6 +1271,24 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let name = self.expect_ident("symbolic keyword")?;
+            // `coeff = c` on a line of its own sets a modifier of the keyword
+            // before it.
+            if is_symbolic_setting(&name)
+                && matches!(self.peek(), Some(Tok::Op('=' | '<' | '>')))
+                && let Some(keyword) = keywords.last_mut()
+            {
+                self.i -= 1;
+                let mut settings = vec![self.parse_symbolic_arg()?];
+                while self.eat_op(',') {
+                    settings.push(self.parse_symbolic_arg()?);
+                }
+                let keyword: &mut SymbolicKeyword = keyword;
+                keyword.arguments.append(&mut settings);
+                if self.eat_tok(&Tok::SymbolicArrow) || self.eat_op(';') {
+                    continue;
+                }
+                break;
+            }
             let mut arguments = Vec::new();
             if self.eat_op('(') {
                 if !self.eat_op(')') {
@@ -1554,6 +1572,14 @@ fn try_function_header(
         }
     }
     Ok(Some((name.to_string(), params, close + 2)))
+}
+
+/// Modifiers of symbolic keywords that are set to a value.
+fn is_symbolic_setting(name: &str) -> bool {
+    matches!(
+        name,
+        "coeff" | "domain" | "func" | "generated" | "nfact" | "ofact" | "power"
+    )
 }
 
 fn is_symbolic_function_keyword(name: &str) -> bool {

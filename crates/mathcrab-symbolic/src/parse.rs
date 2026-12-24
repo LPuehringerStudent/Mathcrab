@@ -705,13 +705,16 @@ impl<'a> Parser<'a> {
                     self.advance();
                     let token = self.peek();
                     let TokenKind::Ident(modifier) = token.kind.clone() else {
-                        return self.error(&token, "expected combine modifier ln, exp or trig");
+                        return self.error(
+                            &token,
+                            "expected combine modifier atan, exp, ln, log, sincos or sinhcosh",
+                        );
                     };
                     self.advance();
                     CombineKind::from_name(&modifier).ok_or_else(|| {
                         SymbolicError::parse(
                             token.pos + 1,
-                            "expected combine modifier ln, exp or trig",
+                            "expected combine modifier atan, exp, ln, log, sincos or sinhcosh",
                         )
                     })?
                 } else {

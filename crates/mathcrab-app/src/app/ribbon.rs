@@ -823,11 +823,12 @@ fn symbolics_menu(ui: &mut egui::Ui, out: &mut RibbonOutput) {
         description: "Exact result instead of a decimal number",
         value: RibbonAction::InsertSymbolicEval,
     };
-    let sections = [
+    let mut sections = vec![
         ("Evaluation", vec![evaluation]),
         ("Keywords", entries(SYMBOLIC_KEYWORDS)),
-        ("Modifiers", entries(SYMBOLIC_MODIFIERS)),
+        ("With any keyword", entries(SYMBOLIC_MODIFIERS)),
     ];
+    sections.extend((SYMBOLIC_SETTINGS.iter()).map(|(title, items)| (*title, entries(items))));
     out.actions.extend(list_menu(ui, &sections));
 }
 

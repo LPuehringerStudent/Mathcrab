@@ -135,6 +135,21 @@ pub const SYMBOLIC_KEYWORDS: &[SymbolicPaletteItem] = &[
         modifier: false,
     },
     SymbolicPaletteItem {
+        name: "cauchy",
+        description: "Principal value of an integral over a pole",
+        modifier: false,
+    },
+    SymbolicPaletteItem {
+        name: "decomp",
+        description: "Name the repeated parts of a long result",
+        modifier: false,
+    },
+    SymbolicPaletteItem {
+        name: "using",
+        description: "Names for generated variables: _n = k",
+        modifier: false,
+    },
+    SymbolicPaletteItem {
         name: "invztrans",
         description: "Inverse Z-transform",
         modifier: false,
@@ -179,6 +194,229 @@ pub const SYMBOLIC_MODIFIERS: &[SymbolicPaletteItem] = &[
         modifier: true,
     },
 ];
+
+/// Words that belong to certain keywords, with the heading of each group.
+pub const SYMBOLIC_SETTINGS: &[(&str, &[SymbolicPaletteItem])] = &[
+    (
+        "With assume",
+        &[
+            SymbolicPaletteItem {
+                name: "even",
+                description: "Assume an even integer",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "integer",
+                description: "Assume an integer",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "odd",
+                description: "Assume an odd integer",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "RealRange",
+                description: "Assume a real number between two bounds",
+                modifier: true,
+            },
+        ],
+    ),
+    (
+        "With coeffs",
+        &[SymbolicPaletteItem {
+            name: "degree",
+            description: "Add the powers as a second column",
+            modifier: true,
+        }],
+    ),
+    (
+        "With combine or rewrite",
+        &[
+            SymbolicPaletteItem {
+                name: "atan",
+                description: "Combine or use arctangents",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "exp",
+                description: "Combine or use exponentials",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "ln",
+                description: "Combine or use natural logarithms",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "log",
+                description: "Combine or use logarithms to any base",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "sincos",
+                description: "Combine or use sine and cosine",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "sinhcosh",
+                description: "Combine or use hyperbolic sine and cosine",
+                modifier: true,
+            },
+        ],
+    ),
+    (
+        "With decomp",
+        &[
+            SymbolicPaletteItem {
+                name: "coeff",
+                description: "Name long coefficients",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "expr",
+                description: "Show the shortened expression only",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "func",
+                description: "Name function calls",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "parts",
+                description: "Show the named parts only",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "power",
+                description: "Name powers",
+                modifier: true,
+            },
+        ],
+    ),
+    (
+        "With fourier or invfourier",
+        &[
+            SymbolicPaletteItem {
+                name: "nfact",
+                description: "Factor in front of the integral",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "ofact",
+                description: "Factor in the exponent",
+                modifier: true,
+            },
+        ],
+    ),
+    (
+        "With rewrite",
+        &[
+            SymbolicPaletteItem {
+                name: "acos",
+                description: "Rewrite with arccosine",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "acot",
+                description: "Rewrite with arccotangent",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "arg",
+                description: "Rewrite with the argument of a complex number",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "asin",
+                description: "Rewrite with arcsine",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "atan2",
+                description: "Rewrite with the angle of a point",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "cos",
+                description: "Rewrite with cosine",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "cosh",
+                description: "Rewrite with hyperbolic cosine",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "cot",
+                description: "Rewrite with cotangent",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "coth",
+                description: "Rewrite with hyperbolic cotangent",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "fact",
+                description: "Rewrite with factorials",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "gamma",
+                description: "Rewrite with the gamma function",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "sign",
+                description: "Rewrite with the sign function",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "sin",
+                description: "Rewrite with sine",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "sinh",
+                description: "Rewrite with hyperbolic sine",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "tan",
+                description: "Rewrite with tangent",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "tanh",
+                description: "Rewrite with hyperbolic tangent",
+                modifier: true,
+            },
+            SymbolicPaletteItem {
+                name: "Φ",
+                description: "Rewrite with the Heaviside step function",
+                modifier: true,
+            },
+        ],
+    ),
+    (
+        "With solve",
+        &[SymbolicPaletteItem {
+            name: "generated",
+            description: "Value or range of the free variables",
+            modifier: true,
+        }],
+    ),
+];
+
+/// Whether `name` is written behind a keyword instead of on a line of its own.
+pub fn is_symbolic_modifier(name: &str) -> bool {
+    SYMBOLIC_MODIFIERS
+        .iter()
+        .chain(SYMBOLIC_SETTINGS.iter().flat_map(|(_, items)| *items))
+        .any(|item| item.name == name)
+}
 
 /// All keyword and modifier names accepted by the symbolic palette.
 pub fn all_symbolic_names() -> impl Iterator<Item = &'static str> {

@@ -2093,6 +2093,11 @@ fn factor_priority(factor: &SymbolicExpr) -> u8 {
     }
 }
 
+/// Reason given for an integral that has no value.
+pub const DIVERGENT_INTEGRAL: &str = "the integral has no value";
+
+pub(crate) use definite::principal_value;
+
 /// Integrate `expr` with respect to `variable`, optionally between bounds.
 pub(crate) fn integrate_expression(
     expr: &SymbolicExpr,

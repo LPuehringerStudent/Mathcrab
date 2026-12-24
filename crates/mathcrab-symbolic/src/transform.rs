@@ -7,8 +7,13 @@ use crate::exact::ExactRational;
 use crate::expr::{BuiltinFunction, Constant, Symbol, SymbolicExpr, SymbolicFunction};
 use crate::util;
 
+mod families;
+mod fourier;
 mod generalized;
 mod poles;
+
+pub use fourier::FourierFactors;
+pub(crate) use fourier::{mirrored, with_factors};
 
 /// Target family for `rewrite(expr, target)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -17,6 +22,36 @@ pub enum RewriteTarget {
     Exp,
     /// Rewrite inverse trigonometric and inverse hyperbolic functions in logarithms.
     Ln,
+    /// Rewrite logarithms to the base 10.
+    Log,
+    /// Rewrite in sines and cosines.
+    SinCos,
+    /// Rewrite in hyperbolic sines and cosines.
+    SinhCosh,
+    /// Rewrite trigonometric functions in terms of cotangent (half-angle).
+    Cot,
+    /// Rewrite hyperbolic functions in terms of coth (half-angle).
+    Coth,
+    /// Rewrite inverse trigonometric functions in terms of asin.
+    Asin,
+    /// Rewrite inverse trigonometric functions in terms of acos.
+    Acos,
+    /// Rewrite inverse trigonometric functions in terms of atan.
+    Atan,
+    /// Rewrite inverse trigonometric functions in terms of acot.
+    Acot,
+    /// Rewrite angles in terms of atan2.
+    Atan2,
+    /// Rewrite angles in terms of arg.
+    Arg,
+    /// Rewrite factorials and binomials in terms of the gamma function.
+    Gamma,
+    /// Rewrite gamma functions and binomials in terms of factorials.
+    Factorial,
+    /// Rewrite steps in terms of the sign function.
+    Sign,
+    /// Rewrite signs in terms of the Heaviside step.
+    Heaviside,
     /// Rewrite trigonometric functions in terms of sine.
     Sin,
     /// Rewrite trigonometric functions in terms of cosine.
@@ -41,6 +76,21 @@ impl RewriteTarget {
         match self {
             Self::Exp => "exp",
             Self::Ln => "ln",
+            Self::Log => "log",
+            Self::SinCos => "sincos",
+            Self::SinhCosh => "sinhcosh",
+            Self::Cot => "cot",
+            Self::Coth => "coth",
+            Self::Asin => "asin",
+            Self::Acos => "acos",
+            Self::Atan => "atan",
+            Self::Acot => "acot",
+            Self::Atan2 => "atan2",
+            Self::Arg => "arg",
+            Self::Gamma => "gamma",
+            Self::Factorial => "fact",
+            Self::Sign => "sign",
+            Self::Heaviside => "Φ",
             Self::Sin => "sin",
             Self::Cos => "cos",
             Self::Tan => "tan",
@@ -55,8 +105,23 @@ impl RewriteTarget {
     /// Parse a rewrite target name.
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
-            "exp" => Self::Exp,
-            "ln" | "log" => Self::Ln,
+            "exp" | "e" => Self::Exp,
+            "ln" => Self::Ln,
+            "log" => Self::Log,
+            "sincos" => Self::SinCos,
+            "sinhcosh" => Self::SinhCosh,
+            "cot" => Self::Cot,
+            "coth" => Self::Coth,
+            "asin" => Self::Asin,
+            "acos" => Self::Acos,
+            "atan" => Self::Atan,
+            "acot" => Self::Acot,
+            "atan2" => Self::Atan2,
+            "arg" => Self::Arg,
+            "gamma" | "Γ" => Self::Gamma,
+            "fact" => Self::Factorial,
+            "sign" | "signum" => Self::Sign,
+            "Φ" | "Heaviside" => Self::Heaviside,
             "sin" => Self::Sin,
             "cos" => Self::Cos,
             "tan" => Self::Tan,
@@ -200,6 +265,14 @@ impl<'a> RewriteCtx<'a> {
                 }
                 self.norm(&SymbolicExpr::Mul(next))?
             }
+            // `e^x` as written by hand is the same function as `exp(x)`.
+            SymbolicExpr::Pow { base, exponent }
+                if **base == SymbolicExpr::Constant(Constant::E) =>
+            {
+                let exponent = self.rewrite(exponent, depth + 1)?;
+                let exp = SymbolicFunction::Builtin(BuiltinFunction::Exp);
+                self.rewrite_call(&exp, &[exponent])?
+            }
             SymbolicExpr::Pow { base, exponent } => {
                 if let Some(result) = self.even_power_rule(base, exponent)? {
                     return self.rewrite(&result, depth + 1);
@@ -288,6 +361,11 @@ impl<'a> RewriteCtx<'a> {
         function: &SymbolicFunction,
         args: &[SymbolicExpr],
     ) -> Result<SymbolicExpr, SymbolicError> {
+        if let Some(source) = families::formula(self.target, function, args) {
+            let names = ["x", "y"];
+            let bindings: Vec<_> = names.into_iter().zip(args).collect();
+            return util::formula(source, &bindings, self.budget, self.cancel);
+        }
         if let SymbolicFunction::Builtin(builtin) = function
             && args.len() == 1
         {
@@ -891,7 +969,7 @@ impl<'a> RewriteCtx<'a> {
                 }
                 Ok(None)
             }
-            RewriteTarget::Polar => Ok(None),
+            _ => Ok(None),
         }
     }
 }
