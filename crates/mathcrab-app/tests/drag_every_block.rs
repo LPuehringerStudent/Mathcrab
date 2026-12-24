@@ -292,8 +292,12 @@ fn a_solve_block_has_room_for_its_result() {
     let RegionDisplayKind::Math { layout, .. } = &solver.kind else {
         panic!("{:?}", solver.kind);
     };
+    let mathcrab_render::LayoutBox::Row(row) = &layout.body else {
+        panic!("the result follows the solver: {:?}", layout.body);
+    };
+    assert_eq!(row.children.len(), 3, "solver, equals sign and result");
     assert!(
-        solver.bounds.width > layout.body.width().0 + 20.0,
+        solver.bounds.width >= layout.body.width().0,
         "{:?}",
         solver.bounds
     );

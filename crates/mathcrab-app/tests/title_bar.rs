@@ -16,3 +16,31 @@ fn the_title_bar_feature_reaches_the_window() {
     assert_eq!(winit.len(), 1, "one winit for eframe and the title bar");
     assert!(winit[0].contains("\"sctk-adwaita\""), "{}", winit[0]);
 }
+
+#[test]
+fn an_open_file_is_shown_instead_of_opened_twice() {
+    let dir = std::env::temp_dir().join(format!("mathcrab-open-twice-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = ["a.mcrab", "b.mcrab"].map(|name| {
+        let path = dir.join(name);
+        let worksheet = mathcrab_document::Worksheet::new(name);
+        let text = mathcrab_document::to_mcrab_string(&worksheet).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    });
+    let mut app = mathcrab_app::app::MathcrabApp::with_preferences_path(
+        mathcrab_app::startup::StartupOptions::default(),
+        None,
+    );
+    assert!(paths.iter().all(|path| app.open_path(path)));
+    assert_eq!((app.tab_count(), app.active_tab_index()), (2, 1));
+    assert!(app.open_path(dir.join(".").join("a.mcrab")));
+    assert_eq!((app.tab_count(), app.active_tab_index()), (2, 0));
+    assert!(!app.open_path(dir.join("c.mcrab")));
+    let error = app.status_error().unwrap();
+    assert!(
+        error.ends_with("c.mcrab: the file was not found"),
+        "{error}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

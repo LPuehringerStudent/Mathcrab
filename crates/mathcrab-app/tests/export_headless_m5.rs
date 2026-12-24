@@ -104,10 +104,10 @@ fn toolbar_export_pdf_action_writes_file_and_shows_status_headless() {
         .state()
         .status_notice()
         .expect("export success notice");
-    assert!(notice.contains("Exported 2 page(s)"), "notice: {notice}");
+    assert!(notice.contains("Exported 2 pages"), "notice: {notice}");
     assert!(notice.contains("exported.pdf"), "notice: {notice}");
     // Status bar exposes the notice to AccessKit and the document stays clean.
-    let status = harness.get_by_label_contains("Exported 2 page(s)");
+    let status = harness.get_by_label_contains("Exported 2 pages");
     assert!(
         status
             .accesskit_node()
@@ -152,7 +152,7 @@ fn export_shortcut_and_current_page_selection_work_headless() {
         harness
             .state()
             .status_notice()
-            .is_some_and(|notice| notice.contains("Exported 2 page(s)"))
+            .is_some_and(|notice| notice.contains("Exported 2 pages"))
     );
 
     // Switching to page 2 and exporting the current page produces a 1-page PDF.
@@ -174,7 +174,7 @@ fn export_shortcut_and_current_page_selection_work_headless() {
         harness
             .state()
             .status_notice()
-            .is_some_and(|notice| notice.contains("Exported 1 page(s)"))
+            .is_some_and(|notice| notice.contains("Exported 1 page"))
     );
     // Direct headless command API agrees with the UI path.
     let direct_output = dir.join("direct-current.pdf");

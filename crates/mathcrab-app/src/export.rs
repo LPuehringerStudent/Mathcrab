@@ -77,6 +77,7 @@ pub fn export_worksheet_rtf(worksheet: &Worksheet) -> String {
     worksheet_to_rtf(worksheet)
 }
 
+use crate::document_colors::{DocColor, DocumentColors};
 use crate::document_io::write_bytes_atomic;
 use crate::page_setup::{Margins, PageSetup};
 use crate::pdf_fonts::PdfFonts;
@@ -88,6 +89,7 @@ use crate::domain::{
     TEXT_LINE_HEIGHT, math_lines_for,
 };
 use crate::formatting::{embedded_result_layout, formatted_result_layout, layout_equals_result};
+use crate::icons::{GRID, Icon, STROKE, Shape};
 use crate::math_look::MathLook;
 use crate::page_presentation::HeaderFooterCellContent;
 use crate::render_bridge::{DrawOp, Point, Rect, layout_to_draw_ops, math_layout_to_draw_ops};
@@ -474,17 +476,32 @@ pub fn selected_page_count(
     selected_page_indices(total_pages, selection).map(|pages| pages.len())
 }
 
-fn black_fill() -> Fill {
+/// The shared document colours; exports never follow the application theme.
+const COLORS: DocumentColors = DocumentColors::EXPORT;
+
+/// Opacity of muted runs, matching Prime's 0.6-opacity matrix headings.
+pub(crate) const MUTED_OPACITY: f32 = 0.6;
+
+fn pdf_color(color: DocColor) -> rgb::Color {
+    rgb::Color::new(color.r, color.g, color.b)
+}
+
+fn color_opacity(color: DocColor) -> NormalizedF32 {
+    NormalizedF32::new(color.opacity()).unwrap_or(NormalizedF32::ONE)
+}
+
+fn color_fill(color: DocColor) -> Fill {
     Fill {
-        paint: rgb::Color::new(0, 0, 0).into(),
-        opacity: NormalizedF32::ONE,
+        paint: pdf_color(color).into(),
+        opacity: color_opacity(color),
         rule: FillRule::NonZero,
     }
 }
 
-fn black_stroke(width: f32) -> Stroke {
+fn color_stroke(color: DocColor, width: f32) -> Stroke {
     Stroke {
-        paint: rgb::Color::new(0, 0, 0).into(),
+        paint: pdf_color(color).into(),
+        opacity: color_opacity(color),
         // Match the screen painter's minimum visible stroke width at 100%.
         width: finite_or_zero(width).max(0.5),
         line_cap: LineCap::Butt,
@@ -500,7 +517,7 @@ fn page_selected(selection: PageSelection, page: usize, total_pages: usize) -> b
     }
 }
 
-fn draw_colored_rect(surface: &mut Surface<'_>, rect: Rect, color: rgb::Color, opacity: f32) {
+fn fill_rect(surface: &mut Surface<'_>, rect: Rect, color: DocColor) {
     let x = finite_or_zero(rect.x);
     let y = finite_or_zero(rect.y);
     let width = finite_or_zero(rect.width);
@@ -515,52 +532,25 @@ fn draw_colored_rect(surface: &mut Surface<'_>, rect: Rect, color: rgb::Color, o
     builder.line_to(x, y + height);
     builder.close();
     if let Some(path) = builder.finish() {
-        surface.set_fill(Some(Fill {
-            paint: color.into(),
-            opacity: NormalizedF32::new(opacity.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE),
-            rule: FillRule::NonZero,
-        }));
+        surface.set_fill(Some(color_fill(color)));
         surface.set_stroke(None);
         surface.draw_path(&path);
     }
 }
 
-fn draw_colored_line(
-    surface: &mut Surface<'_>,
-    from: Point,
-    to: Point,
-    width: f32,
-    color: rgb::Color,
-) {
-    if (to.x - from.x).abs() <= 0.0 && (to.y - from.y).abs() <= 0.0 {
+fn draw_line(surface: &mut Surface<'_>, from: Point, to: Point, width: f32, color: DocColor) {
+    if from == to {
         return;
     }
-    let mut builder = PathBuilder::new();
-    builder.move_to(finite_or_zero(from.x), finite_or_zero(from.y));
-    builder.line_to(finite_or_zero(to.x), finite_or_zero(to.y));
-    if let Some(path) = builder.finish() {
-        surface.set_fill(None);
-        surface.set_stroke(Some(Stroke {
-            paint: color.into(),
-            width: finite_or_zero(width).max(0.5),
-            line_cap: LineCap::Butt,
-            line_join: LineJoin::Miter,
-            ..Stroke::default()
-        }));
-        surface.draw_path(&path);
-    }
+    draw_polyline(surface, &[from, to], false, width, color);
 }
 
-fn draw_polyline(surface: &mut Surface<'_>, points: &[Point], closed: bool, width: f32) {
-    draw_colored_polyline(surface, points, closed, width, rgb::Color::new(0, 0, 0));
-}
-
-fn draw_colored_polyline(
+fn draw_polyline(
     surface: &mut Surface<'_>,
     points: &[Point],
     closed: bool,
     width: f32,
-    color: rgb::Color,
+    color: DocColor,
 ) {
     if points.len() < 2 {
         return;
@@ -580,10 +570,7 @@ fn draw_colored_polyline(
     }
     if let Some(path) = builder.finish() {
         surface.set_fill(None);
-        surface.set_stroke(Some(Stroke {
-            paint: color.into(),
-            ..black_stroke(width)
-        }));
+        surface.set_stroke(Some(color_stroke(color, width)));
         surface.draw_path(&path);
     }
 }
@@ -599,8 +586,7 @@ struct TextRunSpec<'a> {
     rotation_deg: f32,
     /// Select the serif math face family instead of the sans text family.
     math: bool,
-    /// Optional fill color override (defaults to black).
-    color: Option<rgb::Color>,
+    color: DocColor,
 }
 
 fn draw_text_run(
@@ -618,19 +604,12 @@ fn draw_text_run(
     if font_size <= 0.0 {
         return Ok(());
     }
-    let fill = if run.muted {
-        // 60% black over white matches Prime's 0.6-opacity matrix headings.
-        gray_fill(102)
-    } else if let Some(color) = run.color {
-        Fill {
-            paint: color.into(),
-            opacity: NormalizedF32::ONE,
-            rule: FillRule::NonZero,
-        }
+    let color = if run.muted {
+        run.color.faded(MUTED_OPACITY)
     } else {
-        black_fill()
+        run.color
     };
-    surface.set_fill(Some(fill));
+    surface.set_fill(Some(color_fill(color)));
     surface.set_stroke(None);
     let face = if run.math {
         fonts.math(run.italic, run.bold)
@@ -701,10 +680,10 @@ fn draw_math_op(
     fonts: &PdfFonts,
     op: &DrawOp,
     look: Option<&MathLook>,
-    ink: Option<rgb::Color>,
+    ink: Option<DocColor>,
     budget: &mut ExportBudget,
 ) -> Result<(), ExportError> {
-    let line_ink = ink.unwrap_or(rgb::Color::new(0, 0, 0));
+    let line_ink = ink.unwrap_or(COLORS.ink);
     match op {
         DrawOp::TextRun {
             origin,
@@ -718,18 +697,16 @@ fn draw_math_op(
             rotation_deg,
             ..
         } => {
-            let color = if ink.is_some() {
-                ink
-            } else if *muted {
-                None
+            let color = if ink.is_some() || *muted {
+                line_ink
             } else if *label == Some(NameLabel::Constant) {
-                Some(rgb::Color::new(0x55, 0x6b, 0x2f))
+                COLORS.constant
             } else if *italic && *bold {
-                Some(rgb::Color::new(0x00, 0x00, 0x8b))
+                COLORS.unit
             } else if matches!(text.as_str(), "π" | "∞" | "τ") {
-                Some(rgb::Color::new(0x55, 0x6b, 0x2f))
+                COLORS.constant
             } else {
-                None
+                COLORS.ink
             };
             let own = TextStyle {
                 italic: *italic,
@@ -751,8 +728,11 @@ fn draw_math_op(
                         font_size: *font_size,
                         bold: style.bold,
                         italic: style.italic,
-                        color: color.unwrap_or(line_ink),
-                        opacity: if *muted { 0.6 } else { 1.0 },
+                        color: if *muted {
+                            color.faded(MUTED_OPACITY)
+                        } else {
+                            color
+                        },
                     },
                     budget,
                 );
@@ -777,12 +757,12 @@ fn draw_math_op(
         }
         DrawOp::Rule { rect } => {
             budget.record_op()?;
-            draw_colored_rect(surface, *rect, line_ink, 1.0);
+            fill_rect(surface, *rect, line_ink);
             Ok(())
         }
         DrawOp::Line { from, to, width } => {
             budget.record_op()?;
-            draw_colored_polyline(surface, &[*from, *to], false, *width, line_ink);
+            draw_polyline(surface, &[*from, *to], false, *width, line_ink);
             Ok(())
         }
         DrawOp::Polyline {
@@ -791,7 +771,7 @@ fn draw_math_op(
             width,
         } => {
             budget.record_op()?;
-            draw_colored_polyline(surface, points, *closed, *width, line_ink);
+            draw_polyline(surface, points, *closed, *width, line_ink);
             Ok(())
         }
     }
@@ -807,16 +787,10 @@ struct ExportLink {
     alt: String,
 }
 
-fn pdf_color_from_style(
-    style: &mathcrab_document::TextRunStyle,
-    default: rgb::Color,
-) -> (rgb::Color, f32) {
-    if let Some(value) = style.color.as_deref()
-        && let Some([r, g, b, a]) = parse_html_color(value)
-    {
-        return (rgb::Color::new(r, g, b), f32::from(a) / 255.0);
-    }
-    (default, 1.0)
+/// Colour of a text run: its own, or `otherwise`.
+fn text_run_color(style: &mathcrab_document::TextRunStyle, otherwise: DocColor) -> DocColor {
+    let own = style.color.as_deref().and_then(parse_html_color);
+    own.map_or(otherwise, |[r, g, b, a]| DocColor::rgba(r, g, b, a))
 }
 
 struct RichTextViewport<'a> {
@@ -841,18 +815,16 @@ fn draw_rich_text_region(
         && a > 0
     {
         budget.record_op()?;
-        let fill = rgb::Color::new(r, g, b);
-        draw_colored_rect(surface, viewport.block, fill, f32::from(a) / 255.0);
+        fill_rect(surface, viewport.block, DocColor::rgba(r, g, b, a));
     }
-    let black = rgb::Color::new(0, 0, 0);
-    let automatic = |background: Option<&str>, otherwise: rgb::Color| {
+    let automatic = |background: Option<&str>, otherwise: DocColor| {
         background
             .and_then(readable_ink)
-            .map_or(otherwise, |[r, g, b]| rgb::Color::new(r, g, b))
+            .map_or(otherwise, DocColor::from)
     };
-    let block_ink = automatic(background, black);
+    let block_ink = automatic(background, COLORS.ink);
     // Math keeps its own colors unless they would vanish on a dark block.
-    let math_ink = (block_ink != black).then_some(block_ink);
+    let math_ink = (block_ink != COLORS.ink).then_some(block_ink);
     let mut embedded_results = std::collections::BTreeMap::new();
     for (id, outcome) in viewport.outcomes {
         if let Some(outcome) = outcome {
@@ -871,11 +843,10 @@ fn draw_rich_text_region(
         },
     );
     // On a dark block only the underline marks a link.
-    let link_color = math_ink.unwrap_or(rgb::Color::new(0x05, 0x63, 0xC1));
+    let link_color = math_ink.unwrap_or(COLORS.link);
     for line in &layout.lines {
         let baseline = content_origin.y + line.baseline;
         if let Some(marker) = &line.marker {
-            let marker_color = block_ink;
             draw_styled_pdf_text(
                 surface,
                 fonts,
@@ -887,8 +858,7 @@ fn draw_rich_text_region(
                     font_size: TEXT_FONT_SIZE,
                     bold: true,
                     italic: false,
-                    color: marker_color,
-                    opacity: 1.0,
+                    color: block_ink,
                 },
                 budget,
             )?;
@@ -914,7 +884,7 @@ fn draw_rich_text_region(
                         && a > 0
                     {
                         budget.record_op()?;
-                        draw_colored_rect(
+                        fill_rect(
                             surface,
                             Rect::new(
                                 x,
@@ -922,11 +892,10 @@ fn draw_rich_text_region(
                                 visual_width,
                                 segment.font_size * 1.25,
                             ),
-                            rgb::Color::new(r, g, b),
-                            f32::from(a) / 255.0,
+                            DocColor::rgba(r, g, b, a),
                         );
                     }
-                    let (color, mut opacity) = pdf_color_from_style(
+                    let color = text_run_color(
                         style,
                         if url.is_some() {
                             link_color
@@ -934,9 +903,6 @@ fn draw_rich_text_region(
                             automatic(style.highlight.as_deref(), block_ink)
                         },
                     );
-                    if url.is_some() && style.color.is_none() {
-                        opacity = 1.0;
-                    }
                     for (chunk_dx, chunk) in segment.justified_chunks() {
                         draw_styled_pdf_text(
                             surface,
@@ -950,19 +916,13 @@ fn draw_rich_text_region(
                                 bold: style.bold,
                                 italic: style.italic,
                                 color,
-                                opacity,
                             },
                             budget,
                         )?;
                     }
-                    let decoration_color = if url.is_some() && style.color.is_none() {
-                        link_color
-                    } else {
-                        color
-                    };
                     if style.underline || url.is_some() {
                         budget.record_op()?;
-                        draw_colored_line(
+                        draw_line(
                             surface,
                             Point {
                                 x,
@@ -973,12 +933,12 @@ fn draw_rich_text_region(
                                 y: segment_baseline + segment.font_size * 0.13,
                             },
                             (segment.font_size * 0.06).max(0.6),
-                            decoration_color,
+                            color,
                         );
                     }
                     if style.strikethrough {
                         budget.record_op()?;
-                        draw_colored_line(
+                        draw_line(
                             surface,
                             Point {
                                 x,
@@ -989,7 +949,7 @@ fn draw_rich_text_region(
                                 y: segment_baseline - segment.font_size * 0.28,
                             },
                             (segment.font_size * 0.06).max(0.6),
-                            decoration_color,
+                            color,
                         );
                     }
                     if let Some(url) = url {
@@ -1042,7 +1002,7 @@ fn draw_rich_text_region(
                                     muted: false,
                                     rotation_deg: 0.0,
                                     math: false,
-                                    color: Some(rgb::Color::new(0xB4, 0x1E, 0x1E)),
+                                    color: COLORS.error,
                                 },
                                 budget,
                             )?;
@@ -1074,8 +1034,7 @@ struct StyledTextSpec<'a> {
     font_size: f32,
     bold: bool,
     italic: bool,
-    color: rgb::Color,
-    opacity: f32,
+    color: DocColor,
 }
 
 fn draw_styled_pdf_text(
@@ -1093,14 +1052,11 @@ fn draw_styled_pdf_text(
     if font_size <= 0.0 {
         return Ok(());
     }
-    surface.set_fill(Some(Fill {
-        paint: spec.color.into(),
-        opacity: NormalizedF32::new(spec.opacity.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE),
-        rule: FillRule::NonZero,
-    }));
+    surface.set_fill(Some(color_fill(spec.color)));
     let face = fonts.text_face(spec.family, spec.bold, spec.italic);
     surface.set_stroke(face.resolved.synthetic_bold.then(|| Stroke {
-        paint: spec.color.into(),
+        paint: pdf_color(spec.color).into(),
+        opacity: color_opacity(spec.color),
         width: font_size * SYNTHETIC_BOLD_EM,
         ..Stroke::default()
     }));
@@ -1546,12 +1502,7 @@ fn draw_region(
                 && a > 0
             {
                 budget.record_op()?;
-                draw_colored_rect(
-                    surface,
-                    block,
-                    rgb::Color::new(r, g, b),
-                    f32::from(a) / 255.0,
-                );
+                fill_rect(surface, block, DocColor::rgba(r, g, b, a));
             }
             let style = look.layout_style();
             let shaper = look.shaper(&MathFontShaper);
@@ -1564,10 +1515,10 @@ fn draw_region(
                         .and_then(readable_ink)
                         .filter(|ink| *ink != [0; 3])
                 })
-                .map(|[r, g, b]| rgb::Color::new(r, g, b));
+                .map(DocColor::from);
             if let Some(line) = look.underline(block) {
                 budget.record_op()?;
-                draw_colored_rect(surface, line, ink.unwrap_or(rgb::Color::new(0, 0, 0)), 1.0);
+                fill_rect(surface, line, ink.unwrap_or(COLORS.ink));
             }
             let ops = math_layout_to_draw_ops(layout, &style, content_origin);
             for op in &ops {
@@ -1595,29 +1546,24 @@ fn draw_region(
                             draw_math_op(surface, fonts, &op, Some(look), ink, budget)?;
                         }
                     } else {
-                        let display_text = outcome.sheet_text();
-                        let error_color = if outcome.is_error() || outcome.stale_was_error() {
-                            Some(rgb::Color::new(0xB4, 0x1E, 0x1E))
-                        } else {
-                            None
+                        // The frame of the canvas. The message is only there
+                        // for the block in use: it would cover the next one.
+                        let content = DisplaySize {
+                            width: layout.content_width(&style),
+                            height: layout.content_height().max(look.font_size()),
                         };
-                        draw_text_run(
+                        budget.record_op()?;
+                        draw_frame(
                             surface,
-                            fonts,
-                            TextRunSpec {
-                                x: content_origin.x + origin.x,
-                                baseline: content_origin.y + baseline,
-                                text: &display_text,
-                                font_size: lines.result_font_size,
-                                italic: false,
-                                bold: false,
-                                muted: false,
-                                rotation_deg: 0.0,
-                                math: false,
-                                color: error_color,
-                            },
-                            budget,
-                        )?;
+                            Rect::new(
+                                block.x,
+                                block.y,
+                                (content.width + 2.0 * REGION_PADDING).max(24.0),
+                                content.height + 2.0 * REGION_PADDING,
+                            ),
+                            2.0,
+                            (COLORS.error, 1.2),
+                        );
                     }
                 }
             }
@@ -1650,7 +1596,7 @@ fn draw_region(
                         muted: false,
                         rotation_deg: 0.0,
                         math: false,
-                        color: None,
+                        color: COLORS.ink,
                     },
                     budget,
                 )?;
@@ -1700,7 +1646,7 @@ fn draw_region(
                         muted: false,
                         rotation_deg: 0.0,
                         math: false,
-                        color: None,
+                        color: COLORS.error,
                     },
                     budget,
                 )?;
@@ -1980,44 +1926,7 @@ fn add_links(
     }
 }
 
-fn gray_fill(value: u8) -> Fill {
-    Fill {
-        paint: rgb::Color::new(value, value, value).into(),
-        opacity: NormalizedF32::ONE,
-        rule: FillRule::NonZero,
-    }
-}
-
-fn fill_rect_with(surface: &mut Surface<'_>, rect: Rect, value: u8) {
-    fill_rect_color(surface, rect, rgb::Color::new(value, value, value));
-}
-
-fn fill_rect_color(surface: &mut Surface<'_>, rect: Rect, color: rgb::Color) {
-    let width = finite_or_zero(rect.width);
-    let height = finite_or_zero(rect.height);
-    if width <= 0.0 || height <= 0.0 {
-        return;
-    }
-    let x = finite_or_zero(rect.x);
-    let y = finite_or_zero(rect.y);
-    let mut builder = PathBuilder::new();
-    builder.move_to(x, y);
-    builder.line_to(x + width, y);
-    builder.line_to(x + width, y + height);
-    builder.line_to(x, y + height);
-    builder.close();
-    if let Some(path) = builder.finish() {
-        surface.set_fill(Some(Fill {
-            paint: color.into(),
-            opacity: NormalizedF32::ONE,
-            rule: FillRule::NonZero,
-        }));
-        surface.set_stroke(None);
-        surface.draw_path(&path);
-    }
-}
-
-fn stroke_rect_with(surface: &mut Surface<'_>, rect: Rect, width: f32) {
+fn stroke_rect(surface: &mut Surface<'_>, rect: Rect, width: f32, color: DocColor) {
     let width_pts = finite_or_zero(rect.width);
     let height_pts = finite_or_zero(rect.height);
     if width_pts <= 0.0 || height_pts <= 0.0 {
@@ -2044,6 +1953,7 @@ fn stroke_rect_with(surface: &mut Surface<'_>, rect: Rect, width: f32) {
         ],
         true,
         width,
+        color,
     );
 }
 
@@ -2057,6 +1967,7 @@ fn draw_text_line(
     text: &str,
     font_size: f32,
     bold: bool,
+    color: DocColor,
 ) -> Result<(), ExportError> {
     draw_text_run(
         surface,
@@ -2071,7 +1982,7 @@ fn draw_text_line(
             muted: false,
             rotation_deg: 0.0,
             math: false,
-            color: None,
+            color,
         },
         budget,
     )
@@ -2111,6 +2022,93 @@ fn draw_pdf_image(
     true
 }
 
+/// Fill `rect` with round corners. The border lies inside, as on the canvas.
+fn draw_box(
+    surface: &mut Surface<'_>,
+    rect: Rect,
+    radius: f32,
+    fill: DocColor,
+    border: Option<(DocColor, f32)>,
+) {
+    let inset = border.map_or(0.0, |(_, width)| width / 2.0);
+    let inner = Rect::new(
+        rect.x + inset,
+        rect.y + inset,
+        (rect.width - 2.0 * inset).max(0.1),
+        (rect.height - 2.0 * inset).max(0.1),
+    );
+    if let Some(path) = rounded_rect(inner, (radius - inset).max(0.0)) {
+        surface.set_fill(Some(color_fill(fill)));
+        surface.set_stroke(border.map(|(color, width)| color_stroke(color, width)));
+        surface.draw_path(&path);
+    }
+}
+
+/// Stroke the outline of `rect` with round corners, inside of it.
+fn draw_frame(surface: &mut Surface<'_>, rect: Rect, radius: f32, (ink, width): (DocColor, f32)) {
+    let inset = width / 2.0;
+    let inner = Rect::new(
+        rect.x + inset,
+        rect.y + inset,
+        (rect.width - width).max(0.1),
+        (rect.height - width).max(0.1),
+    );
+    if let Some(path) = rounded_rect(inner, (radius - inset).max(0.0)) {
+        surface.set_fill(None);
+        surface.set_stroke(Some(color_stroke(ink, width)));
+        surface.draw_path(&path);
+    }
+}
+
+/// Draw an icon of the application around `center`.
+fn draw_icon(
+    surface: &mut Surface<'_>,
+    icon: Icon,
+    center: Point,
+    ink: DocColor,
+    accent: DocColor,
+) {
+    let at = |(x, y): (f32, f32)| Point {
+        x: center.x + x - GRID / 2.0,
+        y: center.y + y - GRID / 2.0,
+    };
+    for mark in icon.marks() {
+        let color = if mark.accent { accent } else { ink };
+        let points: Vec<Point> = mark.shape.outline().into_iter().map(at).collect();
+        let (closed, filled) = match mark.shape {
+            Shape::Line(_) | Shape::Arc(..) => (false, false),
+            Shape::Loop(_) | Shape::Circle(..) | Shape::Rect(..) => (true, false),
+            Shape::Fill(_) | Shape::Dot(..) => (true, true),
+        };
+        if filled {
+            draw_polygon(surface, &points, color);
+        } else {
+            draw_polyline(surface, &points, closed, STROKE, color);
+        }
+    }
+}
+
+/// Fill the polygon with these corners.
+fn draw_polygon(surface: &mut Surface<'_>, points: &[Point], color: DocColor) {
+    let mut path = PathBuilder::new();
+    for (index, point) in points.iter().enumerate() {
+        if index == 0 {
+            path.move_to(point.x, point.y);
+        } else {
+            path.line_to(point.x, point.y);
+        }
+    }
+    path.close();
+    if let Some(path) = path.finish() {
+        surface.set_fill(Some(color_fill(color)));
+        surface.set_stroke(None);
+        surface.draw_path(&path);
+    }
+}
+
+/// Side of the expand/collapse box in an area header, as on the canvas.
+const AREA_TOGGLE_SIZE_PT: f32 = 12.0;
+
 fn draw_document_region(
     surface: &mut Surface<'_>,
     fonts: &PdfFonts,
@@ -2123,6 +2121,8 @@ fn draw_document_region(
     let y = finite_or_zero(region.pos.y) + content_offset.y;
     let width = finite_or_zero(region.bounds.width).max(0.1);
     let height = finite_or_zero(region.bounds.height).max(0.1);
+    // Disabled blocks are dimmed only on the canvas, as an editing aid.
+    let colors = COLORS.block(&region.kind, false);
     match &region.kind {
         DocumentRegionKind::Area {
             collapsed,
@@ -2133,39 +2133,56 @@ fn draw_document_region(
         } => {
             // Header band background and border.
             let header_height = (crate::document_regions::AREA_HEADER_HEIGHT_PT).min(height);
-            fill_rect_with(surface, Rect::new(x, y, width, header_height), 238);
+            fill_rect(
+                surface,
+                Rect::new(x, y, width, header_height),
+                colors.header_fill,
+            );
             if *show_border {
-                stroke_rect_with(surface, Rect::new(x, y, width, height), 0.8);
+                stroke_rect(surface, Rect::new(x, y, width, height), 1.0, colors.border);
             }
-            // Chevron (expanded = down triangle, collapsed = right triangle).
-            let cx = x + 10.0;
-            let cy = y + header_height * 0.5;
-            let chevron = if *collapsed {
-                vec![
-                    Point {
-                        x: cx - 3.0,
-                        y: cy - 4.5,
-                    },
-                    Point { x: cx + 4.0, y: cy },
-                    Point {
-                        x: cx - 3.0,
-                        y: cy + 4.5,
-                    },
-                ]
-            } else {
-                vec![
-                    Point {
-                        x: cx - 4.5,
-                        y: cy - 3.0,
-                    },
-                    Point {
-                        x: cx + 4.5,
-                        y: cy - 3.0,
-                    },
-                    Point { x: cx, y: cy + 4.0 },
-                ]
+            // Expand/collapse box: minus when expanded, plus when collapsed.
+            let toggle = Rect::new(
+                x + 4.0,
+                y + (header_height - AREA_TOGGLE_SIZE_PT) * 0.5,
+                AREA_TOGGLE_SIZE_PT,
+                AREA_TOGGLE_SIZE_PT,
+            );
+            fill_rect(surface, toggle, colors.fill);
+            stroke_rect(surface, toggle, 1.0, colors.border);
+            let arm = AREA_TOGGLE_SIZE_PT * 0.28;
+            let center = Point {
+                x: toggle.x + AREA_TOGGLE_SIZE_PT * 0.5,
+                y: toggle.y + AREA_TOGGLE_SIZE_PT * 0.5,
             };
-            draw_polyline(surface, &chevron, true, 1.2);
+            draw_line(
+                surface,
+                Point {
+                    x: center.x - arm,
+                    ..center
+                },
+                Point {
+                    x: center.x + arm,
+                    ..center
+                },
+                1.3,
+                colors.separator,
+            );
+            if *collapsed {
+                draw_line(
+                    surface,
+                    Point {
+                        y: center.y - arm,
+                        ..center
+                    },
+                    Point {
+                        y: center.y + arm,
+                        ..center
+                    },
+                    1.3,
+                    colors.separator,
+                );
+            }
             let title = crate::document_regions::area_title(*child_count, *collapsed, *locked);
             draw_text_line(
                 surface,
@@ -2175,7 +2192,8 @@ fn draw_document_region(
                 y + header_height * 0.68,
                 &title,
                 9.0,
-                true,
+                false,
+                colors.text,
             )?;
         }
         DocumentRegionKind::Image { content } => {
@@ -2187,8 +2205,7 @@ fn draw_document_region(
                 .ok()
                 .is_some_and(|bytes| draw_pdf_image(surface, &bytes, x, y, width, height));
             if !drawn {
-                fill_rect_with(surface, Rect::new(x, y, width, height), 235);
-                stroke_rect_with(surface, Rect::new(x, y, width, height), 0.6);
+                fill_rect(surface, Rect::new(x, y, width, height), colors.fill);
                 draw_text_line(
                     surface,
                     fonts,
@@ -2198,17 +2215,24 @@ fn draw_document_region(
                     "Image unavailable",
                     8.0,
                     false,
+                    colors.text,
                 )?;
             }
+            stroke_rect(surface, Rect::new(x, y, width, height), 0.8, colors.border);
         }
         DocumentRegionKind::Table { table } => {
             let columns = table.columns.len().max(1);
             let col_width = width / columns as f32;
             let total_rows = 2 + table.rows.len();
             let row_height = height / total_rows.max(1) as f32;
-            fill_rect_with(surface, Rect::new(x, y, width, height), 252);
+            fill_rect(surface, Rect::new(x, y, width, height), colors.fill);
+            fill_rect(
+                surface,
+                Rect::new(x, y, width, row_height * 2.0),
+                colors.header_fill,
+            );
             // Outer and horizontal grid lines.
-            stroke_rect_with(surface, Rect::new(x, y, width, height), 0.6);
+            stroke_rect(surface, Rect::new(x, y, width, height), 0.6, colors.border);
             for row in 1..total_rows {
                 let ly = y + row as f32 * row_height;
                 draw_polyline(
@@ -2222,6 +2246,7 @@ fn draw_document_region(
                     ],
                     false,
                     0.4,
+                    colors.separator,
                 );
             }
             for col in 1..columns {
@@ -2237,9 +2262,11 @@ fn draw_document_region(
                     ],
                     false,
                     0.4,
+                    colors.separator,
                 );
             }
-            let font_size = row_height.clamp(6.0, 9.0) * 0.72;
+            // The size on the canvas, or less in very low rows.
+            let font_size = (row_height * 0.72).clamp(4.0, 8.5);
             for (col, column) in table.columns.iter().enumerate() {
                 let cx = x + col as f32 * col_width + 3.0;
                 draw_text_line(
@@ -2250,7 +2277,8 @@ fn draw_document_region(
                     y + row_height * 0.68,
                     &column.name,
                     font_size,
-                    true,
+                    false,
+                    colors.text,
                 )?;
                 draw_text_line(
                     surface,
@@ -2261,6 +2289,7 @@ fn draw_document_region(
                     column.unit.as_deref().unwrap_or(""),
                     font_size,
                     false,
+                    colors.detail_text,
                 )?;
             }
             for (row_index, row) in table.rows.iter().enumerate() {
@@ -2277,41 +2306,21 @@ fn draw_document_region(
                         &text,
                         font_size,
                         false,
+                        colors.text,
                     )?;
                 }
             }
         }
-        DocumentRegionKind::SolveBlock { result, .. } => {
+        DocumentRegionKind::SolveBlock { .. } => {
             // Container chrome only: child math regions are rendered from the
             // worksheet display regions at their own positions, so drawing the
             // collected section source text here as well would double-render
             // every guess, constraint and solver expression over the children.
-            fill_rect_with(surface, Rect::new(x, y, width, height), 250);
-            stroke_rect_with(surface, Rect::new(x, y, width, height), 1.0);
-            if matches!(result, Some(Err(_))) {
-                // Keep a red error accent on the outer right edge without
-                // changing the vector text content.
-                fill_rect_with(surface, Rect::new(x + width - 2.0, y, 2.0, height), 178);
-            }
+            let block = Rect::new(x, y, width, height);
+            draw_box(surface, block, 3.0, colors.fill, Some((colors.border, 1.2)));
             let label_width = crate::document_regions::SOLVE_BLOCK_LABEL_WIDTH_PT
                 .min(width * 0.3)
                 .max(1.0);
-            fill_rect_with(surface, Rect::new(x, y, label_width, height), 236);
-            draw_polyline(
-                surface,
-                &[
-                    Point {
-                        x: x + label_width,
-                        y,
-                    },
-                    Point {
-                        x: x + label_width,
-                        y: y + height,
-                    },
-                ],
-                false,
-                0.8,
-            );
             let min_heights = [
                 crate::document_regions::SOLVE_BLOCK_BAND_MIN_HEIGHT_PT,
                 crate::document_regions::SOLVE_BLOCK_BAND_MIN_HEIGHT_PT,
@@ -2337,7 +2346,8 @@ fn draw_document_region(
                             },
                         ],
                         false,
-                        0.5,
+                        0.8,
+                        colors.separator,
                     );
                 }
                 let band_height = min_heights[index] * scale;
@@ -2351,11 +2361,11 @@ fn draw_document_region(
                         text: label,
                         font_size: 8.5,
                         italic: false,
-                        bold: true,
+                        bold: false,
                         muted: false,
                         rotation_deg: -90.0,
                         math: false,
-                        color: None,
+                        color: colors.text,
                     },
                     budget,
                 )?;
@@ -2363,17 +2373,41 @@ fn draw_document_region(
             }
         }
         DocumentRegionKind::Include { path, status } => {
-            fill_rect_with(surface, Rect::new(x, y, width, height), 248);
-            stroke_rect_with(surface, Rect::new(x, y, width, height), 0.5);
+            let block = Rect::new(x, y, width, height);
+            draw_box(surface, block, 4.0, colors.fill, Some((colors.border, 1.0)));
+            draw_icon(
+                surface,
+                Icon::Include,
+                Point {
+                    x: x + 15.0,
+                    y: y + height / 2.0,
+                },
+                COLORS.muted,
+                COLORS.accent_text,
+            );
+            // The baseline of text whose middle is at `middle`, as on the canvas.
+            let baseline = |middle: f32, size: f32| y + middle + size * 0.35;
             draw_text_line(
                 surface,
                 fonts,
                 budget,
-                x + 4.0,
-                y + height * 0.7,
-                &format!("Included worksheet: {path} — {}", status.summary()),
+                x + 30.0,
+                baseline(13.0, 9.5),
+                path,
+                9.5,
+                false,
+                colors.text,
+            )?;
+            draw_text_line(
+                surface,
+                fonts,
+                budget,
+                x + 30.0,
+                baseline(height - 11.0, 8.0),
+                &fit_text(&status.summary(), 8.0, width - 34.0),
                 8.0,
                 false,
+                colors.detail_text,
             )?;
         }
         DocumentRegionKind::Control { control, error } => {
@@ -2386,8 +2420,17 @@ fn draw_document_region(
                 Point { x, y },
             )?;
             if let Some(error) = error {
-                let baseline = y + height + 7.0;
-                draw_text_line(surface, fonts, budget, x + 4.0, baseline, error, 7.0, false)?;
+                draw_text_line(
+                    surface,
+                    fonts,
+                    budget,
+                    x + 4.0,
+                    y + height - 2.0,
+                    error,
+                    8.0,
+                    false,
+                    colors.text,
+                )?;
             }
         }
     }
@@ -2436,6 +2479,7 @@ fn draw_control(
                 &text,
                 CONTROL_TEXT_SIZE,
                 false,
+                COLORS.ink,
             )?;
         }
     }
@@ -2454,7 +2498,7 @@ fn draw_control(
             muted: text.muted,
             rotation_deg: 0.0,
             math: false,
-            color: None,
+            color: COLORS.ink,
         };
         draw_text_run(surface, fonts, spec, budget)?;
     }
@@ -2473,22 +2517,8 @@ fn fit_text(text: &str, size: f32, room: f32) -> String {
 }
 
 fn draw_control_shape(surface: &mut Surface<'_>, shape: &ControlShape, origin: Point) {
-    let color = |ink: ControlInk| match ink {
-        ControlInk::Paper => rgb::Color::new(255, 255, 255),
-        ControlInk::Border => rgb::Color::new(120, 124, 132),
-        ControlInk::Track => rgb::Color::new(214, 214, 214),
-        ControlInk::Accent => rgb::Color::new(217, 86, 15),
-        ControlInk::Chosen => rgb::Color::new(252, 220, 198),
-        ControlInk::Raised => rgb::Color::new(240, 236, 230),
-    };
-    let line = |ink: ControlInk, width: f32| Stroke {
-        paint: color(ink).into(),
-        ..black_stroke(width)
-    };
-    let fill = |ink: ControlInk| Fill {
-        paint: color(ink).into(),
-        ..black_fill()
-    };
+    let line = |ink: ControlInk, width: f32| color_stroke(COLORS.control(ink), width);
+    let fill = |ink: ControlInk| color_fill(COLORS.control(ink));
     match shape {
         ControlShape::Line { points, width, ink } => {
             let points: Vec<Point> = (points.iter())
@@ -2497,7 +2527,7 @@ fn draw_control_shape(surface: &mut Surface<'_>, shape: &ControlShape, origin: P
                     y: origin.y + point.y,
                 })
                 .collect();
-            draw_colored_polyline(surface, &points, false, *width, color(*ink));
+            draw_polyline(surface, &points, false, *width, COLORS.control(*ink));
         }
         ControlShape::Box {
             rect,
@@ -2714,7 +2744,7 @@ fn draw_page_header_footer(
                                     && a > 0
                                 {
                                     budget.record_op()?;
-                                    draw_colored_rect(
+                                    fill_rect(
                                         surface,
                                         Rect::new(
                                             x,
@@ -2722,22 +2752,17 @@ fn draw_page_header_footer(
                                             segment.visual_width(),
                                             segment.font_size * 1.25,
                                         ),
-                                        rgb::Color::new(r, g, b),
-                                        f32::from(a) / 255.0,
+                                        DocColor::rgba(r, g, b, a),
                                     );
                                 }
-                                let link_color = rgb::Color::new(0x05, 0x63, 0xC1);
-                                let (color, mut opacity) = pdf_color_from_style(
+                                let color = text_run_color(
                                     style,
                                     if url.is_some() {
-                                        link_color
+                                        COLORS.link
                                     } else {
-                                        rgb::Color::new(0, 0, 0)
+                                        COLORS.ink
                                     },
                                 );
-                                if url.is_some() && style.color.is_none() {
-                                    opacity = 1.0;
-                                }
                                 for (chunk_dx, chunk) in segment.justified_chunks() {
                                     draw_styled_pdf_text(
                                         surface,
@@ -2751,20 +2776,14 @@ fn draw_page_header_footer(
                                             bold: style.bold,
                                             italic: style.italic,
                                             color,
-                                            opacity,
                                         },
                                         budget,
                                     )?;
                                 }
-                                let line_color = if url.is_some() && style.color.is_none() {
-                                    link_color
-                                } else {
-                                    color
-                                };
                                 let decoration_width = (segment.font_size * 0.06).max(0.6);
                                 if style.underline || url.is_some() {
                                     budget.record_op()?;
-                                    draw_colored_line(
+                                    draw_line(
                                         surface,
                                         Point {
                                             x,
@@ -2775,12 +2794,12 @@ fn draw_page_header_footer(
                                             y: baseline + segment.font_size * 0.13,
                                         },
                                         decoration_width,
-                                        line_color,
+                                        color,
                                     );
                                 }
                                 if style.strikethrough {
                                     budget.record_op()?;
-                                    draw_colored_line(
+                                    draw_line(
                                         surface,
                                         Point {
                                             x,
@@ -2791,7 +2810,7 @@ fn draw_page_header_footer(
                                             y: baseline - segment.font_size * 0.28,
                                         },
                                         decoration_width,
-                                        line_color,
+                                        color,
                                     );
                                 }
                             }
@@ -2823,6 +2842,7 @@ fn draw_page_header_footer(
                                     &text,
                                     base_font_size,
                                     false,
+                                    COLORS.ink,
                                 )?;
                             }
                         }
@@ -3051,7 +3071,7 @@ pub fn export_pdf_with_presentation(
                 readable_ink(&format!("#{r:02x}{g:02x}{b:02x}")) == Some([0; 3])
             }) {
                 let paper = Rect::new(0.0, 0.0, width, height);
-                fill_rect_color(&mut surface, paper, rgb::Color::new(r, g, b));
+                fill_rect(&mut surface, paper, DocColor::rgb(r, g, b));
             }
             draw_page_header_footer(
                 &mut surface,

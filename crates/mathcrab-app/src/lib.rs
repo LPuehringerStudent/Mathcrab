@@ -8,7 +8,8 @@
 //! ([`render_bridge`], [`layout_map`]), editing primitives ([`editor`],
 //! [`history`], [`session`]), text wrapping/caret geometry ([`text_layout`]),
 //! authoring mutations ([`worksheet_authoring`]), unified undo history
-//! ([`document_history`]), crash-safe save/autosave/recovery files
+//! ([`document_history`]), document colours shared by the canvas and the
+//! exporter ([`document_colors`]), crash-safe save/autosave/recovery files
 //! ([`document_io`]), vector PDF export ([`export`]), pure page-setup
 //! geometry/conversions ([`page_setup`]), isolated OS open/print hooks
 //! ([`platform`]), preferences ([`prefs`]), branding art ([`branding`]), the
@@ -27,6 +28,7 @@ pub mod control_settings;
 pub mod controls;
 pub mod dependency;
 pub mod display_cache;
+pub mod document_colors;
 pub mod document_history;
 pub mod document_io;
 pub mod document_regions;

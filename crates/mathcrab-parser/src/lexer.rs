@@ -1,7 +1,6 @@
 //! Tokenizer for Mathcrab linear source.
 
-use mathcrab_core::CompareOp;
-use mathcrab_core::NameLabel;
+use mathcrab_core::{CompareOp, NameLabel, dotted_constant_name};
 
 use crate::ParseError;
 
@@ -128,7 +127,7 @@ fn display_unexpected_char(c: char) -> String {
 
 fn is_ident_start(c: char) -> bool {
     c.is_ascii_alphabetic()
-        || (c != 'ᵀ' && (c.is_alphabetic() || matches!(c, '_' | '°' | '℃' | '℉' | '∂')))
+        || (c != 'ᵀ' && (c.is_alphabetic() || matches!(c, '_' | '°' | '℃' | '℉' | '∂' | '¤')))
 }
 
 /// Prime marks may follow, but not start, a name (`f'`, `y''`, `x′`).
@@ -197,6 +196,8 @@ fn skip_name(src: &str, mut end: usize) -> usize {
         }
         match char_at(src, end) {
             Some(next) if is_ident_continue(next) => end += next.len_utf8(),
+            // Infinity is a name character only as a subscript (`R_∞`).
+            Some('∞') if bytes[..end].ends_with(b"_") => end += '∞'.len_utf8(),
             // `J0.sc` is one name, `a..b` a range.
             Some('.') if char_at(src, end + 1).is_some_and(char::is_alphabetic) => end += 1,
             // A label ends the name it belongs to.
@@ -204,6 +205,26 @@ fn skip_name(src: &str, mut end: usize) -> usize {
             _ => return end,
         }
     }
+}
+
+/// The name at `start..end` and where it ends, joining the dotted spelling of a
+/// built-in constant (`N.A`). Any other dot after a name is left alone.
+#[inline]
+fn name_at(src: &str, start: usize, end: usize) -> (&str, usize) {
+    if let Some(name) = dotted_constant_name(&src[start..end]) {
+        return (name, end);
+    }
+    if src.as_bytes().get(end) == Some(&b'.')
+        && let Some(subscript) = char_at(src, end + 1)
+    {
+        let dotted_end = end + 1 + subscript.len_utf8();
+        if !char_at(src, dotted_end).is_some_and(is_ident_continue)
+            && let Some(name) = dotted_constant_name(&src[start..dotted_end])
+        {
+            return (name, dotted_end);
+        }
+    }
+    (&src[start..end], end)
 }
 
 /// Lex the number literal at byte `start`, returning its value and end offset.
@@ -267,8 +288,8 @@ pub(crate) fn lex(src: &str) -> Result<Vec<(usize, Tok<'_>)>, ParseError> {
                 continue;
             }
             Class::Name => {
-                let end = skip_name(src, i + 1);
-                let tok = match &src[i..end] {
+                let (name, end) = name_at(src, i, skip_name(src, i + 1));
+                let tok = match name {
                     "true" => Tok::Bool(true),
                     "false" => Tok::Bool(false),
                     name => Tok::Ident(name),
@@ -299,8 +320,8 @@ pub(crate) fn lex(src: &str) -> Result<Vec<(usize, Tok<'_>)>, ParseError> {
             continue;
         }
         if is_ident_start(c) {
-            let end = skip_name(src, after);
-            out.push((i, Tok::Ident(&src[i..end])));
+            let (name, end) = name_at(src, i, skip_name(src, after));
+            out.push((i, Tok::Ident(name)));
             i = end;
             continue;
         }

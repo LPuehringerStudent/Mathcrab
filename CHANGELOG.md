@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Image processing, under "Image Processing" in the functions (#220):
+- Image processing, under "Image processing" in the functions (#220):
   - edges: `sobel`, `prewitt`, `roberts`, `freichen`, `kirsch`, `robinson3`,
     `robinson5`, `compgrad`, `rowgrad`, `colgrad` and `canny`
   - filters: `centsmooth`, `getnoise`, `quantfilt`, `wiener2d`, and `funconv`,
@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Files for images: `READBMP`, `READRGB`, `READ_RED`, `READ_HLS`, `READ_HSV` and
   their relatives, `WRITEBMP`, `WRITERGB`, `WRITE_HLS` and `WRITE_HSV`.
   `READ_IMAGE` also reads JPEG, GIF, TIFF, TGA and PPM files (#220).
-- Design of experiments, under "Design of Experiments" in the functions (#219):
+- Design of experiments, under "Design of experiments" in the functions (#219):
   - designs: `fullfact`, `fractfact` (with `fractruns`, `fractresol` and
     `fractalias`), `plackettburman`, `boxbehnken`, `boxwilson`, `taguchi`,
     `mtaguchi`, and `block`, `foldover`, `randomize` and `doelabel` to change them
@@ -348,6 +348,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selects everything, as in Mathcad Prime.
 - `Space` after the first word of a new math region turns the region into text,
   so notes can be typed directly on the page. Undo brings the math region back.
+- The rest of Mathcad's unit catalogue, 57 units: customary force, pressure, load,
+  torque, flow and power units (`kip`, `ksf`, `plf`, `in·lbf`, `gpm`, `bhp`, …),
+  the BTU and calorie variants, `G`, `Oe`, `Angstrom`, `furlong`, `fortnight` and
+  more. They are in the Units menu, which has new groups for area, line load, unit
+  weight, torque, flow, viscosity and magnetic units (#212).
+- `DMS`, `FIF` and `hhmmss` scale a number by degrees, feet and hours; `¤` counts
+  currency and has no dimension (#212).
+- Physical constants `c`, `ℏ`, `e_c`, `μ_0`, `ε_0`, `m_u`, `N_A`, `σ`, `R_∞` and
+  `Φ_0`, also in Mathcad's dotted spelling (`N.A`, `μ.0`, `R.∞`) (#212).
+- Every unit and constant name of Mathcad Prime, also written out (`watt`, `mole`,
+  `liter`, `sec`), and the constants `h`, `k`, `R_gas` and `α`. The Units menu has
+  more everyday units: `L`, `gal`, `acre`, `mph`, `rpm`, `atm`, `mol` and others
+  (#212).
 
 ### Removed
 - The page break block. A new page does the same job. Older worksheets and
@@ -355,6 +368,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place (#196).
 
 ### Changed
+- Opening a worksheet that is open already shows its tab instead of a second
+  copy (#221).
+- Units and built-in constants in math are orange, the color of Mathcrab, instead
+  of dark blue and green, on screen and in PDF.
+- **`g` is now standard gravity, 9.80665 m/s², as in Mathcad, and the gram is
+  `gm`.** Worksheets that use `g` for grams give different results until it is
+  changed to `gm`. `kg`, `mg` and the other prefixed grams stay the same (#212).
 - `Backspace` or `Delete` in an already empty math or text block removes the
   block and puts the crosshair in its place, so typing starts a new one there.
   Header and footer items and a solve block without equations work the same way.
@@ -435,6 +455,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Messages about files say what is wrong in plain words, without system error
+  numbers, and count correctly ("1 page") (#221).
+- PDF exports use the same colours as the worksheet on screen. Solve blocks keep
+  their orange tint and get a red border when they fail, and areas, input tables,
+  includes, input controls, images and error messages no longer turn grey or
+  change their shade. Exports always use the light colours, also when the app is
+  in dark mode (#191).
+- Included worksheets look the same in a PDF as on screen, with their icon, and
+  their icons are easy to see in dark mode (#191).
+- An equation with an error has the same red frame in a PDF as on screen. Its
+  message was printed over the block below (#191).
+- Links in headers and footers are blue and underlined on the canvas, as in the
+  PDF (#191).
+- A result with a unit written as a fraction is no longer cut off at the top and
+  bottom after opening a worksheet (#212).
+- `1 in` and `12 in + 1 ft` are lengths in inches instead of a parse error;
+  `for i in …` and `sum(…, i in …)` still read `in` as a keyword (#212).
+- The Constants menu no longer offers `G` as the gravitational constant and `N` as
+  the Avogadro constant: they are the gauss and the newton. It inserts `N_A` and
+  the other new constants instead (#212).
 - Text in a result keeps its spaces and is no longer partly drawn as a unit
   (`"(-) Avg"`) (#219).
 - Dragging the corner of an image no longer makes it grow much faster than the

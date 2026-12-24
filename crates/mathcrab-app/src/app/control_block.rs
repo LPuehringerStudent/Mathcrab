@@ -31,6 +31,9 @@ use crate::icons::Icon;
 use crate::ribbon_model::InputControlTool;
 use crate::view_model::ViewState;
 
+/// Strength of quiet labels, the same as in the PDF.
+const MUTED_OPACITY: f32 = crate::export::MUTED_OPACITY;
+
 const PANEL_LABEL_WIDTH: f32 = 84.0;
 const PANEL_FIELD_WIDTH: f32 = 200.0;
 const PANEL_ROW_HEIGHT: f32 = 26.0;
@@ -185,7 +188,7 @@ pub(super) fn show_control(
             &text.text,
             text_font((text.size * zoom).max(1.0)),
             if text.muted {
-                ink.gamma_multiply(0.65)
+                ink.gamma_multiply(MUTED_OPACITY)
             } else {
                 ink
             },
@@ -278,14 +281,9 @@ impl PartView<'_> {
         let hot = response.is_some_and(|response| response.hovered() || response.dragged());
         let color = |ink: ControlInk| {
             let color = match ink {
-                ControlInk::Paper => Color32::WHITE,
                 ControlInk::Border if hot => self.palette.active_math_border,
-                ControlInk::Border => self.palette.control_border,
-                ControlInk::Track => Color32::from_rgb(214, 214, 214),
-                ControlInk::Accent => self.palette.active_math_border,
-                ControlInk::Chosen => Color32::from_rgb(252, 220, 198),
                 ControlInk::Raised if held => Color32::from_rgb(222, 214, 204),
-                ControlInk::Raised => Color32::from_rgb(240, 236, 230),
+                ink => super::color32(self.palette.document.control(ink)),
             };
             if self.place.enabled || ink == ControlInk::Paper {
                 color
