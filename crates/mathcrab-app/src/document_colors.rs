@@ -57,6 +57,10 @@ impl From<[u8; 3]> for DocColor {
     }
 }
 
+/// Orange of units and constants: the accent, dark enough to read as thin
+/// letters on paper and apart from the red of errors.
+const MATH_ORANGE: DocColor = DocColor::rgb(200, 76, 10);
+
 /// Opacity of the lines between solve block bands relative to its border.
 const SOLVE_SEPARATOR_OPACITY: f32 = 0.35;
 
@@ -116,8 +120,8 @@ impl DocumentColors {
         ink: DocColor::rgb(0, 0, 0),
         result: DocColor::rgb(0, 0, 0),
         error: DocColor::rgb(180, 30, 30),
-        unit: DocColor::rgb(0x00, 0x00, 0x8b),
-        constant: DocColor::rgb(0x55, 0x6b, 0x2f),
+        unit: MATH_ORANGE,
+        constant: MATH_ORANGE,
         link: DocColor::rgb(0x05, 0x63, 0xc1),
         disabled: DocColor::rgba(120, 124, 132, 170),
         area_band: DocColor::rgb(240, 238, 232),

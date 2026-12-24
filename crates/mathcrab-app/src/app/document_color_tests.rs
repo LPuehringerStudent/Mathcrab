@@ -500,12 +500,13 @@ fn canvas_and_pdf_print_text_and_math_in_the_same_colors() {
         .state_mut()
         .export_pdf_bytes(PageSelection::AllPages)
         .expect("export");
-    let pdf = pdf_colors(&pdf);
+    let mut pdf = pdf_colors(&pdf);
     let mut screen = Painted::default();
     for clipped in &harness.output().shapes {
         collect_shape(&clipped.shape, &mut screen);
     }
-    // A failed equation is outlined on the canvas; the PDF prints its message.
+    // A failed equation has a red frame in both.
+    pdf.text.append(&mut pdf.lines);
     screen.text.append(&mut screen.lines);
     let light = DocumentColors::LIGHT;
     let document = [

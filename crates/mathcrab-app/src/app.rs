@@ -13621,7 +13621,7 @@ struct Palette {
     grid_minor: Color32,
     /// Every fifth grid line (one inch).
     grid_major: Color32,
-    /// Upright Mathcad blue for physical units (`TextRole::Unit`).
+    /// Orange for physical units (`TextRole::Unit`).
     unit_ink: Color32,
     /// Built-in constants such as `π`.
     constant_ink: Color32,

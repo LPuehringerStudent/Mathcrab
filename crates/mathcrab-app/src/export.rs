@@ -1546,29 +1546,24 @@ fn draw_region(
                             draw_math_op(surface, fonts, &op, Some(look), ink, budget)?;
                         }
                     } else {
-                        let display_text = outcome.sheet_text();
-                        let error_color = if outcome.is_error() || outcome.stale_was_error() {
-                            COLORS.error
-                        } else {
-                            COLORS.result
+                        // The frame of the canvas. The message is only there
+                        // for the block in use: it would cover the next one.
+                        let content = DisplaySize {
+                            width: layout.content_width(&style),
+                            height: layout.content_height().max(look.font_size()),
                         };
-                        draw_text_run(
+                        budget.record_op()?;
+                        draw_frame(
                             surface,
-                            fonts,
-                            TextRunSpec {
-                                x: content_origin.x + origin.x,
-                                baseline: content_origin.y + baseline,
-                                text: &display_text,
-                                font_size: lines.result_font_size,
-                                italic: false,
-                                bold: false,
-                                muted: false,
-                                rotation_deg: 0.0,
-                                math: false,
-                                color: error_color,
-                            },
-                            budget,
-                        )?;
+                            Rect::new(
+                                block.x,
+                                block.y,
+                                (content.width + 2.0 * REGION_PADDING).max(24.0),
+                                content.height + 2.0 * REGION_PADDING,
+                            ),
+                            2.0,
+                            (COLORS.error, 1.2),
+                        );
                     }
                 }
             }
@@ -2045,6 +2040,22 @@ fn draw_box(
     if let Some(path) = rounded_rect(inner, (radius - inset).max(0.0)) {
         surface.set_fill(Some(color_fill(fill)));
         surface.set_stroke(border.map(|(color, width)| color_stroke(color, width)));
+        surface.draw_path(&path);
+    }
+}
+
+/// Stroke the outline of `rect` with round corners, inside of it.
+fn draw_frame(surface: &mut Surface<'_>, rect: Rect, radius: f32, (ink, width): (DocColor, f32)) {
+    let inset = width / 2.0;
+    let inner = Rect::new(
+        rect.x + inset,
+        rect.y + inset,
+        (rect.width - width).max(0.1),
+        (rect.height - width).max(0.1),
+    );
+    if let Some(path) = rounded_rect(inner, (radius - inset).max(0.0)) {
+        surface.set_fill(None);
+        surface.set_stroke(Some(color_stroke(ink, width)));
         surface.draw_path(&path);
     }
 }

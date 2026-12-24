@@ -355,6 +355,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place (#196).
 
 ### Changed
+- Units and built-in constants in math are orange, the color of Mathcrab, instead
+  of dark blue and green, on screen and in PDF.
 - Blocks can no longer be in the page margins, only headers and footers. Moving,
   resizing, pasting and inserting stop at the margin. Math that gets too wide
   while typing moves to the left and then gets a smaller font, text wraps, and
@@ -435,6 +437,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in dark mode (#191).
 - Included worksheets look the same in a PDF as on screen, with their icon, and
   their icons are easy to see in dark mode (#191).
+- An equation with an error has the same red frame in a PDF as on screen. Its
+  message was printed over the block below (#191).
 - Links in headers and footers are blue and underlined on the canvas, as in the
   PDF (#191).
 - Text in a result keeps its spaces and is no longer partly drawn as a unit
