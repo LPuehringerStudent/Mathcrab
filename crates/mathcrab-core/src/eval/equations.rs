@@ -75,7 +75,8 @@ fn equation_count(value: &Value, label: &str) -> Result<usize, ValueError> {
         .map_err(|_| ValueError::InvalidArgument(format!("{label} must be a non-negative integer")))
 }
 
-fn method_by_name(name: &str) -> Result<OdeMethod, ValueError> {
+/// The method of `Odesolve` that a text names.
+pub(super) fn method_by_name(name: &str) -> Result<OdeMethod, ValueError> {
     Ok(match name.to_ascii_lowercase().as_str() {
         "fixed" | "rkfixed" | "rk4" => OdeMethod::RkFixed,
         "adaptive" | "rkadapt" | "dormand-prince" => OdeMethod::RkAdapt,
@@ -87,7 +88,7 @@ fn method_by_name(name: &str) -> Result<OdeMethod, ValueError> {
         "auto" | "adamsbdf" | "adams/bdf" | "adams/bdf (auto)" => OdeMethod::AdamsBdf,
         other => {
             return Err(ValueError::InvalidArgument(format!(
-                "unknown ODE method: {other}"
+                "unknown method \"{other}\": use \"adams/bdf\", \"fixed\", \"adaptive\" or \"radau\""
             )));
         }
     })

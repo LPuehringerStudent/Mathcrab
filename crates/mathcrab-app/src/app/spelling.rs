@@ -2,6 +2,8 @@
 //! suggestions in the right-click menu, the Spelling menu of the Text tab, and
 //! the window with the user's own words.
 
+use std::borrow::Cow;
+
 use super::chrome::{MenuRow, Tool, tool_menu};
 use super::dialogs::{
     dialog, dialog_close, dialog_field, dialog_heading, dialog_list, dialog_note,
@@ -15,10 +17,24 @@ use crate::spelling::{Language, SpellChecker, language_of, stored_word};
 /// Color of the line under unknown words, readable on light and dark blocks.
 const WAVE: Color32 = Color32::from_rgb(0xE5, 0x3E, 0x3E);
 
-/// An unknown word in a text block.
+/// Text that is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TextPlace {
+    /// A text block of the worksheet.
+    Block(u64),
+    /// An item of a header or footer, on a page that shows it.
+    Band {
+        band: HeaderFooterBand,
+        first_page: bool,
+        page: usize,
+        item: usize,
+    },
+}
+
+/// An unknown word in a text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Misspelling {
-    region_id: u64,
+    place: TextPlace,
     paragraph: usize,
     range: std::ops::Range<usize>,
     pub(super) word: String,
@@ -176,6 +192,26 @@ impl MathcrabApp {
         words
     }
 
+    /// The unknown words of a header or footer item at rest. The values of
+    /// fields, such as the file name, are not checked.
+    pub(super) fn misspellings_in_band(
+        &self,
+        ctx: &egui::Context,
+        paragraph: &page_presentation::ResolvedHeaderFooterParagraph,
+    ) -> Vec<(usize, std::ops::Range<usize>)> {
+        let document = page_presentation::resolved_paragraph_to_rich_text(paragraph);
+        let mut words = self.misspellings_in(ctx, &document, None);
+        if !words.is_empty() {
+            let fields = page_presentation::field_ranges(paragraph);
+            words.retain(|(line, word)| {
+                !(fields.iter()).any(|(at, field)| {
+                    at == line && word.start < field.end && field.start < word.end
+                })
+            });
+        }
+        words
+    }
+
     /// Draw a wave under words of a block whose text starts at `origin`.
     pub(super) fn paint_misspellings(
         &self,
@@ -240,21 +276,40 @@ impl MathcrabApp {
                 Some((region_id, line.paragraph, range))
             },
         )?;
-        self.misspelling(language, region_id, paragraph, range)
+        self.misspelling(language, TextPlace::Block(region_id), paragraph, range)
+    }
+
+    /// The unknown word at a point of the header or footer item being edited.
+    pub(super) fn band_misspelling_at(&self, point: Point, ui: &egui::Ui) -> Option<Misspelling> {
+        let language = self.ready_spelling_language(ui.ctx())?;
+        let (origin, layout) = self.header_footer_edit_layout(ui)?;
+        let (place, document) = self.edited_band_text()?;
+        let (x, y) = (point.x - origin.x, point.y - origin.y);
+        let line =
+            (layout.lines.iter()).find(|line| (line.top..=line.top + line.height).contains(&y))?;
+        let paragraph = document.paragraphs.get(line.paragraph)?;
+        let range = (self.unknown_words(language, paragraph).into_iter()).find(|range| {
+            line.span(range)
+                .is_some_and(|(left, right)| (left..=right).contains(&x))
+        })?;
+        self.misspelling(language, place, line.paragraph, range)
     }
 
     fn misspelling(
         &self,
         language: Language,
-        region_id: u64,
+        place: TextPlace,
         paragraph: usize,
         range: std::ops::Range<usize>,
     ) -> Option<Misspelling> {
-        let document = self.shown_text(region_id)?;
+        let document = match place {
+            TextPlace::Block(region_id) => self.shown_text(region_id)?,
+            TextPlace::Band { .. } => self.edited_band_text()?.1,
+        };
         let text = paragraph_flat_text(document.paragraphs.get(paragraph)?);
         let word = text.get(range.clone())?.to_owned();
         Some(Misspelling {
-            region_id,
+            place,
             paragraph,
             range,
             suggestions: self.spell_checker.suggestions(language, &word),
@@ -273,10 +328,32 @@ impl MathcrabApp {
 
     /// Replace the word with one of its suggestions.
     pub(super) fn correct_spelling(&mut self, mistake: &Misspelling, suggestion: &str) -> bool {
-        self.edit_text_block(mistake.region_id)
-            && self.apply_rich_edit("correct spelling", |editor| {
-                editor.replace_range(mistake.start(), mistake.end(), suggestion)
-            })
+        const LABEL: &str = "correct spelling";
+        let (start, end) = (mistake.start(), mistake.end());
+        self.edit_text(mistake.place)
+            && match mistake.place {
+                TextPlace::Block(_) => self
+                    .apply_rich_edit(LABEL, |editor| editor.replace_range(start, end, suggestion)),
+                TextPlace::Band { .. } => self.edit_header_footer_item(LABEL, |editor| {
+                    editor.rich_mut().replace_range(start, end, suggestion)
+                }),
+            }
+    }
+
+    /// Open the text for typing.
+    fn edit_text(&mut self, place: TextPlace) -> bool {
+        match place {
+            TextPlace::Block(region_id) => {
+                (self.header_footer_editor.is_none() || self.close_header_footer_edit())
+                    && self.edit_text_block(region_id)
+            }
+            TextPlace::Band {
+                band,
+                first_page,
+                page,
+                item,
+            } => self.edit_header_footer_text(band, first_page, page, item),
+        }
     }
 
     fn edit_text_block(&mut self, region_id: u64) -> bool {
@@ -363,41 +440,64 @@ impl MathcrabApp {
                 .then(a.pos.y.total_cmp(&b.pos.y))
                 .then(a.pos.x.total_cmp(&b.pos.x))
         });
+        let mut texts: Vec<(TextPlace, Cow<'_, RichTextDocument>)> = (blocks.iter())
+            .map(|(region, document)| (TextPlace::Block(region.id), Cow::Borrowed(*document)))
+            .collect();
+        texts.extend(
+            (self.header_footer_texts().into_iter())
+                .map(|(place, document)| (place, Cow::Owned(document))),
+        );
         let mut all = Vec::new();
-        for (block, (region, document)) in blocks.iter().enumerate() {
+        for (index, (place, document)) in texts.iter().enumerate() {
             for (paragraph, content) in document.paragraphs.iter().enumerate() {
                 for range in self.unknown_words(language, content) {
                     let start = RichTextPosition::new(paragraph, range.start);
-                    all.push(((block, start), region.id, range));
+                    all.push(((index, start), *place, range));
                 }
             }
         }
-        let active = self.editor.active_region();
-        let from = blocks
+        // Go on behind the cursor, or from the selected block.
+        let (current, caret) = if self.header_footer_editor.is_some() {
+            let place = self.edited_band_text().map(|(place, _)| place);
+            let mode = self.header_footer_editor.as_ref();
+            let edit = mode.and_then(|mode| mode.edit.as_ref());
+            (place, edit.map(|edit| edit.editor.rich().selection().end()))
+        } else {
+            let active = self.editor.active_region();
+            let editor = self.editor.active_rich_text_editor();
+            (
+                (active.or(self.model.selected_region)).map(TextPlace::Block),
+                editor
+                    .filter(|_| active.is_some())
+                    .map(|editor| editor.selection().end()),
+            )
+        };
+        let from = texts
             .iter()
-            .position(|(region, _)| active.or(self.model.selected_region) == Some(region.id))
-            .map(|block| {
-                let editor = self.editor.active_rich_text_editor();
-                let caret = editor.filter(|_| active.is_some());
-                (
-                    block,
-                    caret.map_or(RichTextPosition::default(), |e| e.selection().end()),
-                )
-            });
+            .position(|(place, _)| Some(*place) == current)
+            .map(|index| (index, caret.unwrap_or_default()));
         let next = (all.iter())
-            .find(|(place, ..)| from.is_none_or(|from| *place >= from))
+            .find(|(at, ..)| from.is_none_or(|from| *at >= from))
             .or(all.first());
-        let Some(((_, start), region_id, range)) = next.cloned() else {
+        let Some(((_, start), place, range)) = next.cloned() else {
             self.status_notice = Some("No spelling mistakes found".to_owned());
             return;
         };
-        if !self.edit_text_block(region_id) {
+        if !self.edit_text(place) {
             return;
         }
-        self.scroll_region_into_view(region_id);
-        let mistake = self.misspelling(language, region_id, start.paragraph, range);
+        if let TextPlace::Block(region_id) = place {
+            self.scroll_region_into_view(region_id);
+        }
+        let mistake = self.misspelling(language, place, start.paragraph, range);
         if let Some(mistake) = mistake {
-            if let Some(editor) = self.editor.active_rich_text_editor_mut() {
+            let editor = match place {
+                TextPlace::Block(_) => self.editor.active_rich_text_editor_mut(),
+                TextPlace::Band { .. } => (self.header_footer_editor.as_mut())
+                    .and_then(|mode| mode.edit.as_mut())
+                    .map(|edit| edit.editor.rich_mut()),
+            };
+            if let Some(editor) = editor {
                 editor.set_selection(mistake.start(), mistake.end());
             }
             self.next_misspelling = Some(mistake);
@@ -406,23 +506,28 @@ impl MathcrabApp {
 
     /// Open the menu below the word [`Self::go_to_next_misspelling`] found,
     /// now that its place is known.
-    pub(super) fn show_next_misspelling(&mut self, canvas_rect: egui::Rect) {
+    pub(super) fn show_next_misspelling(&mut self, ui: &egui::Ui, canvas_rect: egui::Rect) {
         let Some(mistake) = self.next_misspelling.take() else {
             return;
         };
-        let geometry = self.active_rich_geometry.as_ref();
-        let Some(geometry) = geometry.filter(|place| place.region_id == mistake.region_id) else {
-            return;
+        let below = |origin: Point, layout: &RichTextLayout| {
+            let (line, (left, _)) = (layout.lines.iter())
+                .filter(|line| line.paragraph == mistake.paragraph)
+                .find_map(|line| Some((line, line.span(&mistake.range)?)))?;
+            Some(Point {
+                x: origin.x + left,
+                y: origin.y + line.top + line.height + 2.0,
+            })
         };
-        let line = (geometry.layout.lines.iter())
-            .filter(|line| line.paragraph == mistake.paragraph)
-            .find_map(|line| Some((line, line.span(&mistake.range)?)));
-        let Some((line, (left, _))) = line else {
-            return;
+        let below = match mistake.place {
+            TextPlace::Block(region_id) => (self.active_rich_geometry.as_ref())
+                .filter(|place| place.region_id == region_id)
+                .and_then(|place| below(place.content_origin, &place.layout)),
+            TextPlace::Band { .. } => (self.header_footer_edit_layout(ui))
+                .and_then(|(origin, layout)| below(origin, &layout)),
         };
-        let below = Point {
-            x: geometry.content_origin.x + left,
-            y: geometry.content_origin.y + line.top + line.height + 2.0,
+        let Some(below) = below else {
+            return;
         };
         let screen = doc_point_to_screen(&self.model.view, below, canvas_rect.min);
         let position = screen.clamp(canvas_rect.min, canvas_rect.max);

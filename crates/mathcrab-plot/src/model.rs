@@ -859,7 +859,8 @@ impl Default for LegendSpec {
 pub struct SamplingConfig {
     /// Number of uniform intervals in the initial sampling grid.
     pub initial_intervals: usize,
-    /// Maximum number of emitted valid points per trace.
+    /// Maximum number of emitted valid points per trace of a function. Data
+    /// is drawn as it is, up to [`PlotLimits::max_points_per_trace`].
     pub max_points: usize,
     /// Maximum adaptive refinement depth below the initial grid.
     pub max_depth: usize,
@@ -908,9 +909,9 @@ impl Default for PlotLimits {
     fn default() -> Self {
         Self {
             max_traces: 128,
-            max_points_per_trace: 16_384,
-            max_total_points: 262_144,
-            max_eval_calls: 2_000_000,
+            max_points_per_trace: 262_144,
+            max_total_points: 1_048_576,
+            max_eval_calls: 4_000_000,
             max_refinement_depth: 16,
             max_ticks_per_axis: 256,
             target_ticks: 8,

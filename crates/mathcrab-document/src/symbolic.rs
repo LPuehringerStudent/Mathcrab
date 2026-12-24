@@ -23,16 +23,11 @@ use crate::settings::CalculationSettings;
 
 mod decomp;
 pub mod display;
+mod expansions;
 mod steps;
 
 use display::{TermOrder, render_worksheet_ordered};
 use steps::{Step, stack};
-
-/// Series order when the statement gives none.
-const DEFAULT_SERIES_ORDER: u32 = 6;
-
-/// Largest series order accepted from a worksheet.
-const MAX_SERIES_ORDER: u32 = 64;
 
 /// Name shown for a limit that does not exist.
 const UNDEFINED: &str = "undefined";
@@ -672,7 +667,11 @@ fn apply(
     match step.name {
         "solve" => return solve(context, &current, step),
         "decomp" => return decomp::decompose(current, step),
-        "factor" if step.arguments.is_empty() => {
+        "confrac" => return expansions::continued_fraction(context, &current, step),
+        "factor" if !step.arguments.is_empty() || step.has("real") || step.has("complex") => {
+            return current.try_map(|expr| expansions::factor(context, &expr, step));
+        }
+        "factor" => {
             if let SymbolicValue(Shape::Single(item)) = &current
                 && let (SymbolicExpr::Exact(number), None) = (&item.lhs, &item.rhs)
                 && let Some(text) = prime_factors(*number)
@@ -764,7 +763,7 @@ fn apply_to_expression(
         }
         "rewrite" => rewrite(context, &expr, step),
         "fourier" | "invfourier" => fourier(context, &expr, step),
-        "series" => series(context, &expr, arguments),
+        "series" => expansions::series(context, &expr, arguments),
         "limit" => {
             let (variable, point, rest) = variable_and_point(context, "limit", &expr, arguments)?;
             let point = point.ok_or("limit expects a variable and a point")?;
@@ -1032,46 +1031,6 @@ fn variable(keyword: &str, expr: &Expr) -> Result<Symbol, String> {
         Expr::Ident(name) if is_valid_identifier(name) => Ok(symbol(name)),
         _ => Err(format!("{keyword} expects a variable name")),
     }
-}
-
-fn series(
-    context: &SymbolicContext,
-    expr: &SymbolicExpr,
-    arguments: &[&Expr],
-) -> Result<SymbolicExpr, String> {
-    let zero = || SymbolicExpr::Exact(ExactRational::zero());
-    let (variable, point, order) = match arguments {
-        // `series, x, 4` gives an order; a point needs `x = 4`.
-        [name @ Expr::Ident(_), order @ Expr::Number(_)] => {
-            (variable("series", name)?, zero(), Some(*order))
-        }
-        _ => {
-            let (variable, point, rest) = variable_and_point(context, "series", expr, arguments)?;
-            let order = match rest {
-                [] => None,
-                [order] => Some(*order),
-                _ => return Err("series expects a variable, a point and an order".into()),
-            };
-            (variable, point.unwrap_or_else(zero), order)
-        }
-    };
-    let order = match order {
-        None => DEFAULT_SERIES_ORDER,
-        Some(Expr::Number(value))
-            if value.fract() == 0.0 && (0.0..=f64::from(MAX_SERIES_ORDER)).contains(value) =>
-        {
-            *value as u32
-        }
-        Some(_) => {
-            return Err(format!(
-                "series order must be an integer from 0 to {MAX_SERIES_ORDER}"
-            ));
-        }
-    };
-    context
-        .series(expr, &variable, &point, order, &NoCancel)
-        .map(|result| result.polynomial)
-        .map_err(text)
 }
 
 fn limit(

@@ -503,3 +503,92 @@ fn tags_and_the_links_to_them_come_along() {
     };
     assert_eq!(links, [LinkTarget::Tag(tag), file]);
 }
+
+#[test]
+fn the_content_of_an_area_starts_below_its_title_bar() {
+    let worksheet = parse_regions(
+        r#"<region top="0" left="0" height="94.5"><Area AreaHeight="80"><regions>
+          <region top="0" left="0"><math><ml:id>a</ml:id></math></region>
+          <region top="40" left="20"><math><ml:id>b</ml:id></math></region>
+        </regions></Area></region>"#,
+    );
+    let RegionKind::Area(area) = &worksheet.regions()[0].kind else {
+        panic!("an area");
+    };
+    let tops: Vec<f32> = area.children.iter().map(|child| child.pos.y).collect();
+    assert_eq!(tops, [24.0, 54.0]);
+    assert_eq!(area.children[1].pos.x, 15.0);
+    // As high as in Prime, with its title bar.
+    assert!((area.height - 94.0 * 0.75).abs() < 0.5, "{}", area.height);
+}
+
+#[test]
+fn the_algorithm_of_odesolve_comes_along_and_others_are_reported() {
+    let call = |name: &str, algorithm: &str| {
+        format!(
+            r#"<region top="0" left="0"><math><ml:apply><ml:id labels="FUNCTION" algorithm="{algorithm}">{name}</ml:id><ml:sequence><ml:id>y</ml:id><ml:real>5</ml:real></ml:sequence></ml:apply></math></region>"#
+        )
+    };
+    let import = |name: &str, algorithm: &str| {
+        let xml = worksheet_xml(&call(name, algorithm));
+        let report =
+            mathcrab_document::mcdx::read_mcdx_bytes_with_report(&mcdx_with_xml(&xml)).unwrap();
+        let RegionKind::Math(Statement::Evaluate(Expr::Call { args, .. })) =
+            report.worksheet.regions()[0].kind.clone()
+        else {
+            panic!("a call");
+        };
+        (args.get(2).cloned(), report.warnings.len())
+    };
+    let method = |name: &str| Some(Expr::String(name.to_owned()));
+    assert_eq!(import("odesolve", "radau"), (method("radau"), 0));
+    assert_eq!(import("odesolve", "fixed"), (method("fixed"), 0));
+    assert_eq!(import("odesolve", "adams"), (None, 0));
+    assert_eq!(import("find", "nonlinearLevenbergMarquardt"), (None, 0));
+    assert_eq!(import("find", "nonlinearSQP-multiStart"), (None, 1));
+    assert_eq!(import("minimize", "autoSelect"), (None, 0));
+    assert_eq!(import("minimize", "linear"), (None, 1));
+    assert_eq!(import("numol", "polynomial"), (None, 1));
+    assert_eq!(import("polyroots", "companionMatrix"), (None, 0));
+}
+
+#[test]
+fn blocks_below_an_area_make_room_for_it() {
+    let sheet = |area: &str, height: &str| {
+        let xml = format!(
+            r#"<region top="0" left="0" height="{height}" actualHeight="{height}"><Area {area}><regions>
+              <region top="0" left="0" actualHeight="20"><math><ml:id>a</ml:id></math></region>
+              <region top="113.4" left="0" actualHeight="20"><math><ml:id>b</ml:id></math></region>
+            </regions></Area></region>
+            <region top="151.2" left="0" actualHeight="20"><math><ml:id>c</ml:id></math></region>
+            <region top="189" left="0" actualHeight="20"><math><ml:id>d</ml:id></math></region>"#
+        );
+        parse_regions(&xml)
+    };
+    let tops = |worksheet: &mathcrab_document::Worksheet| -> Vec<f32> {
+        let regions = worksheet.regions().iter();
+        regions
+            .map(|region| region.pos.y - worksheet.regions()[0].pos.y)
+            .collect()
+    };
+    let height = |worksheet: &mathcrab_document::Worksheet| match &worksheet.regions()[0].kind {
+        RegionKind::Area(area) => area.height,
+        other => panic!("{other:?}"),
+    };
+    // 24 pt title bar, content down to 100 pt, and 8 pt below it.
+    let open = sheet(r#"AreaHeight="135""#, "149");
+    assert!((height(&open) - 132.05).abs() < 0.1, "{}", height(&open));
+    let [_, c, d] = tops(&open)[..] else { panic!() };
+    assert!(c >= 134.0 && c < 134.0 + 18.0, "{c}");
+    assert!((d - c - 37.8 * 0.75).abs() < 0.1, "{c} {d}");
+
+    // Prime stores where the blocks are while the area is closed.
+    let closed = sheet(r#"IsCollapsed="true" AreaHeight="135""#, "13.87");
+    let [_, c, _] = tops(&closed)[..] else {
+        panic!()
+    };
+    assert!(
+        (c - (151.2 * 0.75 + height(&closed) - 22.0)).abs() < 0.1,
+        "{c}"
+    );
+}

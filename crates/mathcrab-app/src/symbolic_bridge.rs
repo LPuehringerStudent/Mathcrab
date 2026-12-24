@@ -41,7 +41,7 @@ pub const SYMBOLIC_KEYWORDS: &[SymbolicPaletteItem] = &[
     },
     SymbolicPaletteItem {
         name: "factor",
-        description: "Factor a polynomial over the rationals",
+        description: "Factors of a polynomial; name a root such as √2, or real or complex, for more",
         modifier: false,
     },
     SymbolicPaletteItem {
@@ -91,7 +91,7 @@ pub const SYMBOLIC_KEYWORDS: &[SymbolicPaletteItem] = &[
     },
     SymbolicPaletteItem {
         name: "series",
-        description: "Taylor or Laurent series expansion",
+        description: "Taylor or Laurent series with this many terms",
         modifier: false,
     },
     SymbolicPaletteItem {
@@ -106,7 +106,7 @@ pub const SYMBOLIC_KEYWORDS: &[SymbolicPaletteItem] = &[
     },
     SymbolicPaletteItem {
         name: "confrac",
-        description: "Continued fraction expansion",
+        description: "Continued fraction as a vector or matrix; add fraction for the nested form",
         modifier: false,
     },
     SymbolicPaletteItem {

@@ -770,3 +770,53 @@ fn a_function_name_plots_the_function_over_the_axes() {
     assert_eq!(named.contour, called.contour);
     assert!(evaluate(Plot::plot3d(), "h").is_err(), "three arguments");
 }
+
+fn evaluated_3d(expression: &str, definitions: &[&str]) -> Trace3DGeometry {
+    let mut plot = Plot::plot3d();
+    plot.traces.push(TraceSpec::data(expression));
+    let env = env_with(definitions);
+    let evaluated = evaluate_plot_with_env(&plot, &env, &PlotLimits::default()).unwrap();
+    layout_plot(&evaluated, &PlotLayoutOptions::default()).unwrap();
+    evaluated.plot3d.unwrap().traces.remove(0).geometry
+}
+
+#[test]
+fn a_surface_over_two_ranges_has_a_node_for_each_pair() {
+    let definitions = ["u := 0..3", "v := 10, 20..50", "f(a, b) := a + b"];
+    let Trace3DGeometry::Surface { nx, ny, points } = evaluated_3d("f(u, v)", &definitions) else {
+        panic!("a surface");
+    };
+    assert_eq!((nx, ny), (4, 5));
+    assert_eq!(points[1], Point3::new(1.0, 10.0, 11.0));
+    assert_eq!(points[4 * 4 + 3], Point3::new(3.0, 50.0, 53.0));
+}
+
+#[test]
+fn a_vector_over_one_range_is_a_curve() {
+    let geometry = evaluated_3d("[cos(t); sin(t); t]", &["t := 0, 0.1..6"]);
+    assert_eq!(geometry.kind(), Trace3DKind::Curve);
+    assert_eq!(geometry.point_count(), 61);
+}
+
+#[test]
+fn a_contour_plot_over_ranges_covers_them() {
+    let mut plot = Plot::contour();
+    plot.traces.push(TraceSpec::data("u * v"));
+    let env = env_with(&["u := 0..3", "v := 10, 20..50"]);
+    let evaluated = evaluate_plot_with_env(&plot, &env, &PlotLimits::default()).unwrap();
+    let grid = evaluated.contour.unwrap().grid.unwrap();
+    assert_eq!((grid.nx, grid.ny), (4, 5));
+    let last = grid.node(3, 4).unwrap();
+    assert_eq!((last.x, last.y, last.z), (3.0, 50.0, 150.0));
+}
+
+#[test]
+fn a_surface_with_too_many_nodes_or_ranges_says_so() {
+    let mut plot = Plot::plot3d();
+    let env = env_with(&["u := 0..999", "v := 0..999", "w := 0..3"]);
+    for (expression, wanted) in [("u * v", "points of a surface"), ("u*v*w", "two range")] {
+        plot.traces = vec![TraceSpec::data(expression)];
+        let error = evaluate_plot_with_env(&plot, &env, &PlotLimits::default()).unwrap_err();
+        assert!(error.to_string().contains(wanted), "{error}");
+    }
+}

@@ -1045,9 +1045,8 @@ impl Poly {
     /// Univariate polynomials are factored by extracting rational content,
     /// square-free decomposition, rational roots and degree-two factors over
     /// `Q`; residual higher-degree factors are returned as valid factors.
-    /// Multivariate requests support monomial/common-content extraction and
-    /// univariate residuals, and return `Unsupported` for non-trivial
-    /// multivariate factorization.
+    /// Polynomials in several variables are factored up to a moderate size,
+    /// and return `Unsupported` beyond it.
     pub fn factor(
         &self,
         budget: &SymbolicBudget,
@@ -1101,10 +1100,164 @@ impl Poly {
             output.extend(factors);
             return Ok(output);
         }
-        Err(SymbolicError::Unsupported {
+        if let Some((first, second, coefficients)) = residual.homogeneous_pair() {
+            let (content, dense_factors) = factor_univariate_dense(&coefficients, budget, cancel)?;
+            if content != ExactRational::one() {
+                output.push((Poly::constant(content), 1));
+            }
+            for (dense, multiplicity) in dense_factors {
+                let degree = dense.len() - 1;
+                let mut terms = Vec::with_capacity(dense.len());
+                for (power, coefficient) in dense.into_iter().enumerate() {
+                    if coefficient.is_zero() {
+                        continue;
+                    }
+                    let powers = [(&first, power), (&second, degree - power)]
+                        .into_iter()
+                        .filter(|(_, power)| *power > 0)
+                        .map(|(symbol, power)| (symbol.clone(), power as u32))
+                        .collect();
+                    terms.push((Monomial::new(powers)?, coefficient));
+                }
+                output.push((Poly::from_terms(terms)?, multiplicity));
+            }
+            return Ok(output);
+        }
+        output.extend(residual.factor_by_substitution(budget, cancel)?);
+        Ok(output)
+    }
+
+    /// Factor a polynomial in several variables by Kronecker's method: every
+    /// variable becomes a power of one, so far apart that the exponents can be
+    /// read back, and products of the factors found there are tried by exact
+    /// division.
+    fn factor_by_substitution(
+        &self,
+        budget: &SymbolicBudget,
+        cancel: &dyn CancelFlag,
+    ) -> Result<Vec<(Poly, u32)>, SymbolicError> {
+        const MAX_DEGREE: u32 = 160;
+        const MAX_PIECES: usize = 12;
+        let unsupported = || SymbolicError::Unsupported {
             operation: "factor",
-            reason: "non-trivial multivariate factorization is not supported".into(),
-        })
+            reason: "the polynomial is too large to factor".into(),
+        };
+        let variables: Vec<(Symbol, u32)> = self
+            .variables()
+            .into_iter()
+            .map(|variable| {
+                let base = self.degree_in(&variable) + 1;
+                (variable, base)
+            })
+            .collect();
+        let size = variables
+            .iter()
+            .try_fold(1u32, |size, (_, base)| size.checked_mul(*base))
+            .filter(|size| *size <= MAX_DEGREE)
+            .ok_or_else(unsupported)?;
+        let mut coefficients = vec![ExactRational::zero(); size as usize];
+        for (monomial, coefficient) in self.terms() {
+            let mut stride = 1;
+            let mut at = 0;
+            for (variable, base) in &variables {
+                at += monomial.exponent(variable) * stride;
+                stride *= base;
+            }
+            coefficients[at as usize] = *coefficient;
+        }
+        uni_trim(&mut coefficients);
+        let read_back = |dense: &[ExactRational]| {
+            let mut terms = Vec::new();
+            for (at, coefficient) in (0u32..).zip(dense) {
+                if coefficient.is_zero() {
+                    continue;
+                }
+                let mut rest = at;
+                let mut powers = Vec::with_capacity(variables.len());
+                for (variable, base) in &variables {
+                    if rest % base > 0 {
+                        powers.push((variable.clone(), rest % base));
+                    }
+                    rest /= base;
+                }
+                terms.push((Monomial::new(powers)?, *coefficient));
+            }
+            Poly::from_terms(terms)
+        };
+        let (content, found) = factor_univariate_dense(&coefficients, budget, cancel)?;
+        let mut pieces: Vec<Vec<ExactRational>> = found
+            .into_iter()
+            .flat_map(|(dense, count)| std::iter::repeat_n(dense, count as usize))
+            .collect();
+        if pieces.len() > MAX_PIECES {
+            return Err(unsupported());
+        }
+        let mut rest = self.scale(content.recip(budget)?, budget, cancel)?;
+        let mut factors: Vec<(Poly, u32)> = Vec::new();
+        let mut add = |factor: Poly| match factors.iter_mut().find(|(known, _)| *known == factor) {
+            Some((_, count)) => *count += 1,
+            None => factors.push((factor, 1)),
+        };
+        'search: loop {
+            let mut choices: Vec<u32> = (1..1u32 << pieces.len()).collect();
+            choices.retain(|mask| mask.count_ones() as usize * 2 <= pieces.len());
+            choices.sort_by_key(|mask| mask.count_ones());
+            for mask in choices {
+                checkpoint(cancel)?;
+                let mut product = vec![ExactRational::one()];
+                for (index, piece) in pieces.iter().enumerate() {
+                    if mask >> index & 1 == 1 {
+                        product = uni_mul(&product, piece, budget, cancel)?;
+                    }
+                }
+                let candidate = read_back(&product)?;
+                // An oversized division is no factor.
+                let Ok((quotient, remainder)) = rest.div_rem(&candidate, budget, cancel) else {
+                    continue;
+                };
+                if !remainder.is_zero() {
+                    continue;
+                }
+                add(candidate);
+                rest = quotient;
+                let mut index = 0;
+                pieces.retain(|_| {
+                    index += 1;
+                    mask >> (index - 1) & 1 == 0
+                });
+                continue 'search;
+            }
+            break;
+        }
+        if let Some(value) = rest.as_constant() {
+            let content = content.mul(value, budget)?;
+            if content != ExactRational::one() {
+                factors.push((Poly::constant(content), 1));
+            }
+        } else {
+            add(rest);
+            if content != ExactRational::one() {
+                factors.push((Poly::constant(content), 1));
+            }
+        }
+        Ok(factors)
+    }
+
+    /// Coefficients by powers of the first of two variables, when all terms
+    /// have the same degree and both variables reach it: `x^2 - 2*y^2`.
+    pub(crate) fn homogeneous_pair(&self) -> Option<(Symbol, Symbol, Vec<ExactRational>)> {
+        let mut variables = self.variables().into_iter();
+        let (first, second) = (variables.next()?, variables.next()?);
+        let degree = self.total_degree();
+        let same = |(monomial, _): (&Monomial, _)| monomial.total_degree() == u64::from(degree);
+        if variables.next().is_some() || !self.terms().all(same) {
+            return None;
+        }
+        let mut coefficients = vec![ExactRational::zero(); degree as usize + 1];
+        for (monomial, coefficient) in self.terms() {
+            coefficients[monomial.exponent(&first) as usize] = *coefficient;
+        }
+        (!coefficients[degree as usize].is_zero()).then_some((first, second, coefficients))
     }
 
     /// Convert the polynomial back to a canonical expression.
@@ -1475,6 +1628,24 @@ pub(crate) fn uni_div_rem(
     uni_trim(&mut quotient);
     term_limit(quotient.len(), budget)?;
     Ok((quotient, remainder))
+}
+
+fn uni_mul(
+    a: &[ExactRational],
+    b: &[ExactRational],
+    budget: &SymbolicBudget,
+    cancel: &dyn CancelFlag,
+) -> Result<Vec<ExactRational>, SymbolicError> {
+    let mut product = vec![ExactRational::zero(); a.len() + b.len() - 1];
+    for (i, left) in a.iter().enumerate() {
+        checkpoint(cancel)?;
+        for (j, right) in b.iter().enumerate() {
+            if !left.is_zero() && !right.is_zero() {
+                product[i + j] = product[i + j].add(left.mul(*right, budget)?, budget)?;
+            }
+        }
+    }
+    Ok(product)
 }
 
 pub(crate) fn uni_div_exact(

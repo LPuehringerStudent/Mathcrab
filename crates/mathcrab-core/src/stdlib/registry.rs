@@ -3467,8 +3467,8 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
     FunctionDoc::new(
         "Odesolve",
         DifferentialEquations,
-        "Odesolve(y(x), b, [intvls])",
-        "Solve the differential equations and conditions of a solve block up to x = b. Returns the solution as a function.",
+        "Odesolve(y(x), b, [intvls], [method])",
+        "Solve the differential equations and conditions of a solve block up to x = b. Returns the solution as a function. The method is \"adams/bdf\", \"fixed\", \"adaptive\" or \"radau\".",
     ),
     FunctionDoc::new(
         "Pdesolve",

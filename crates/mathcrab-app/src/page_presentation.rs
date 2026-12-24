@@ -308,6 +308,36 @@ pub fn resolved_paragraph_to_rich_text(
     )
 }
 
+/// Where the values of fields are in [`resolved_paragraph_to_rich_text`]:
+/// paragraph and range in its flattened text.
+pub fn field_ranges(
+    paragraph: &ResolvedHeaderFooterParagraph,
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    let mut ranges = Vec::new();
+    let (mut line, mut at) = (0, 0);
+    for run in &paragraph.runs {
+        let (text, is_field) = match run {
+            ResolvedHeaderFooterRun::Text { text, .. } => (text, false),
+            ResolvedHeaderFooterRun::Field { value, .. } => (value, true),
+            ResolvedHeaderFooterRun::Math { .. } => {
+                at += crate::rich_text_editor::EMBEDDED_MATH_MARKER.len_utf8();
+                continue;
+            }
+            ResolvedHeaderFooterRun::Image { .. } => continue,
+        };
+        for (index, part) in text.split('\n').enumerate() {
+            if index > 0 {
+                (line, at) = (line + 1, 0);
+            }
+            if is_field {
+                ranges.push((line, at..at + part.len()));
+            }
+            at += part.len();
+        }
+    }
+    ranges
+}
+
 /// Statement and character style of every math run in a header/footer
 /// paragraph, keyed by embedded math id.
 pub type HeaderFooterMathStyles = BTreeMap<u64, (Statement, TextRunStyle)>;
@@ -663,10 +693,8 @@ fn layout_placed_paragraph(
             inner: measurer,
             math: &math,
         },
-        &RichTextLayoutOptions {
-            skip_caret_stops: true,
-            ..RichTextLayoutOptions::default()
-        },
+        // With caret stops: the spell check marks single words.
+        &RichTextLayoutOptions::default(),
     );
     PlacedHeaderFooterParagraph {
         paragraph: index,
@@ -872,10 +900,7 @@ pub fn layout_header_footer_band(
                     inner: measurer,
                     math: &math,
                 },
-                &RichTextLayoutOptions {
-                    skip_caret_stops: true,
-                    ..RichTextLayoutOptions::default()
-                },
+                &RichTextLayoutOptions::default(),
             );
             let height = layout.height.max(font_size);
             (HeaderFooterCellContent::Text(layout), height)

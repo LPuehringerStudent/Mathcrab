@@ -41,15 +41,56 @@ pub(super) fn fresh_document(preferences: &Preferences) -> (Document, Option<Str
     (MathcrabApp::blank_document(&preferences.page_setup), error)
 }
 
+/// Name of worksheets that were not saved and have no title.
+const UNTITLED: &str = "Untitled";
+
+/// The number in `Untitled` (1), `Untitled 2` and so on.
+fn untitled_number(name: &str) -> Option<usize> {
+    match name.strip_prefix(UNTITLED)? {
+        "" => Some(1),
+        number => {
+            let number = number.strip_prefix(' ')?;
+            let plain =
+                number.bytes().all(|byte| byte.is_ascii_digit()) && !number.starts_with('0');
+            number.parse().ok().filter(|number| plain && *number > 1)
+        }
+    }
+}
+
+fn is_untitled(name: &str) -> bool {
+    untitled_number(name).is_some()
+}
+
 impl MathcrabApp {
+    /// Tell new worksheets apart: `Untitled`, `Untitled 2`, `Untitled 3`, with
+    /// the first number that no other open worksheet has.
+    ///
+    /// `replaced` is the tab the document takes over, if any.
+    pub(super) fn number_untitled(&self, document: &mut Document, replaced: Option<usize>) {
+        if document.source().is_some() || !is_untitled(&document.display_name()) {
+            return;
+        }
+        let used: Vec<usize> = (0..self.workspace.len())
+            .filter(|index| Some(*index) != replaced)
+            .filter_map(|index| untitled_number(&self.tab_title(index)?))
+            .collect();
+        let free = (1..).find(|number| !used.contains(number));
+        document.worksheet.title = match free {
+            Some(number) if number > 1 => format!("{UNTITLED} {number}"),
+            _ => UNTITLED.to_owned(),
+        };
+    }
+
     /// Folder with the user's templates.
     pub fn templates_folder(&self) -> Option<PathBuf> {
         templates::folder_for_preferences(self.prefs_path.as_deref()?)
     }
 
     /// Show the document as a new worksheet, in this tab if it is unused.
-    pub(super) fn show_new_document(&mut self, document: Document) {
+    pub(super) fn show_new_document(&mut self, mut document: Document) {
         if self.document_is_pristine_blank() && !self.workspace.is_empty() {
+            let here = self.workspace.active_index();
+            self.number_untitled(&mut document, Some(here));
             self.apply_loaded_document(document);
         } else {
             self.open_document_in_new_tab(document);
@@ -193,7 +234,7 @@ impl MathcrabApp {
     pub(super) fn open_save_as_template(&mut self) {
         let name = self.document.display_name();
         let name = match Path::new(&name).file_stem() {
-            Some(stem) if name != "Untitled" => stem.to_string_lossy().into_owned(),
+            Some(stem) if !is_untitled(&name) => stem.to_string_lossy().into_owned(),
             _ => String::new(),
         };
         self.save_as_template = Some(SaveAsTemplate {

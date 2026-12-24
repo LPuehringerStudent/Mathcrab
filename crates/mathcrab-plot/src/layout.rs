@@ -1,5 +1,8 @@
 //! Deterministic layout and drawing primitives in document points.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+
 use mathcrab_core::{Environment, lookup_unit_info};
 
 use crate::error::PlotError;
@@ -1393,7 +1396,16 @@ impl TraceDrawing<'_> {
         // Rounding must not remove a point on the edge.
         const EDGE: f64 = 1.0e-6;
         let area = self.area;
+        // Equal symbols on top of each other look like one.
+        const MANY: usize = 4096;
+        const STEP: f64 = 0.25;
+        let many = segments.iter().map(Vec::len).sum::<usize>() > MANY;
+        let mut drawn = HashSet::new();
         for point in segments.iter().flatten() {
+            let place = ((point.x / STEP) as i64, (point.y / STEP) as i64);
+            if many && !drawn.insert(place) {
+                continue;
+            }
             let nearest = Point::new(
                 point.x.clamp(area.left(), area.right()),
                 point.y.clamp(area.top(), area.bottom()),
@@ -1614,13 +1626,42 @@ fn emit_polylines(segments: &[Vec<Point>], area: Rect, stroke: Stroke, ops: &mut
         return;
     }
     for segment in segments {
-        for clipped in clip_polyline(segment, area) {
+        for clipped in clip_polyline(&thinned(segment), area) {
             ops.push(PlotDrawOp::Polyline {
                 points: clipped,
                 stroke,
             });
         }
     }
+}
+
+/// Points of a line that covers the same places with fewer points. As long as
+/// a line stays within a fraction of a point across, only its ends and its
+/// lowest and highest place are visible.
+fn thinned(segment: &[Point]) -> Cow<'_, [Point]> {
+    const MANY: usize = 4096;
+    const WIDTH: f64 = 0.25;
+    if segment.len() <= MANY {
+        return Cow::Borrowed(segment);
+    }
+    let column = |point: &Point| (point.x / WIDTH).floor();
+    let mut out = Vec::new();
+    for run in segment.chunk_by(|a, b| column(a) == column(b)) {
+        let extreme = |sign: f64| {
+            let height = |index: &usize| sign * run[*index].y;
+            (0..run.len()).max_by(|a, b| height(a).total_cmp(&height(b)))
+        };
+        let mut kept = [Some(0), extreme(1.0), extreme(-1.0), Some(run.len() - 1)];
+        kept.sort_unstable();
+        let mut last = None;
+        for index in kept.into_iter().flatten() {
+            if last != Some(index) {
+                out.push(run[index]);
+                last = Some(index);
+            }
+        }
+    }
+    Cow::Owned(out)
 }
 
 fn step_points(segment: &[Point]) -> Vec<Point> {

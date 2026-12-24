@@ -18,7 +18,7 @@ use crate::solvers::{
 };
 use crate::value::{FunctionValue, Value};
 
-use super::equations::positive_count;
+use super::equations::{method_by_name, positive_count};
 use super::{Environment, EvalContext, wrong_arity};
 
 /// Intervals `Odesolve` uses unless told otherwise.
@@ -536,7 +536,7 @@ struct Sample {
 impl Environment {
     /// Solve the differential equations of a solve block.
     ///
-    /// `call` is `Odesolve(y(x), b, [intervals])` or
+    /// `call` is `Odesolve(y(x), b, [intervals], ["method"])` or
     /// `Pdesolve(u, x, xrange, t, trange, [xpts], [tpts])` as written, and
     /// `equations` are the constraints of the block: the equations and their
     /// initial and boundary conditions. The result lists every unknown with
@@ -565,6 +565,10 @@ impl Environment {
         equations: &[Equation],
         ctx: &EvalContext<'_>,
     ) -> Result<Vec<(String, Value)>, ValueError> {
+        let (args, method) = match args {
+            [args @ .., Expr::String(method)] => (args, method_by_name(method)?),
+            _ => (args, OdeMethod::AdamsBdf),
+        };
         // Older worksheets write `Odesolve(x, b)` or `Odesolve(y, x, b)`.
         let (functions, var, rest) = match args {
             [functions, Expr::Ident(var), rest @ ..] if !rest.is_empty() => {
@@ -890,13 +894,7 @@ impl Environment {
             }
             Err(error) => return Err(error),
         };
-        let table = integrate(
-            &initial,
-            (start, end),
-            intervals,
-            OdeMethod::AdamsBdf,
-            self.tol,
-        )?;
+        let table = integrate(&initial, (start, end), intervals, method, self.tol)?;
         let Value::Matrix(table) = table else {
             return Err(invalid("the equations have no solution"));
         };
@@ -1405,7 +1403,11 @@ pub fn is_differential_block_call(call: &Expr) -> bool {
     match NameLabel::base(name).to_ascii_lowercase().as_str() {
         "pdesolve" => true,
         "odesolve" => {
-            args.len() <= 3 || matches!(args.as_slice(), [_, Expr::Ident(_), _, Expr::Number(_)])
+            let args = match args.as_slice() {
+                [args @ .., Expr::String(_)] if args.len() <= 4 => args,
+                args => args,
+            };
+            args.len() <= 3 || matches!(args, [_, Expr::Ident(_), _, Expr::Number(_)])
         }
         _ => false,
     }

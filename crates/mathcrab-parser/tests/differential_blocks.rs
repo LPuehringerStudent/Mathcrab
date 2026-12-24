@@ -325,3 +325,32 @@ fn mistakes_are_explained() {
     let error = outside.eval(&expression("y(2)")).unwrap_err().to_string();
     assert!(error.contains("inside its interval"), "{error}");
 }
+
+#[test]
+fn a_text_as_the_last_argument_chooses_the_method() {
+    let block = |call: &str| {
+        let constraints = ["y'(x) == -y(x)", "y(0) == 1"];
+        solve(&[], &constraints, call)
+    };
+    for method in ["adams/bdf", "Fixed", "adaptive", "Radau"] {
+        for call in ["Odesolve(y(x), 2", "Odesolve(y(x), 2, 500"] {
+            let call = format!("{call}, \"{method}\")");
+            assert_value(&block(&call).solved(), "y(2)", (-2.0_f64).exp(), 1e-3);
+        }
+    }
+    let error = block("Odesolve(y(x), 2, \"euler\")").error();
+    assert!(
+        error.contains("euler") && error.contains("\"radau\""),
+        "{error}"
+    );
+    // The fixed method takes the steps it is told to.
+    let coarse = |method: &str| {
+        let env = block(&format!("Odesolve(y(x), 2, 2, \"{method}\")")).solved();
+        let error = expression(&format!("abs(y(2) - {})", (-2.0_f64).exp()));
+        match env.eval(&error) {
+            Ok(Value::Number(error)) => error.re(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(coarse("fixed") > 10.0 * coarse("adaptive"));
+}
