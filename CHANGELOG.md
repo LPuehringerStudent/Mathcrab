@@ -371,6 +371,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`g` is now standard gravity, 9.80665 m/s², as in Mathcad, and the gram is
   `gm`.** Worksheets that use `g` for grams give different results until it is
   changed to `gm`. `kg`, `mg` and the other prefixed grams stay the same (#212).
+- `Backspace` or `Delete` in an already empty math or text block removes the
+  block and puts the crosshair in its place, so typing starts a new one there.
+  Header and footer items and a solve block without equations work the same way.
+  The key press that deletes the last character never removes the block, even
+  when the key is held down, and one undo brings the block back (#193).
+- Leaving an empty math or text block removes it, also when it is a text block or
+  had content before; so far only new math regions were removed (#193).
 - Blocks can no longer be in the page margins, only headers and footers. Moving,
   resizing, pasting and inserting stop at the margin. Math that gets too wide
   while typing moves to the left and then gets a smaller font, text wraps, and
