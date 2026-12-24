@@ -1481,6 +1481,52 @@ where
     solve_ode((y0, x0, x1), n, rhs, OdeMethod::Stiffb, extras, tol)
 }
 
+/// Weights of the cubic through the four grid points around `x`, and the index
+/// of the first of them. `position(i)` is the location of grid point `i` of
+/// `count`, in increasing or decreasing order.
+fn cubic_weights(
+    x: f64,
+    count: usize,
+    position: impl Fn(usize) -> Result<f64, ValueError>,
+) -> Result<(usize, [f64; 4], usize), ValueError> {
+    let (first, last) = (position(0)?, position(count - 1)?);
+    let slack = 1e-12 * (1.0 + first.abs().max(last.abs()));
+    if x < first.min(last) - slack || x > first.max(last) + slack {
+        return Err(invalid_argument(
+            "the solution of the differential equation is only known inside its interval",
+        ));
+    }
+    let ascending = last >= first;
+    let (mut low, mut high) = (0, count - 1);
+    while high - low > 1 {
+        let middle = usize::midpoint(low, high);
+        if (position(middle)? <= x) == ascending {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let used = count.min(4);
+    let start = low.saturating_sub(1).min(count - used);
+    let mut points = [0.0; 4];
+    for (index, point) in points.iter_mut().enumerate().take(used) {
+        *point = position(start + index)?;
+    }
+    let mut weights = [0.0; 4];
+    for (i, weight) in weights.iter_mut().enumerate().take(used) {
+        *weight = 1.0;
+        for j in (0..used).filter(|j| *j != i) {
+            if points[i] == points[j] {
+                return Err(invalid_argument(
+                    "ODE solution independent-variable grid contains duplicate points",
+                ));
+            }
+            *weight *= (x - points[j]) / (points[i] - points[j]);
+        }
+    }
+    Ok((start, weights, used))
+}
+
 /// Interpolate an ODE solution matrix produced by the ODE solver wrappers at
 /// independent-variable value `t`.
 ///
@@ -1494,137 +1540,117 @@ pub fn interpolate_solution(table: &Value, t: &Value) -> Result<Value, ValueErro
             found: table.kind(),
         });
     };
-    if matrix.rows < 2 || matrix.cols < 2 {
+    let (rows, cols) = (matrix.rows, matrix.cols);
+    if rows < 2 || cols < 2 {
         return Err(invalid_argument(
             "ODE solution matrix must have at least two rows and columns",
         ));
     }
-    let rows = matrix.rows;
-    let cols = matrix.cols;
-    let mut xs = Vec::with_capacity(rows);
-    let mut x_meta: Option<ScalarMeta> = None;
-    let mut state_metas: Option<Vec<ScalarMeta>> = None;
-    let mut states: Vec<Vec<f64>> = vec![Vec::with_capacity(rows); cols - 1];
-    for row in 0..rows {
-        let x_cell = &matrix.data[row * cols];
-        let (x_value, meta) = ScalarMeta::from_value(x_cell, "a real scalar")?;
-        if let Some(existing) = &x_meta {
-            if existing.dim != meta.dim {
-                return Err(ValueError::DimensionMismatch);
-            }
-        } else {
-            x_meta = Some(meta);
-        }
-        xs.push(x_value);
-        if state_metas.is_none() {
-            let mut metas = Vec::with_capacity(cols - 1);
-            for col in 1..cols {
-                let (_, meta) =
-                    ScalarMeta::from_value(&matrix.data[row * cols + col], "a real scalar")?;
-                metas.push(meta);
-            }
-            state_metas = Some(metas);
-        }
-        for col in 1..cols {
-            states[col - 1].push(real_si(&matrix.data[row * cols + col], "a real scalar")?);
-        }
-    }
-    let x_meta = x_meta.unwrap();
-    let state_metas = state_metas.unwrap();
-    let (t_si, t_meta) = ScalarMeta::from_value(t, "a real scalar")?;
-    if t_meta.dim != x_meta.dim {
+    let cell = |row: usize, col: usize| {
+        ScalarMeta::from_value(&matrix.data[row * cols + col], "a real scalar")
+    };
+    let (x, meta) = ScalarMeta::from_value(t, "a real scalar")?;
+    // A plain zero fits every unit.
+    if meta.dim != cell(0, 0)?.1.dim && x != 0.0 {
         return Err(ValueError::DimensionMismatch);
     }
-    let ascending = xs[rows - 1] >= xs[0];
-    if ascending {
-        if t_si < xs[0] - 1e-12 * (1.0 + xs[0].abs())
-            || t_si > xs[rows - 1] + 1e-12 * (1.0 + xs[rows - 1].abs())
-        {
-            return Err(invalid_argument(
-                "Odesolve evaluation point is outside the solution interval",
-            ));
-        }
-    } else if t_si > xs[0] + 1e-12 * (1.0 + xs[0].abs())
-        || t_si < xs[rows - 1] - 1e-12 * (1.0 + xs[rows - 1].abs())
-    {
-        return Err(invalid_argument(
-            "Odesolve evaluation point is outside the solution interval",
-        ));
-    }
-    // Locate the containing interval.
-    let mut interval = 0usize;
-    for row in 0..rows - 1 {
-        let (lo, hi) = if ascending {
-            (xs[row], xs[row + 1])
-        } else {
-            (xs[row + 1], xs[row])
-        };
-        if t_si >= lo && t_si <= hi {
-            interval = row;
-            break;
-        }
-        if row == rows - 2 {
-            interval = row;
-        }
-    }
-    let start = if rows >= 4 {
-        interval.saturating_sub(1).min(rows - 4)
-    } else {
-        0
-    };
-    let count = rows.min(4);
+    let (start, weights, used) = cubic_weights(x, rows, |row| Ok(cell(row, 0)?.0))?;
     let mut output = Vec::with_capacity(cols - 1);
-    for (state_index, values) in states.iter().enumerate() {
-        let mut interpolated = 0.0;
-        for i in 0..count {
-            let idx = start + i;
-            let mut basis = 1.0;
-            for j in 0..count {
-                if i == j {
-                    continue;
-                }
-                let other = start + j;
-                let denom = xs[idx] - xs[other];
-                if denom == 0.0 {
-                    return Err(invalid_argument(
-                        "ODE solution independent-variable grid contains duplicate points",
-                    ));
-                }
-                basis *= (t_si - xs[other]) / denom;
-            }
-            interpolated += basis * values[idx];
+    for col in 1..cols {
+        let mut sum = 0.0;
+        for (index, weight) in weights.iter().enumerate().take(used) {
+            sum += weight * cell(start + index, col)?.0;
         }
-        if !interpolated.is_finite() {
+        if !sum.is_finite() {
             return Err(ValueError::NonFiniteResult);
         }
-        output.push(state_metas[state_index].to_value(interpolated)?);
+        output.push(cell(0, col)?.1.to_value(sum)?);
     }
     if output.len() == 1 {
-        Ok(output.into_iter().next().unwrap())
+        Ok(output.remove(0))
     } else {
         Value::vector(output)
     }
 }
 
+/// Interpolate a solution `u(x, t)` stored with one row per position and one
+/// column per time. `grid` holds the first and last position and time.
+pub(crate) fn interpolate_field(
+    table: &Value,
+    grid: &Value,
+    at: [&Value; 2],
+) -> Result<Value, ValueError> {
+    let (Value::Matrix(matrix), Value::Vector(grid)) = (table, grid) else {
+        return Err(invalid_argument("the solution has no table"));
+    };
+    let axis = |axis: usize, count: usize| {
+        let ends = grid.get(2 * axis..2 * axis + 2).unwrap_or_default();
+        let [first, last] = ends else {
+            return Err(invalid_argument("the solution has no grid"));
+        };
+        let (first, meta) = ScalarMeta::from_value(first, "a real scalar")?;
+        let (last, _) = ScalarMeta::from_value(last, "a real scalar")?;
+        let (value, own) = ScalarMeta::from_value(at[axis], "a real scalar")?;
+        if own.dim != meta.dim && value != 0.0 {
+            return Err(ValueError::DimensionMismatch);
+        }
+        let width = (last - first) / (count - 1) as f64;
+        cubic_weights(value, count, |index| Ok(first + width * index as f64))
+    };
+    let (row, row_weights, rows) = axis(0, matrix.rows)?;
+    let (col, col_weights, cols) = axis(1, matrix.cols)?;
+    let mut sum = 0.0;
+    for (i, a) in row_weights.iter().enumerate().take(rows) {
+        for (j, b) in col_weights.iter().enumerate().take(cols) {
+            let cell = &matrix.data[(row + i) * matrix.cols + col + j];
+            sum += a * b * real_si(cell, "a real scalar")?;
+        }
+    }
+    let (_, meta) = ScalarMeta::from_value(&matrix.data[0], "a real scalar")?;
+    meta.to_value(sum)
+}
+
+/// Function `name(params)` that reads its values from captured tables.
+fn table_function(name: &str, params: &[&str], tables: Vec<(&str, Value)>) -> Value {
+    let ident = |name: &str| Expr::Ident(name.to_string());
+    let args = tables.iter().map(|(table, _)| ident(table));
+    let body = Expr::Call {
+        name: SOLUTION_LOOKUP.to_string(),
+        args: args
+            .chain(params.iter().map(|param| ident(param)))
+            .collect(),
+    };
+    let captured: HashMap<String, Value> = tables
+        .into_iter()
+        .map(|(name, table)| (name.to_string(), table))
+        .collect();
+    Value::Function(Arc::new(FunctionValue::new(
+        Some(name.to_string()),
+        params.iter().map(ToString::to_string).collect(),
+        Arc::new(body),
+        Arc::new(captured),
+    )))
+}
+
+/// Name of the call in the body of solution functions.
+pub(crate) const SOLUTION_LOOKUP: &str = "__solution";
+
 /// Build an interpolated callable function value (`Value::Function`) from an
 /// ODE solution matrix, matching the `Odesolve` helper behavior.
 pub fn odesolve_from_table(table: Value) -> Result<Value, ValueError> {
-    let mut captured = HashMap::new();
-    captured.insert("__odesolve_table".to_string(), table);
-    let body = Expr::Call {
-        name: "__odesolve_interp".to_string(),
-        args: vec![
-            Expr::Ident("__odesolve_table".to_string()),
-            Expr::Ident("t".to_string()),
-        ],
-    };
-    let function = FunctionValue::new(
-        Some("y".to_string()),
-        vec!["t".to_string()],
-        Arc::new(body),
-        Arc::new(captured),
-    );
-    Ok(Value::Function(Arc::new(function)))
+    Ok(solution_function("y", "t", table))
+}
+
+/// Solution `name(var)` of an ordinary differential equation.
+pub(crate) fn solution_function(name: &str, var: &str, table: Value) -> Value {
+    table_function(name, &[var], vec![("__solution_table", table)])
+}
+
+/// Solution `name(x, t)` of a partial differential equation, with the tables
+/// that [`interpolate_field`] reads.
+pub(crate) fn solution_field(name: &str, vars: [&str; 2], table: Value, grid: Value) -> Value {
+    let tables = vec![("__solution_table", table), ("__solution_grid", grid)];
+    table_function(name, &vars, tables)
 }
 
 /// Integrate an ODE and return an interpolated callable function `y(t)`

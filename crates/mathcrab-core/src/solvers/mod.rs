@@ -33,18 +33,20 @@ pub mod root;
 pub mod solve_block;
 
 pub(crate) use ode::{
-    Derivative, StateMetas, odesolve_with, shoot, solve_ode_with, store_derivative,
+    Derivative, SOLUTION_LOOKUP, StateMetas, interpolate_field, odesolve_with, shoot,
+    solution_field, solution_function, solve_ode_with, store_derivative,
 };
 pub use ode::{
     JacobianFunction, OdeExtras, OdeMethod, bvalfit_value, interpolate_solution, odesolve_function,
     radau_value, rkadapt_value, rkfixed_value, sbval_value, solve_ode, statespace_value,
     stiffb_value, stiffr_value,
 };
-pub(crate) use pde::{Edge, LineProblem};
+pub(crate) use pde::{Edge, LineProblem, MIN_SPACE_POINTS, parse_interval};
 pub use pde::{PdeGrid, numol_value};
 pub use poisson::{multigrid, relax};
 pub use polyroots::polyroots;
 pub use root::{root_bracketed, root_guess_or_bracket, root_unbracketed};
+pub(crate) use solve_block::solve_linear;
 pub use solve_block::{
     SolveBlockSpec, SolveCall, SolveConstraint, SolveConstraintKind, SolveGuess, SolveResult,
     solve_block,

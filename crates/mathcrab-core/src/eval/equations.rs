@@ -59,7 +59,7 @@ impl<'a> Options<'a> {
     }
 }
 
-fn positive_count(value: &Value, name: &str) -> Result<usize, ValueError> {
+pub(super) fn positive_count(value: &Value, name: &str) -> Result<usize, ValueError> {
     let raw = integer_bound(value, "number of steps")?;
     if raw <= 0 {
         return Err(ValueError::InvalidArgument(format!(
@@ -114,7 +114,6 @@ pub(super) fn is_equation_builtin(name: &str) -> bool {
             | "multigrid"
             | "numol"
             | "odesolve"
-            | "__odesolve_interp"
     )
 }
 
@@ -349,10 +348,6 @@ impl Environment {
                     method,
                     self.tol,
                 )
-            }
-            "__odesolve_interp" => {
-                arity(2..=2, "2")?;
-                solvers::interpolate_solution(&args[0], &args[1])
             }
             _ => Err(ValueError::UnknownFunction(name.to_string())),
         }

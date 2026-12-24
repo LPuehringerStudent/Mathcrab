@@ -135,8 +135,9 @@ pub(crate) struct Point<'a> {
 /// Right-hand side: time derivatives, then residuals of algebraic equations.
 type RightHandSide<'a> = dyn FnMut(&Point<'_>, &mut [f64]) -> Result<(), ValueError> + 'a;
 
-/// Given values at the left and the right end for a time.
-type EdgeValues<'a> = dyn FnMut(f64, &mut [[f64; 2]]) -> Result<(), ValueError> + 'a;
+/// Given values at the left and the right end for a time. They may depend on
+/// the unknowns at both ends, the second argument.
+type EdgeValues<'a> = dyn FnMut(f64, [&[f64]; 2], &mut [[f64; 2]]) -> Result<(), ValueError> + 'a;
 
 /// A system on a line of points, in SI magnitudes.
 pub(crate) struct LineProblem<'a> {
@@ -218,13 +219,17 @@ impl<'a, 'b> Lines<'a, 'b> {
     }
 
     /// Fetch the given values at both ends for time `t`.
-    fn update_edges(&mut self, t: f64) -> Result<(), ValueError> {
-        (self.problem.edge_values)(t, &mut self.given)
+    fn update_edges(&mut self, t: f64, state: &[f64]) -> Result<(), ValueError> {
+        let ends = [
+            &state[..self.unknowns],
+            &state[state.len() - self.unknowns..],
+        ];
+        (self.problem.edge_values)(t, ends, &mut self.given)
     }
 
     /// Evaluate all equations at time `t` into `out`.
     fn eval(&mut self, t: f64, state: &[f64], out: &mut [f64]) -> Result<(), ValueError> {
-        self.update_edges(t)?;
+        self.update_edges(t, state)?;
         let (unknowns, last) = (self.unknowns, self.problem.points - 1);
         for (point, out) in out.chunks_exact_mut(unknowns).enumerate() {
             let side = match point {
@@ -524,7 +529,10 @@ impl LineProblem<'_> {
 }
 
 /// Two ends in increasing order.
-fn parse_interval(value: &Value, name: &str) -> Result<((f64, f64), ScalarMeta), ValueError> {
+pub(crate) fn parse_interval(
+    value: &Value,
+    name: &str,
+) -> Result<((f64, f64), ScalarMeta), ValueError> {
     let ends = parse_plain_vector(value, "a vector with two real numbers")?;
     let [(start, meta), (end, other)] = ends.as_slice() else {
         return Err(invalid_argument(format!(
@@ -674,7 +682,7 @@ where
             }
             Ok(())
         }),
-        edge_values: Box::new(|t, out| {
+        edge_values: Box::new(|t, _, out| {
             if given.iter().flatten().all(|edge| *edge == Edge::Free) {
                 return Ok(());
             }

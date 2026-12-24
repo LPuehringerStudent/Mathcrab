@@ -1636,6 +1636,7 @@ impl<'a> Sampler<'a> {
     }
 
     pub(super) fn sample(&self, sample: Value) -> Result<Value, ValueError> {
+        self.env.check_stopped()?;
         let finish = |result: f64, unit: &Unit| Some(unit.value(result));
         let compiled = match &sample {
             Value::Number(Number::Real(x)) => self.run(*x, None, Dimension::DIMENSIONLESS, finish),

@@ -2,6 +2,7 @@
 
 mod compiled;
 mod derivative;
+mod differential_block;
 mod equations;
 mod lanes;
 mod quick;
@@ -13,7 +14,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{E, PI};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use mathcrab_io::{
     CellValue as IoCellValue, CsvReadOptions, CsvWriteOptions, ExcelSheet, IoPolicy,
@@ -49,6 +50,7 @@ use crate::value::{
     Value, ValueKind, is_scalar_element,
 };
 use compiled::{CompiledLoop, LoopEnd, Sampler};
+pub use differential_block::{Equation, is_differential_block_call};
 use equations::is_equation_builtin;
 use variables::Variables;
 
@@ -212,22 +214,22 @@ impl<'a> ProgramScope<'a> {
 struct ProgramBudget {
     remaining: Cell<usize>,
     limit: usize,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl ProgramBudget {
-    fn new(limit: usize) -> Self {
-        Self {
-            remaining: Cell::new(limit),
-            limit,
-        }
-    }
-
     fn consume(&self) -> Result<(), ValueError> {
         let remaining = self.remaining.get();
         if remaining == 0 {
             return Err(ValueError::ProgramStepLimitExceeded { limit: self.limit });
         }
         self.remaining.set(remaining - 1);
+        if remaining.is_multiple_of(1024)
+            && let Some(flag) = &self.stop
+            && flag.load(Ordering::Relaxed)
+        {
+            return Err(ValueError::Stopped);
+        }
         Ok(())
     }
 }
@@ -329,6 +331,8 @@ pub struct Environment {
     io_policy: Option<IoPolicy>,
     /// Some variable was defined with a label.
     has_labels: bool,
+    /// Set from another thread to stop what is being evaluated.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl Clone for Environment {
@@ -342,6 +346,7 @@ impl Clone for Environment {
             rng_state: AtomicU64::new(self.rng_state.load(Ordering::Relaxed)),
             io_policy: self.io_policy.clone(),
             has_labels: self.has_labels,
+            stop: self.stop.clone(),
         }
     }
 }
@@ -357,6 +362,7 @@ impl Default for Environment {
             rng_state: AtomicU64::new(1),
             io_policy: None,
             has_labels: false,
+            stop: None,
         }
     }
 }
@@ -549,9 +555,32 @@ impl Environment {
         }
     }
 
+    /// Use `flag` to stop evaluations from another thread: once it is set,
+    /// they end soon with [`ValueError::Stopped`].
+    pub fn set_stop_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+        self.stop = flag;
+    }
+
+    /// An error once the evaluation has been stopped.
+    #[inline]
+    fn check_stopped(&self) -> Result<(), ValueError> {
+        match &self.stop {
+            Some(flag) if flag.load(Ordering::Relaxed) => Err(ValueError::Stopped),
+            _ => Ok(()),
+        }
+    }
+
+    fn budget(&self) -> ProgramBudget {
+        ProgramBudget {
+            remaining: Cell::new(self.max_program_steps),
+            limit: self.max_program_steps,
+            stop: self.stop.clone(),
+        }
+    }
+
     /// Evaluate an expression without mutating the environment.
     pub fn eval(&self, expr: &Expr) -> Result<Value, ValueError> {
-        let budget = ProgramBudget::new(self.max_program_steps);
+        let budget = self.budget();
         self.eval_in(expr, &EvalContext::top_level(&budget))
     }
 
@@ -1309,6 +1338,9 @@ impl Environment {
         if name.eq_ignore_ascii_case("Jacob") {
             return self.eval_jacobian(args, ctx).map(Operand::Owned);
         }
+        if name == solvers::SOLUTION_LOOKUP {
+            return self.eval_solution(name, args, ctx).map(Operand::Owned);
+        }
         if let [arg] = args
             && let Some(function) = fast_unary_builtin(name)
         {
@@ -1466,6 +1498,7 @@ impl Environment {
         args: Vec<Value>,
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
+        self.check_stopped()?;
         check_call(function, call_name, args.len(), ctx.depth)?;
         let recursive = ctx
             .frame
@@ -3332,7 +3365,9 @@ fn consume_program_budget(ctx: &EvalContext<'_>) -> ProgramResult<()> {
 fn is_fatal_program_error(error: &ValueError) -> bool {
     matches!(
         error,
-        ValueError::ProgramStepLimitExceeded { .. } | ValueError::RecursionLimitExceeded { .. }
+        ValueError::ProgramStepLimitExceeded { .. }
+            | ValueError::RecursionLimitExceeded { .. }
+            | ValueError::Stopped
     )
 }
 
