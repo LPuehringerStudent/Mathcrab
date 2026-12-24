@@ -158,18 +158,31 @@ fn mod_matches_mcmod_sign_snapping_and_significance() {
 }
 
 #[test]
-fn fuzzy_comparisons_follow_mathcad_default_tolerance() {
-    // NumVal.FuzzyEquals: |x-y| < 5e-13*|x+y| unless exactly equal.
+fn approximate_comparisons_follow_the_tolerance_of_mathcad() {
+    let approximate = |expr: Expr| {
+        let mut env = mathcrab_core::Environment::new();
+        env.set_rules(mathcrab_core::CalculationRules {
+            exact_comparisons: false,
+            ..Default::default()
+        });
+        env.eval(&expr)
+    };
+    // Exact comparisons are the default.
     assert_eq!(
         eval(compare(CompareOp::Eq, num(1.0), num(1.0 + 1e-14))),
+        Ok(Value::Bool(false))
+    );
+    // NumVal.FuzzyEquals: |x-y| < 5e-13*|x+y| unless exactly equal.
+    assert_eq!(
+        approximate(compare(CompareOp::Eq, num(1.0), num(1.0 + 1e-14))),
         Ok(Value::Bool(true))
     );
     assert_eq!(
-        eval(compare(CompareOp::Eq, num(1.0), num(1.0 + 1e-10))),
+        approximate(compare(CompareOp::Eq, num(1.0), num(1.0 + 1e-10))),
         Ok(Value::Bool(false))
     );
     assert_eq!(
-        eval(compare(CompareOp::Eq, num(0.0), num(1e-300))),
+        approximate(compare(CompareOp::Eq, num(0.0), num(1e-300))),
         Ok(Value::Bool(false))
     );
     // Complex equality uses |re diff| + |im diff| < fuzz*(|re sum| + |im sum|).
@@ -183,30 +196,30 @@ fn fuzzy_comparisons_follow_mathcad_default_tolerance() {
         }),
     };
     assert_eq!(
-        eval(compare(CompareOp::Eq, near_real.clone(), num(1.0))),
+        approximate(compare(CompareOp::Eq, near_real.clone(), num(1.0))),
         Ok(Value::Bool(true))
     );
     assert_eq!(
-        eval(compare(CompareOp::Eq, near_real, num(1.0 + 1e-10))),
+        approximate(compare(CompareOp::Eq, near_real, num(1.0 + 1e-10))),
         Ok(Value::Bool(false))
     );
 
     // Ordering suppresses differences inside the fuzz band.
     assert_eq!(
-        eval(compare(CompareOp::Lt, num(1.0), num(1.0 + 1e-14))),
+        approximate(compare(CompareOp::Lt, num(1.0), num(1.0 + 1e-14))),
         Ok(Value::Bool(false))
     );
     assert_eq!(
-        eval(compare(CompareOp::Le, num(1.0 + 1e-14), num(1.0))),
+        approximate(compare(CompareOp::Le, num(1.0 + 1e-14), num(1.0))),
         Ok(Value::Bool(true))
     );
     assert_eq!(
-        eval(compare(CompareOp::Gt, num(1.0 + 1e-10), num(1.0))),
+        approximate(compare(CompareOp::Gt, num(1.0 + 1e-10), num(1.0))),
         Ok(Value::Bool(true))
     );
     // Quantities use the same tolerance in canonical SI.
     assert_eq!(
-        eval(compare(
+        approximate(compare(
             CompareOp::Eq,
             Expr::Binary {
                 op: BinOp::Mul,
@@ -223,7 +236,7 @@ fn fuzzy_comparisons_follow_mathcad_default_tolerance() {
     );
     // Strings order ordinally, booleans remain unordered.
     assert_eq!(
-        eval(compare(
+        approximate(compare(
             CompareOp::Lt,
             Expr::String("a".into()),
             Expr::String("b".into())
@@ -231,7 +244,7 @@ fn fuzzy_comparisons_follow_mathcad_default_tolerance() {
         Ok(Value::Bool(true))
     );
     assert_eq!(
-        eval(compare(
+        approximate(compare(
             CompareOp::Ge,
             Expr::String("b".into()),
             Expr::String("a".into())
@@ -239,7 +252,7 @@ fn fuzzy_comparisons_follow_mathcad_default_tolerance() {
         Ok(Value::Bool(true))
     );
     assert_eq!(
-        eval(compare(CompareOp::Lt, Expr::Bool(false), Expr::Bool(true))),
+        approximate(compare(CompareOp::Lt, Expr::Bool(false), Expr::Bool(true))),
         Err(ValueError::TypeMismatch {
             expected: "a number or quantity",
             found: mathcrab_core::ValueKind::Bool,

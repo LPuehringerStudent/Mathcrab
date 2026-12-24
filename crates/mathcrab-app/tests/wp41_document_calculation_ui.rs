@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use mathcrab_app::app::MathcrabApp;
-use mathcrab_app::calculation::UnitSystemSetting;
+use mathcrab_app::calculation::{CalculationOption, UnitSystemSetting};
 use mathcrab_app::document_regions;
 use mathcrab_app::domain::{EvalOutcome, RegionDisplayKind};
 use mathcrab_app::error_tracing::ErrorNavigation;
@@ -814,8 +814,8 @@ fn origin_disable_region_auto_calculation_and_unit_systems_drive_live_eval() {
     assert!(app.set_tol(0.0001));
     assert!(app.set_ctol(0.00001));
     assert!(app.set_random_seed(42));
-    assert!(app.set_strict_singularity(true));
-    assert!(app.set_units_constants_in_symbolics(true));
+    assert!(app.set_calculation_option(CalculationOption::StrictSingularity, true));
+    assert!(app.set_calculation_option(CalculationOption::SymbolicUnits, true));
     let calc = app.document().worksheet.calculation;
     assert!((calc.tol - 0.0001).abs() < 1e-12);
     assert!((calc.ctol - 0.00001).abs() < 1e-12);
@@ -1056,7 +1056,11 @@ fn headless_document_and_calculation_ribbon_controls_are_wired() {
         "CTOL",
         "Random seed",
         "Strict singularity",
-        "Units/constants in symbolics",
+        "Unit values in symbolics",
+        "Approximate equality",
+        "Text positions from ORIGIN",
+        "Redefinition warnings",
+        "Calculate everything again",
         "Unit system group",
         "SI",
         "USCS",

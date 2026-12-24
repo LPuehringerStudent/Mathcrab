@@ -745,6 +745,7 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     assert!(!ws.calculation.auto_recalculate);
     assert!(ws.calculation.strict_singularity_check);
     assert!(ws.calculation.exact_boolean);
+    assert!(ws.calculation.strings_use_origin);
     assert!(ws.calculation.units_in_symbolics);
     assert!(ws.calculation.constants_in_symbolics);
     assert_eq!(
@@ -755,7 +756,6 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     assert_eq!(ws.metadata["source_mcdx"]["cache_worksheet"], true);
     assert_eq!(ws.metadata["source_mcdx"]["prn_precision"], 6);
     assert_eq!(ws.metadata["source_mcdx"]["prn_col_width"], 12);
-    assert_eq!(ws.metadata["source_mcdx"]["strings_use_origin"], true);
     assert_eq!(ws.metadata["source_mcdx"]["bin_oct_hex_mode"], true);
     assert_eq!(ws.metadata["source_mcdx"]["symbolic_engine"], "axiom");
     assert_eq!(ws.metadata["source_mcdx"]["custom_unit_base_system"], "us");

@@ -1015,6 +1015,24 @@ pub fn inverse(value: &Value) -> Result<Value, ValueError> {
     build_matrix(n, n, &inv, dim, None)
 }
 
+/// Inverse of a square matrix, or an error when fewer than about three digits
+/// of it would be right.
+pub fn strict_inverse(value: &Value) -> Result<Value, ValueError> {
+    /// Largest growth of rounding errors that is accepted.
+    const LARGEST_CONDITION: f64 = 1e-3 / f64::EPSILON;
+    let inverse = inverse(value)?;
+    let (a, b) = (
+        extract_matrix(require_matrix(value)?)?,
+        extract_matrix(require_matrix(&inverse)?)?,
+    );
+    let n = a.rows;
+    let condition = with_scalar_pair!(&a.data, &b.data, |x, y| dense::condition(n, x, y));
+    if condition > LARGEST_CONDITION {
+        return Err(invalid_argument("matrix is nearly singular"));
+    }
+    Ok(inverse)
+}
+
 /// Matrix rank (number of linearly independent rows/columns).
 pub fn rank(value: &Value) -> Result<Value, ValueError> {
     let matrix = require_matrix(value)?;

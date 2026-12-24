@@ -4324,8 +4324,11 @@ fn import_calculation_settings<R: Read + Seek>(
                 if let Some(value) = parse_bool_attr(child, "matrix-strict-singularity-check") {
                     calc.strict_singularity_check = value;
                 }
-                if let Some(value) = parse_bool_attr(child, "exact-boolean") {
-                    calc.exact_boolean = value;
+                // Without the attribute Mathcad compares with a tolerance, unlike
+                // in a new worksheet, which has it set.
+                calc.exact_boolean = parse_bool_attr(child, "exact-boolean").unwrap_or(false);
+                if let Some(value) = parse_bool_attr(child, "strings-use-origin") {
+                    calc.strings_use_origin = value;
                 }
                 if let Some(value) = parse_bool_attr(child, "units-in-symbolics") {
                     calc.units_in_symbolics = value;
@@ -4341,7 +4344,6 @@ fn import_calculation_settings<R: Read + Seek>(
                 }
                 worksheet.calculation = calc;
                 for (attr, key) in [
-                    ("strings-use-origin", "strings_use_origin"),
                     ("bin-oct-hex-mode", "bin_oct_hex_mode"),
                     ("optimize-expressions", "optimize_expressions"),
                 ] {

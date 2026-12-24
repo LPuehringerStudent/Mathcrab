@@ -174,7 +174,11 @@ impl Fixture {
             .iter()
             .filter(|region| matches!(region.kind, RegionDisplayKind::RichText { .. }))
             .collect();
-        format!("{:?}\n{texts:?}\n{editor:?}", state.document().worksheet)
+        let warnings = state.preferences().redefinition_warnings;
+        format!(
+            "{:?}\n{texts:?}\n{editor:?}\n{warnings:?}",
+            state.document().worksheet
+        )
     }
 
     /// Everything a click could change: the document and what is on screen.

@@ -15,8 +15,11 @@ use mathcrab_core::{
 use mathcrab_symbolic::{
     BuiltinFunction, CommandResult, Domain, Equation, ExactRational, LimitDirection, LimitResult,
     NoCancel, RewriteTarget, SolveModifier, SolveResult, SolveSystemResult, Symbol,
-    SymbolicContext, SymbolicError, SymbolicExpr, parse_command, parse_symbolic, render_canonical,
+    SymbolicContext, SymbolicError, SymbolicExpr, format_dimension_unit, parse_command,
+    parse_symbolic, render_canonical,
 };
+
+use crate::settings::CalculationSettings;
 
 pub mod display;
 
@@ -46,6 +49,11 @@ pub struct SymbolicSeeds {
     /// Scalars defined by a symbolic evaluation. They stand for their
     /// expression without `explicit`.
     pub expanded: BTreeSet<String>,
+    /// Names of units and constants stand for their values, so that
+    /// `1 km + 1 m` is `1001·m`. Otherwise they are names like any other.
+    pub units_and_constants: bool,
+    /// Names the worksheet defines. They hide units and constants.
+    defined: BTreeSet<String>,
 }
 
 /// A statement whose symbolic evaluation has been carried out.
@@ -73,6 +81,20 @@ impl ResolvedStatement {
 }
 
 impl SymbolicSeeds {
+    /// No definitions, with the options of a worksheet.
+    pub fn for_settings(settings: &CalculationSettings) -> Self {
+        Self {
+            units_and_constants: settings.units_in_symbolics || settings.constants_in_symbolics,
+            ..Self::default()
+        }
+    }
+
+    /// Record a name that the worksheet defines in another way than by an
+    /// equation.
+    pub fn hide(&mut self, name: &str) {
+        self.defined.insert(NameLabel::base(name).to_string());
+    }
+
     /// Carry out the symbolic evaluation of `statement`, if it has one.
     pub fn resolve(&self, statement: &Statement) -> ResolvedStatement {
         let Some(parts) = statement.symbolic() else {
@@ -107,6 +129,7 @@ impl SymbolicSeeds {
         let mut seeds = self.clone();
         for hidden in params.iter().chain([name]) {
             seeds.remove(NameLabel::base(hidden));
+            seeds.hide(hidden);
         }
         Cow::Owned(seeds)
     }
@@ -132,6 +155,9 @@ impl SymbolicSeeds {
     /// Record a definition for the symbolic evaluations after it. Statements
     /// that define nothing are ignored.
     pub fn define(&mut self, statement: &Statement) {
+        if let Some(name) = statement.defined_name() {
+            self.hide(name);
+        }
         match statement {
             Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
                 let name = NameLabel::base(name);
@@ -354,6 +380,24 @@ fn meaning(name: &str) -> &str {
     match NameLabel::split(name) {
         (_, Some(NameLabel::Unit)) => name,
         (base, _) => base,
+    }
+}
+
+/// Value of a unit or a physical constant in SI base units, such as
+/// `1000*m` for `km`. `None` for a base unit, which stands for itself, and for
+/// temperature scales with an offset.
+fn unit_text(name: &str) -> Option<String> {
+    let info = mathcrab_core::lookup_unit_info(name)?;
+    if info.scale.is_affine() {
+        return None;
+    }
+    let factor = info.scale.scale_factor();
+    let unit = format_dimension_unit(info.dim);
+    match (factor == 1.0, unit.as_str()) {
+        (true, unit) if unit == name => None,
+        (true, unit) => Some(unit.to_string()),
+        (false, "1") => Some(factor.to_string()),
+        (false, unit) => Some(format!("{factor}*{unit}")),
     }
 }
 
@@ -1055,6 +1099,16 @@ impl<'a> Lowering<'a> {
                     && !self.bound.iter().any(|bound| bound == name) =>
             {
                 return Ok(self.seeds.scalars.get(&symbol(name)).cloned());
+            }
+            Expr::Ident(name) => {
+                let base = NameLabel::base(name);
+                let hidden = !self.seeds.units_and_constants
+                    || self.seeds.defined.contains(base)
+                    || self.bound.iter().any(|bound| bound == meaning(name));
+                return match unit_text(base) {
+                    Some(unit) if !hidden => parse_symbolic(&unit).map(Some).map_err(text),
+                    _ => Ok(None),
+                };
             }
             _ => return Ok(None),
         };

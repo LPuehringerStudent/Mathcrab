@@ -873,6 +873,16 @@ pub(crate) fn checked_round(x: f64, mode: RoundMode) -> Result<f64, ValueError> 
     finite(out)
 }
 
+/// [`checked_round`] that takes a number within rounding error of an integer
+/// as that integer, so that `floor(0.29 · 100)` is `29`.
+pub(crate) fn nearly_round(x: f64, mode: RoundMode) -> Result<f64, ValueError> {
+    let nearest = x.round();
+    if (nearest - x).abs() < x.abs() * f64::EPSILON {
+        return finite(nearest);
+    }
+    checked_round(x, mode)
+}
+
 /// Rounding mode for the rounding builtins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RoundMode {
