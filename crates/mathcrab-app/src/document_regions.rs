@@ -1581,7 +1581,7 @@ pub fn insert_include(
     }
     let id = worksheet.add(
         pos,
-        RegionKind::Include(mathcrab_document::IncludeWorksheet { path }),
+        RegionKind::Include(mathcrab_document::IncludeWorksheet { path, copy: None }),
     );
     if page > 0 {
         worksheet.set_region_page(id, page);

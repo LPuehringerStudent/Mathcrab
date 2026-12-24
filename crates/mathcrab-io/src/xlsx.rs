@@ -117,7 +117,8 @@ impl ExcelSheet {
 /// Read a worksheet range from an `.xlsx` workbook.
 ///
 /// `selection` is either a bare sheet name (`"Sheet1"`) or a sheet with an A1
-/// range (`"Sheet1!A1:D20"`). Sheet names with spaces can be single-quoted
+/// range (`"Sheet1!A1:D20"`). A number counts the sheets from 1
+/// (`"[1]A1:D20"`). Sheet names with spaces can be single-quoted
 /// (`"'Data Sheet'!A1:B2"`). A bare sheet name returns the used rectangle from
 /// `A1` to the furthest non-empty cell. Missing cells inside a range are
 /// [`CellValue::Empty`].
@@ -131,7 +132,7 @@ pub fn read_excel(
     path: impl AsRef<Path>,
     selection: &str,
 ) -> Result<Matrix, IoError> {
-    let (sheet_name, range) = parse_selection(selection)?;
+    let (sheet, range) = parse_selection(selection)?;
     if let Some(range) = &range {
         validate_range_size(range)?;
     }
@@ -143,15 +144,19 @@ pub fn read_excel(
 
     let workbook_xml = read_part_required(&mut archive, "xl/workbook.xml", limit)?;
     let entries = parse_workbook(&workbook_xml)?;
-    let sheet_index = entries
-        .iter()
-        .position(|entry| entry.name == sheet_name)
-        .or_else(|| {
-            entries
-                .iter()
-                .position(|entry| entry.name.eq_ignore_ascii_case(&sheet_name))
-        })
-        .ok_or_else(|| IoError::SheetNotFound(sheet_name.clone()))?;
+    let sheet_index = match sheet {
+        SheetRef::Number(number) if (1..=entries.len()).contains(&number) => number - 1,
+        SheetRef::Number(number) => return Err(IoError::SheetNotFound(format!("[{number}]"))),
+        SheetRef::Name(name) => entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .or_else(|| {
+                entries
+                    .iter()
+                    .position(|entry| entry.name.eq_ignore_ascii_case(&name))
+            })
+            .ok_or(IoError::SheetNotFound(name))?,
+    };
     let target = entries[sheet_index].rel_id.clone();
 
     let mut rels = Vec::new();
@@ -219,18 +224,35 @@ struct WorkbookEntry {
     rel_id: String,
 }
 
-fn parse_selection(selection: &str) -> Result<(String, Option<A1Range>), IoError> {
+/// A sheet by its name, or by its number from 1.
+enum SheetRef {
+    Name(String),
+    Number(usize),
+}
+
+fn parse_selection(selection: &str) -> Result<(SheetRef, Option<A1Range>), IoError> {
     let trimmed = selection.trim();
     if trimmed.is_empty() {
         return Err(IoError::range("worksheet selection is empty"));
     }
-    match trimmed.rsplit_once('!') {
-        Some((sheet_raw, range_raw)) => {
-            let sheet = parse_sheet_name(sheet_raw, selection)?;
-            let range = A1Range::parse(range_raw)?;
-            Ok((sheet, Some(range)))
-        }
-        None => Ok((parse_sheet_name(trimmed, selection)?, None)),
+    let range = |text: &str| match text.trim() {
+        "" => Ok(None),
+        text => A1Range::parse(text).map(Some),
+    };
+    let numbered = trimmed.strip_prefix('[').and_then(|rest| {
+        let (number, rest) = rest.split_once(']')?;
+        Some((number.trim().parse().ok()?, rest))
+    });
+    if let Some((number, rest)) = numbered {
+        return Ok((SheetRef::Number(number), range(rest)?));
+    }
+    let quoted = trimmed.len() > 1 && trimmed.starts_with('\'') && trimmed.ends_with('\'');
+    match trimmed.rsplit_once('!').filter(|_| !quoted) {
+        Some((sheet, cells)) => Ok((
+            SheetRef::Name(parse_sheet_name(sheet, selection)?),
+            range(cells)?,
+        )),
+        None => Ok((SheetRef::Name(parse_sheet_name(trimmed, selection)?), None)),
     }
 }
 

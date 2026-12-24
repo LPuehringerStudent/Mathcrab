@@ -145,11 +145,7 @@ fn read_file(policy: &IoPolicy, args: &[Value]) -> Result<Value, ValueError> {
 }
 
 fn first_sheet(policy: &IoPolicy, path: &str) -> Result<Matrix, IoError> {
-    let sheets = mathcrab_io::list_excel_sheets(policy, path)?;
-    let sheet = sheets
-        .first()
-        .ok_or_else(|| IoError::InvalidData("the workbook has no sheet".into()))?;
-    mathcrab_io::read_excel(policy, path, sheet)
+    mathcrab_io::read_excel(policy, path, "[1]")
 }
 
 fn fill_empty(table: &mut Matrix, fill: &Value) -> Result<(), ValueError> {

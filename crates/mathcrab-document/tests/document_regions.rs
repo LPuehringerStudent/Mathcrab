@@ -260,6 +260,7 @@ fn full_region_worksheet() -> Worksheet {
         Position { x: 10.0, y: 600.0 },
         RegionKind::Include(IncludeWorksheet {
             path: "lib/defs.mcrab".into(),
+            copy: None,
         }),
     );
 
@@ -1012,6 +1013,7 @@ fn include_resolution_imports_in_order_and_detects_cycles() {
         Position { x: 0.0, y: 0.0 },
         RegionKind::Include(IncludeWorksheet {
             path: "leaf.mcrab".into(),
+            copy: None,
         }),
     );
     let mid_path = dir.path.join("mid.mcrab");
@@ -1022,6 +1024,7 @@ fn include_resolution_imports_in_order_and_detects_cycles() {
         Position { x: 0.0, y: 0.0 },
         RegionKind::Include(IncludeWorksheet {
             path: "mid.mcrab".into(),
+            copy: None,
         }),
     );
     root.add(
@@ -1032,6 +1035,7 @@ fn include_resolution_imports_in_order_and_detects_cycles() {
         Position { x: 0.0, y: 100.0 },
         RegionKind::Include(IncludeWorksheet {
             path: "mid.mcrab".into(),
+            copy: None,
         }),
     );
     root.region_mut(root.regions()[2].id).unwrap().disable_calc = true;
@@ -1063,6 +1067,7 @@ fn include_resolution_imports_in_order_and_detects_cycles() {
         Position::default(),
         RegionKind::Include(IncludeWorksheet {
             path: "self.mcrab".into(),
+            copy: None,
         }),
     );
     let self_path = dir.path.join("self.mcrab");
@@ -1085,6 +1090,7 @@ fn include_resolution_imports_in_order_and_detects_cycles() {
         Position::default(),
         RegionKind::Include(IncludeWorksheet {
             path: "b.mcrab".into(),
+            copy: None,
         }),
     );
     let mut b = Worksheet::new("b");
@@ -1092,6 +1098,7 @@ fn include_resolution_imports_in_order_and_detects_cycles() {
         Position::default(),
         RegionKind::Include(IncludeWorksheet {
             path: "a.mcrab".into(),
+            copy: None,
         }),
     );
     write_mcrab_path(&a_path, &a).unwrap();
@@ -1113,6 +1120,7 @@ fn include_resolution_imports_in_order_and_detects_cycles() {
         Position::default(),
         RegionKind::Include(IncludeWorksheet {
             path: "nope.mcrab".into(),
+            copy: None,
         }),
     );
     let error = resolve_includes(&missing, &dir.path).unwrap_err();
@@ -1180,6 +1188,7 @@ fn included_worksheet_with_new_regions_resolves() {
         Position::default(),
         RegionKind::Include(IncludeWorksheet {
             path: "leaf.mcrab".into(),
+            copy: None,
         }),
     );
     let resolved = resolve_includes(&root, &dir.path).unwrap();

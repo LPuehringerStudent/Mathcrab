@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- "Excel data…" shows the cells of an Excel file. Select them with the mouse,
+  choose the sheet, and it inserts the finished `READEXCEL` (#211).
+- "Keep a copy" in the right-click menu of an included worksheet stores its
+  definitions in the worksheet, so that it also calculates without the file. The
+  block says when the file has changed, and its refresh button updates the
+  copy (#211).
+- `READEXCEL` accepts sheet numbers (`"[1]A1:B3"`), a value for empty cells, and
+  what to do with blank rows (#211).
 - Templates: "New from template…" and "Save as template…" in the File menu. A new
   worksheet gets everything in the template (page setup, headers, styles,
   settings and blocks) and never changes its file. One template can be used for
@@ -312,6 +320,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place (#196).
 
 ### Changed
+- Empty cells are `NaN` in `READEXCEL`, as in Mathcad, instead of 0 (#211).
 - `pspectrum` and `cspectrum` use the same scale, tapered window and sign of the
   phase as Mathcad.
 - The keywords `fourier` and `invfourier` use the same sign and the same

@@ -973,6 +973,12 @@ pub enum RibbonAction {
     InsertIncludeWorksheet,
     /// Reload included worksheet definitions and recalculate now.
     ReloadIncludes,
+    /// Open the selected included worksheet.
+    OpenInclude,
+    /// Read the selected included worksheet again.
+    RefreshInclude,
+    /// Keep a copy of the selected included worksheet, or stop using it.
+    ToggleIncludeCopy,
     /// Insert an interactive input control bound to a worksheet variable.
     InsertInputControl(InputControlTool),
     /// Insert a symbolic evaluation arrow (`→`).

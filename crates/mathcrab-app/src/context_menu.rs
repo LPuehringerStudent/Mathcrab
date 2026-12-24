@@ -57,6 +57,8 @@ pub struct ContextInfo {
     pub symbolic: Option<SymbolicState>,
     /// The block is an input control; whether its name is hidden.
     pub control: Option<bool>,
+    /// The block is an included worksheet; whether it has a copy.
+    pub include: Option<bool>,
     /// The block is a plot.
     pub plot: bool,
     /// Whether the block has a tag; `None` if it cannot have one.
@@ -167,6 +169,16 @@ pub fn context_entries(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
     };
     groups.retain(|group| !group.is_empty());
     groups
+}
+
+fn include_entries(copied: bool) -> Vec<ContextEntry> {
+    let keep = either(copied, "Stop using the copy", "Keep a copy");
+    let entry = |icon, label, action| entry(icon, label, "", action);
+    vec![
+        entry(Icon::Include, "Open worksheet", RibbonAction::OpenInclude),
+        entry(Icon::Reload, "Refresh", RibbonAction::RefreshInclude),
+        entry(Icon::Copy, keep, RibbonAction::ToggleIncludeCopy),
+    ]
 }
 
 fn tag_entry(tagged: Option<bool>) -> Option<ContextEntry> {
@@ -371,6 +383,7 @@ fn block_groups(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
     vec![
         edit,
         link_entries(info),
+        info.include.map(include_entries).unwrap_or_default(),
         control.unwrap_or_default(),
         plot,
         info.symbolic.map(symbolic_entries).unwrap_or_default(),

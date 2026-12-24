@@ -215,6 +215,7 @@ fn input_output_ribbon_reads_csv_include_reload_and_cycle_status() {
         Position { x: 72.0, y: 72.0 },
         RegionKind::Include(IncludeWorksheet {
             path: "lib.mcrab".into(),
+            copy: None,
         }),
     );
     let result_id = root.add(
@@ -311,6 +312,7 @@ fn input_output_ribbon_reads_csv_include_reload_and_cycle_status() {
         Position::default(),
         RegionKind::Include(IncludeWorksheet {
             path: "cycle_b.mcrab".into(),
+            copy: None,
         }),
     );
     write_worksheet(&dir, "cycle_a.mcrab", &cycle_a);
@@ -319,6 +321,7 @@ fn input_output_ribbon_reads_csv_include_reload_and_cycle_status() {
         Position::default(),
         RegionKind::Include(IncludeWorksheet {
             path: "cycle_a.mcrab".into(),
+            copy: None,
         }),
     );
     write_worksheet(&dir, "cycle_b.mcrab", &cycle_b);
@@ -327,6 +330,7 @@ fn input_output_ribbon_reads_csv_include_reload_and_cycle_status() {
         Position { x: 72.0, y: 72.0 },
         RegionKind::Include(IncludeWorksheet {
             path: "cycle_a.mcrab".into(),
+            copy: None,
         }),
     );
     let cycle_path = write_worksheet(&dir, "cycle_root.mcrab", &cycle_root);

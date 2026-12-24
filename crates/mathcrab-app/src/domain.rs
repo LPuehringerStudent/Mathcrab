@@ -1822,7 +1822,7 @@ pub fn region_specs_with_base(
             RegionKind::Include(include) => {
                 let resolution = include_sheets::resolve_include(
                     base_dir,
-                    &include.path,
+                    include,
                     disabled.contains(&region.id),
                 );
                 for (source, statement) in resolution.definitions {

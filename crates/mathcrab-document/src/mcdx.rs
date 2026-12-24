@@ -6520,7 +6520,7 @@ fn parse_reference_content(
         last.push_str(".mcrab");
     }
     let path = segments.join("/");
-    Ok(Ok(IncludeWorksheet { path }))
+    Ok(Ok(IncludeWorksheet { path, copy: None }))
 }
 
 fn parse_spec_table_content(
