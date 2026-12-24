@@ -151,14 +151,14 @@ pub fn dependency_statements(block: &SolveBlock) -> Vec<Statement> {
                 expressions.push(statement.expr().clone());
             }
         }
-        if child.role == SolveBlockRole::Solver {
-            if let Expr::Call { args, .. } = statement.expr() {
-                let solved = solved_names(args);
-                if is_differential_block_call(statement.expr()) {
-                    own.extend(differential_names(args));
-                }
-                defined.extend(solved);
+        if child.role == SolveBlockRole::Solver
+            && let Expr::Call { args, .. } = statement.expr()
+        {
+            let solved = solved_names(args);
+            if is_differential_block_call(statement.expr()) {
+                own.extend(differential_names(args));
             }
+            defined.extend(solved);
         }
     }
     let base = |name: &str| NameLabel::base(name).to_string();
