@@ -57,6 +57,8 @@ pub enum FunctionCategory {
     Probability,
     /// Interpolation, regression, curve fitting, and smoothing.
     Fitting,
+    /// Design matrices, screening of factors, and Monte Carlo simulation.
+    DesignOfExperiments,
     /// Fourier transforms, signal windows, and spectral analysis.
     Signal,
     /// Design and use of digital filters, and changes of the sampling rate.
@@ -96,6 +98,7 @@ impl FunctionCategory {
         Self::DataAnalysis,
         Self::Probability,
         Self::Fitting,
+        Self::DesignOfExperiments,
         Self::Signal,
         Self::Filters,
         Self::Solving,
@@ -130,6 +133,7 @@ impl FunctionCategory {
             Self::DataAnalysis => "Data Analysis",
             Self::Probability => "Probability",
             Self::Fitting => "Curve Fitting",
+            Self::DesignOfExperiments => "Design of Experiments",
             Self::Signal => "Signal Processing",
             Self::Filters => "Digital Filters",
             Self::Solving => "Solving",
@@ -163,6 +167,17 @@ impl FunctionDoc {
     /// `op_matrow`. Worksheets may use it, but lists for people leave it out.
     pub fn is_operator_alias(&self) -> bool {
         self.summary.ends_with(" alias.")
+    }
+
+    /// Number of arguments that can't be left out.
+    pub(crate) fn required_arguments(&self) -> usize {
+        let list = self.signature.split_once('(').map_or("", |(_, rest)| rest);
+        let list = list.rsplit_once(')').map_or(list, |(list, _)| list);
+        let required = |argument: &&str| {
+            let argument = argument.trim();
+            !argument.is_empty() && !argument.contains(['[', ']', '.', '…'])
+        };
+        list.split(',').filter(required).count()
     }
 
     const fn new(
@@ -209,10 +224,10 @@ pub fn function_doc(name: &str) -> Option<&'static FunctionDoc> {
 }
 
 use FunctionCategory::{
-    Arithmetic, Array, Bessel, Calculus, Complex, DataAnalysis, DifferentialEquations, Exponential,
-    FileAccess, Filters, Finance, Fitting, Hyperbolic, Logarithm, Logic, Lookup, Matrix, Operator,
-    Piecewise, Probability, Rounding, Signal, Solving, Special, Statistics, String, Trig, Type,
-    Vector,
+    Arithmetic, Array, Bessel, Calculus, Complex, DataAnalysis, DesignOfExperiments,
+    DifferentialEquations, Exponential, FileAccess, Filters, Finance, Fitting, Hyperbolic,
+    Logarithm, Logic, Lookup, Matrix, Operator, Piecewise, Probability, Rounding, Signal, Solving,
+    Special, Statistics, String, Trig, Type, Vector,
 };
 
 const FUNCTION_DOCS: &[FunctionDoc] = &[
@@ -2631,6 +2646,186 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         Fitting,
         "VSmooth(v, w)",
         "Running medians for each window width in w, repeated until nothing changes by more than TOL.",
+    ),
+    FunctionDoc::new(
+        "fullfact",
+        DesignOfExperiments,
+        "fullfact(n, [L])",
+        "Design with every combination of the levels of n factors. L is the number of levels, or a vector with one for each factor; without it there are two, -1 and 1.",
+    ),
+    FunctionDoc::new(
+        "fractfact",
+        DesignOfExperiments,
+        "fractfact(n, r)",
+        "Two-level design for n factors with 2^(n-r) runs. A string such as \"A, B, C, D=ABC\" in place of both names the products to use.",
+    ),
+    FunctionDoc::new(
+        "fractruns",
+        DesignOfExperiments,
+        "fractruns(\"gen\")",
+        "Number of runs of the fractional design with these generators.",
+    ),
+    FunctionDoc::new(
+        "fractresol",
+        DesignOfExperiments,
+        "fractresol(\"gen\")",
+        "Resolution of the fractional design with these generators: the shortest product of factors that never changes. 0 if there is none.",
+    ),
+    FunctionDoc::new(
+        "fractalias",
+        DesignOfExperiments,
+        "fractalias(\"gen\", \"fac\", [order])",
+        "Effects that a fractional design can't tell apart from the listed ones, or only those of so many factors.",
+    ),
+    FunctionDoc::new(
+        "plackettburman",
+        DesignOfExperiments,
+        "plackettburman(n)",
+        "Screening design with n runs for n-1 factors with two levels. n is a multiple of 4 from 8 to 48.",
+    ),
+    FunctionDoc::new(
+        "boxbehnken",
+        DesignOfExperiments,
+        "boxbehnken(n)",
+        "Design with three levels for 3 to 7 factors, without corners.",
+    ),
+    FunctionDoc::new(
+        "boxwilson",
+        DesignOfExperiments,
+        "boxwilson(n, [nc, α])",
+        "Central composite design for 2 to 9 factors with nc center points and star points at a distance of α.",
+    ),
+    FunctionDoc::new(
+        "taguchi",
+        DesignOfExperiments,
+        "taguchi(n, l)",
+        "Taguchi's orthogonal design for n factors with l levels.",
+    ),
+    FunctionDoc::new(
+        "mtaguchi",
+        DesignOfExperiments,
+        "mtaguchi(n1, l1, n2, l2)",
+        "Taguchi's orthogonal design for n1 factors with l1 levels and n2 factors with l2 levels.",
+    ),
+    FunctionDoc::new(
+        "block",
+        DesignOfExperiments,
+        "block(A, b)",
+        "Splits the two-level design A into b blocks. A string such as \"ABC, CDE\" names the products that are the same in a block.",
+    ),
+    FunctionDoc::new(
+        "foldover",
+        DesignOfExperiments,
+        "foldover(A, [\"fac\"])",
+        "Repeats a fractional design with the levels of all or of the listed factors reversed, as a second block.",
+    ),
+    FunctionDoc::new(
+        "randomize",
+        DesignOfExperiments,
+        "randomize(A)",
+        "Mixes the runs of the design A within its blocks.",
+    ),
+    FunctionDoc::new(
+        "doelabel",
+        DesignOfExperiments,
+        "doelabel(A, Vals)",
+        "Design A with names and levels from Vals, which has a row for each factor: its name, then the levels from low to high.",
+    ),
+    FunctionDoc::new(
+        "quickscreen",
+        DesignOfExperiments,
+        "quickscreen(A, Y, [effects])",
+        "Average result at the low and high level of each factor of the two-level design A. Effects are a string such as \"A, B, AB\", or the largest number of factors in an interaction.",
+    ),
+    FunctionDoc::new(
+        "effects",
+        DesignOfExperiments,
+        "effects(A, Y, [effects])",
+        "How far each level of the factors, or of their interactions, moves the result Y away from its average.",
+    ),
+    FunctionDoc::new(
+        "anova",
+        DesignOfExperiments,
+        "anova(A, Y, [effects])",
+        "Analysis of variance for the design A with at least two results for each run in Y.",
+    ),
+    FunctionDoc::new(
+        "effectsgraph",
+        DesignOfExperiments,
+        "effectsgraph(Q)",
+        "Names and averages from quickscreen as needed for a plot of effects.",
+    ),
+    FunctionDoc::new(
+        "polyfit",
+        DesignOfExperiments,
+        "polyfit(X, Y, terms)",
+        "Function that fits a polynomial to the results Y for the settings X, one column for each factor. Terms are the order, a string such as \"A, B, AB, AA\", or a matrix with the powers.",
+    ),
+    FunctionDoc::new(
+        "polyfitc",
+        DesignOfExperiments,
+        "polyfitc(X, Y, terms, [conf])",
+        "Coefficients of the polynomial of polyfit with their standard errors, confidence intervals, inflation of variance, and t test.",
+    ),
+    FunctionDoc::new(
+        "polyfitstat",
+        DesignOfExperiments,
+        "polyfitstat(X, Y, terms, [conf])",
+        "Statistics of the polynomial of polyfit: how well it fits, coefficients, analysis of variance, and diagnostics of each run.",
+    ),
+    FunctionDoc::new(
+        "multidfit",
+        DesignOfExperiments,
+        "multidfit(X, Y, guess, F)",
+        "Parameters b for which the function F(x, b) of a vector of settings fits the results Y best.",
+    ),
+    FunctionDoc::new(
+        "montecarlo",
+        DesignOfExperiments,
+        "montecarlo(F, n, Vals, [Limits], [Dist])",
+        "Results of F for n random samples of its arguments. Vals has a row for each: its name, value and standard deviation. Dist is a vector of distributions such as Normal.",
+    ),
+    FunctionDoc::new(
+        "Normal",
+        DesignOfExperiments,
+        "Normal(n)",
+        "Vector of n samples of the normal distribution with average 0 and deviation 1.",
+    ),
+    FunctionDoc::new(
+        "LogNormal",
+        DesignOfExperiments,
+        "LogNormal(n)",
+        "Vector of n samples of the log-normal distribution of Normal(n).",
+    ),
+    FunctionDoc::new(
+        "Uniform",
+        DesignOfExperiments,
+        "Uniform(n)",
+        "Vector of n samples between -6 and 6, all equally likely.",
+    ),
+    FunctionDoc::new(
+        "Weibull",
+        DesignOfExperiments,
+        "Weibull(n)",
+        "Vector of n samples of the Weibull distribution with shape 1.",
+    ),
+    FunctionDoc::new(
+        "boxplot",
+        Statistics,
+        "boxplot(Data)",
+        "For each column: lower quartile, median, upper quartile, both ends of the whiskers, and outliers beyond 1.5 times the distance of the quartiles.",
+    ),
+    FunctionDoc::new(
+        "boxplotgraph",
+        Statistics,
+        "boxplotgraph(Data)",
+        "Names and values from boxplot as needed for a box plot.",
+    ),
+    FunctionDoc::new(
+        "pareto",
+        Statistics,
+        "pareto(Data)",
+        "Rows of names and values from the largest to the smallest value, with the running total in percent.",
     ),
     FunctionDoc::new(
         "LeastSquaresFit",

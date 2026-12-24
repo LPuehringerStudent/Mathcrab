@@ -15,7 +15,7 @@ const RNG_MODULUS: u64 = 2_147_483_647;
 const RNG_MULTIPLIER: u64 = 48_271;
 
 /// Advance the Park-Miller state shared through [`crate::Environment`].
-fn uniform(rng: &AtomicU64) -> f64 {
+pub(super) fn uniform(rng: &AtomicU64) -> f64 {
     let mut state = rng.load(Ordering::Relaxed);
     if state == 0 || state >= RNG_MODULUS {
         state = 1;
@@ -25,7 +25,7 @@ fn uniform(rng: &AtomicU64) -> f64 {
     next as f64 / RNG_MODULUS as f64
 }
 
-fn standard_normal(rng: &AtomicU64) -> f64 {
+pub(super) fn standard_normal(rng: &AtomicU64) -> f64 {
     let u1 = uniform(rng).max(1e-300);
     let u2 = uniform(rng);
     (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
@@ -911,6 +911,12 @@ fn student_t_cdf(x: f64, df: f64) -> Result<f64, ValueError> {
     require_finite(value)
 }
 
+/// Probability of more than `x`, which keeps its digits when it is tiny.
+pub(super) fn student_t_upper_tail(x: f64, df: f64) -> Result<f64, ValueError> {
+    let tail = 0.5 * regularized_beta(0.5 * df, 0.5, df / (df + x * x))?;
+    require_finite(if x >= 0.0 { tail } else { 1.0 - tail })
+}
+
 pub(crate) fn student_t_quantile(p: f64, df: f64) -> Result<f64, ValueError> {
     if !(0.0..=1.0).contains(&p) {
         return Err(ValueError::InvalidArgument(
@@ -980,6 +986,14 @@ fn f_cdf(x: f64, d1: f64, d2: f64) -> Result<f64, ValueError> {
     let b = 0.5 * d2;
     let y = d1 * x / (d1 * x + d2);
     regularized_beta(a, b, y).and_then(require_finite)
+}
+
+/// Probability of more than `x`, which keeps its digits when it is tiny.
+pub(super) fn f_upper_tail(x: f64, d1: f64, d2: f64) -> Result<f64, ValueError> {
+    if x <= 0.0 {
+        return Ok(1.0);
+    }
+    regularized_beta(0.5 * d2, 0.5 * d1, d2 / (d2 + d1 * x)).and_then(require_finite)
 }
 
 fn f_quantile(p: f64, d1: f64, d2: f64) -> Result<f64, ValueError> {

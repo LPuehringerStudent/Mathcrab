@@ -144,6 +144,19 @@ impl Problem<'_> {
     }
 }
 
+/// Parameters with the smallest sum of squares of the residuals.
+pub(super) fn minimize(residuals: Residuals<'_>, guess: &[f64]) -> Result<Vec<f64>, ValueError> {
+    let bounds = vec![(f64::NEG_INFINITY, f64::INFINITY); guess.len()];
+    let slopes = |point: &[f64]| numeric_slopes(residuals, &bounds, point);
+    Problem {
+        residuals,
+        slopes: &slopes,
+        bounds: &bounds,
+        accuracy: 1e-12,
+    }
+    .solve(guess)
+}
+
 /// Differences on both sides, or on one if a side is not allowed.
 fn numeric_slopes(
     residuals: Residuals<'_>,

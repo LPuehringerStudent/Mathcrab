@@ -906,6 +906,15 @@ fn singular_values_core(cols: usize, a: &Elements) -> Result<Vec<f64>, ValueErro
     with_scalars!(a, |m| dense::singular_values(cols, m))
 }
 
+/// Pseudoinverse of a real matrix, by rows.
+pub(crate) fn real_pseudoinverse(
+    rows: usize,
+    cols: usize,
+    a: &[f64],
+) -> Result<Vec<f64>, ValueError> {
+    dense::pseudoinverse(rows, cols, a)
+}
+
 fn pseudoinverse_core(rows: usize, cols: usize, a: &Elements) -> Result<Elements, ValueError> {
     with_scalars!(a, |m| dense::pseudoinverse(rows, cols, m)
         .map(Elements::from))

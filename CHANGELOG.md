@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Design of experiments, under "Design of Experiments" in the functions (#219):
+  - designs: `fullfact`, `fractfact` (with `fractruns`, `fractresol` and
+    `fractalias`), `plackettburman`, `boxbehnken`, `boxwilson`, `taguchi`,
+    `mtaguchi`, and `block`, `foldover`, `randomize` and `doelabel` to change them
+  - results: `quickscreen`, `effects`, `anova` and `effectsgraph`
+  - regression with several factors: `polyfit`, `polyfitc`, `polyfitstat` and
+    `multidfit`
+  - simulation: `montecarlo` with `Normal`, `LogNormal`, `Uniform` and `Weibull`
+- `boxplot`, `boxplotgraph` and `pareto` (#219).
+- Built-in functions can be arguments and elements of arrays: `f(sin, 1)` or
+  `[Normal; Uniform]` (#219).
 - Spell check of text blocks in English (US and UK) and German, without a network
   connection. Unknown words get a red wave, and the right-click menu has
   suggestions, "Ignore in this worksheet" and "Add to dictionary". F7 goes to the
@@ -399,6 +410,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Text in a result keeps its spaces and is no longer partly drawn as a unit
+  (`"(-) Avg"`) (#219).
 - Dragging the corner of an image no longer makes it grow much faster than the
   pointer moves.
 - Tables no longer get 8 pt smaller when their resizing starts.

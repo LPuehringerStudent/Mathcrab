@@ -31,6 +31,8 @@ pub enum FunctionBrowserGroup {
     Probability,
     /// Curve fitting, interpolation, regression, and smoothing.
     CurveFitting,
+    /// Design matrices, screening of factors, and Monte Carlo simulation.
+    DesignOfExperiments,
     /// Root finding and solve-block terminators.
     Solving,
     /// ODE/PDE differential-equation solvers.
@@ -62,6 +64,7 @@ impl FunctionBrowserGroup {
         Self::DataAnalysis,
         Self::Probability,
         Self::CurveFitting,
+        Self::DesignOfExperiments,
         Self::Solving,
         Self::DifferentialEquations,
         Self::FourierSignal,
@@ -84,6 +87,7 @@ impl FunctionBrowserGroup {
             Self::DataAnalysis => "Data Analysis",
             Self::Probability => "Probability",
             Self::CurveFitting => "Curve Fitting",
+            Self::DesignOfExperiments => "Design of Experiments",
             Self::Solving => "Solving",
             Self::DifferentialEquations => "Differential Equations",
             Self::FourierSignal => "Fourier/Signal",
@@ -116,6 +120,7 @@ impl FunctionBrowserGroup {
             Self::DataAnalysis => &[FunctionCategory::DataAnalysis],
             Self::Probability => &[FunctionCategory::Probability],
             Self::CurveFitting => &[FunctionCategory::Fitting],
+            Self::DesignOfExperiments => &[FunctionCategory::DesignOfExperiments],
             Self::Solving => &[FunctionCategory::Solving],
             Self::DifferentialEquations => &[FunctionCategory::DifferentialEquations],
             Self::FourierSignal => &[FunctionCategory::Signal],

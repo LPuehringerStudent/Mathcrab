@@ -14,6 +14,7 @@ pub(crate) mod bessel_complex;
 pub(crate) mod complex;
 pub(crate) mod data_analysis;
 mod dd;
+pub(crate) mod doe;
 mod finance;
 pub(crate) mod fitting;
 mod format;
