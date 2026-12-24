@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- 3D and contour plots over range variables: with `u := 0, 0.1..6` and
+  `v := -3..3`, a surface `f(u, v)` has a node for each pair, and a vector of
+  three elements over one range is a curve.
+- `factor` with numbers it may use: `factor, sqrt(2)`, `factor, i`, or
+  `factor, real` and `factor, complex` for decimal factors. It also factors
+  rational functions and polynomials in several variables.
+- `series` with several variables (`series, x, y, 3`) and with half powers, as in
+  `sqrt(sin(x))`.
+- Spell check of headers and footers, with the same waves, suggestions and F7.
+- `Odesolve` takes a method as its last argument: `"adams/bdf"`, `"fixed"`,
+  `"adaptive"` or `"radau"`. The one chosen in a Mathcad worksheet is read. A
+  message says when another function was set to an algorithm that Mathcrab does
+  not have.
 - Image processing, under "Image processing" in the functions (#220):
   - edges: `sobel`, `prewitt`, `roberts`, `freichen`, `kirsch`, `robinson3`,
     `robinson5`, `compgrad`, `rowgrad`, `colgrad` and `canny`
@@ -368,6 +381,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place (#196).
 
 ### Changed
+- **Breaking:** the number of `series` counts terms from the first power that
+  occurs, as in Mathcad. `exp(x) -> series, x, 4` ends with `x^3`.
+- **Breaking:** `confrac` gives a vector of partial quotients, and for functions a
+  matrix with two columns. `confrac, fraction` writes the nested fraction, and a
+  number sets the digits or the order.
+- Plots read up to 262,144 values for each trace instead of 4,096.
+- New worksheets are called "Untitled", "Untitled 2" and so on.
 - Opening a worksheet that is open already shows its tab instead of a second
   copy (#221).
 - Units and built-in constants in math are orange, the color of Mathcrab, instead
@@ -455,6 +475,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Areas from Mathcad worksheets: their content starts below the title bar, and
+  blocks below an open or closed area no longer overlap it.
 - Messages about files say what is wrong in plain words, without system error
   numbers, and count correctly ("1 page") (#221).
 - PDF exports use the same colours as the worksheet on screen. Solve blocks keep

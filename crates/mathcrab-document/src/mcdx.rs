@@ -379,10 +379,19 @@ fn read_mcdx_impl<R: Read + Seek>(reader: R, lenient: bool) -> Result<ImportRepo
     worksheet.result_format = ResultFormat::default();
     let mut warnings = Vec::new();
     let mut regions_found = false;
+    let mut heights = HashMap::new();
     for child in root.children() {
         if child.is_element() && local_name(child) == "regions" {
             regions_found = true;
-            flatten_regions(child, &mut worksheet, &mut parts, &mut warnings, 0, None)?;
+            flatten_regions(
+                child,
+                &mut worksheet,
+                &mut parts,
+                &mut warnings,
+                0,
+                None,
+                &mut heights,
+            )?;
         }
     }
     if !regions_found {
@@ -396,7 +405,9 @@ fn read_mcdx_impl<R: Read + Seek>(reader: R, lenient: bool) -> Result<ImportRepo
     import_presentation_settings(&mut worksheet, &mut parts, &mut warnings)?;
     worksheet.settle_imported_text_styles();
     import_header_footer_parts(&mut worksheet, &mut parts, &mut warnings)?;
+    make_room_for_areas(&mut worksheet, &heights);
     paginate_imported_regions(&mut worksheet, &mut warnings);
+    move_below_closed_areas(&mut worksheet);
     if lenient {
         drop_unsavable_content(&mut worksheet, &mut warnings);
     }
@@ -507,6 +518,109 @@ fn is_definition_target(id: Node<'_, '_>) -> bool {
 
 /// Upper bound on pages created while splitting continuous coordinates.
 const MAX_IMPORTED_PAGES: usize = 10_000;
+
+/// Height of the body of the pages, between the margins.
+fn imported_body_height(worksheet: &Worksheet) -> f32 {
+    let page = worksheet.pages.first().copied().unwrap_or_default();
+    let margins = (worksheet.page_margins).unwrap_or(PageMargins::uniform(US_STANDARD_MARGIN_PT));
+    page.height - margins.top - margins.bottom
+}
+
+/// Move what follows an area down where the area needs more room than in Prime.
+///
+/// Our title bar is higher. Prime itself moves the blocks below by whole grid
+/// lines when an area grows. What Prime showed at the top of a later page stays
+/// there if there is room. `heights` are the heights Prime showed.
+fn make_room_for_areas(worksheet: &mut Worksheet, heights: &HashMap<u64, f32>) {
+    /// Least distance between an area and the block below it.
+    const GAP_PT: f32 = 2.0;
+    let body = imported_body_height(worksheet);
+    let is_area = |region: &Region| matches!(region.kind, RegionKind::Area(_));
+    if body <= 0.0 || !worksheet.regions.iter().any(is_area) {
+        return;
+    }
+    let page = worksheet.pages.first().copied().unwrap_or_default();
+    // Five lines per inch, or one every 5 mm.
+    let line = if crate::is_us_paper(page) {
+        72.0 / 5.0
+    } else {
+        72.0 / 25.4 * 5.0
+    };
+    let whole_lines = |distance: f32| (distance.max(0.0) / line - 0.01).ceil() * line;
+    let page_of = |y: f32| ((y + 0.05) / body).floor().max(0.0);
+
+    let mut order: Vec<usize> = (0..worksheet.regions.len()).collect();
+    order.sort_by(|a, b| {
+        let place = |index: &usize| worksheet.regions[*index].pos;
+        (place(a).y.total_cmp(&place(b).y)).then(place(a).x.total_cmp(&place(b).x))
+    });
+    let mut shift = 0.0_f32;
+    let mut last_page = 0.0_f32;
+    // Lower edge of everything so far, and of the last area with its old one.
+    let mut bottom = 0.0_f32;
+    let mut area = None;
+    for index in order {
+        let region = &mut worksheet.regions[index];
+        let top = region.pos.y;
+        let was = heights.get(&region.id).copied().unwrap_or(0.0);
+        let height = match &region.kind {
+            RegionKind::Area(content) if content.collapsed => CLOSED_AREA_PT,
+            // Prime leaves an old height beside `AreaHeight` in some files.
+            RegionKind::Area(content) => content.height,
+            _ => was,
+        };
+        if page_of(top) > last_page {
+            last_page = page_of(top);
+            shift = shift.min(whole_lines(bottom - top));
+        }
+        if let Some((old, new)) = area
+            && top >= old
+        {
+            shift += whole_lines(new + GAP_PT - (top + shift));
+        }
+        let mut moved = top + shift;
+        let next_page = (page_of(moved) + 1.0) * body;
+        if shift > 0.0 && height <= body && moved + height > next_page + 0.05 {
+            shift += next_page - moved;
+            moved = next_page;
+        }
+        region.pos.y = moved;
+        bottom = bottom.max(moved + height);
+        if is_area(region) {
+            area = Some((top + was.min(height) - 0.05, moved + height));
+        }
+    }
+}
+
+/// Put what follows a closed area where it is while the area is open.
+///
+/// Prime stores the positions as shown, and Mathcrab those with every area open.
+fn move_below_closed_areas(worksheet: &mut Worksheet) {
+    let closed: Vec<(usize, u64, f32, f32)> = (worksheet.regions.iter())
+        .filter_map(|region| match &region.kind {
+            RegionKind::Area(area) if area.collapsed => Some((
+                worksheet.region_page(region.id).unwrap_or(0),
+                region.id,
+                region.pos.y,
+                (area.height - CLOSED_AREA_PT).max(0.0),
+            )),
+            _ => None,
+        })
+        .collect();
+    if closed.is_empty() {
+        return;
+    }
+    let pages: Vec<usize> = (worksheet.regions.iter())
+        .map(|region| worksheet.region_page(region.id).unwrap_or(0))
+        .collect();
+    for (region, page) in worksheet.regions.iter_mut().zip(pages) {
+        let hidden: f32 = (closed.iter())
+            .filter(|(at, id, top, _)| *at == page && *id != region.id && *top < region.pos.y)
+            .map(|(.., height)| height)
+            .sum();
+        region.pos.y += hidden;
+    }
+}
 
 /// Convert body-relative continuous coordinates to page-local positions.
 ///
@@ -2895,7 +3009,41 @@ fn parse_solver_call(
             args.push(parse_expr(*operand, depth + 1)?);
         }
     }
+    args.extend(ode_method(callee_node, &name));
     Ok(Expr::Call { name, args })
+}
+
+/// The method chosen in the menu of `Odesolve`, as its last argument.
+fn ode_method(callee: Node<'_, '_>, name: &str) -> Option<Expr> {
+    let method = attr_local(callee, "algorithm").filter(|_| name == "odesolve")?;
+    matches!(method, "fixed" | "adaptive" | "radau").then(|| Expr::String(method.to_owned()))
+}
+
+/// Algorithms chosen in the menus of solving functions that Mathcrab does not
+/// offer, with the name of the function.
+///
+/// The ones of `polyroots` and `genfit` lead to the same solution.
+fn replaced_algorithms<'a>(math: Node<'a, '_>) -> Vec<(String, &'a str)> {
+    let mut found = Vec::new();
+    for node in math.descendants().filter(Node::is_element) {
+        let Some(algorithm) = attr_local(node, "algorithm") else {
+            continue;
+        };
+        let name = match local_name(node) {
+            "id" => element_text(node).trim().to_owned(),
+            element => element.to_owned(),
+        };
+        let used_here = match name.to_ascii_lowercase().as_str() {
+            "find" | "minerr" => ["", "autoSelect", "nonlinearLevenbergMarquardt"],
+            "minimize" | "maximize" => ["", "autoSelect", "autoSelect"],
+            "pdesolve" | "numol" => ["", "autoSelect", "recursive5PointDifferences"],
+            _ => continue,
+        };
+        if !used_here.contains(&algorithm) {
+            found.push((name, algorithm));
+        }
+    }
+    found
 }
 
 fn normalize_solver_name(name: &str) -> String {
@@ -3302,6 +3450,7 @@ fn parse_id_apply(
             args.push(parse_expr(*operand, depth + 1)?);
         }
     }
+    args.extend(ode_method(operator_node, &name));
     Ok(Expr::Call { name, args })
 }
 
@@ -5583,6 +5732,8 @@ struct RegionFlags {
 struct ParsedRegion {
     region: Region,
     size: Option<Size>,
+    /// Height at which Prime showed the region.
+    shown_height: f32,
 }
 
 fn flatten_regions<R: Read + Seek>(
@@ -5592,6 +5743,7 @@ fn flatten_regions<R: Read + Seek>(
     warnings: &mut Vec<McdxWarning>,
     depth: usize,
     parent_position: Option<Position>,
+    heights: &mut HashMap<u64, f32>,
 ) -> Result<(), McdxError> {
     if depth > MAX_REGION_DEPTH {
         return Err(McdxError::Invalid("region nesting is too deep".to_string()));
@@ -5607,6 +5759,7 @@ fn flatten_regions<R: Read + Seek>(
             )));
         }
         let items = parse_region_node(child, worksheet, parts, warnings, depth, parent_position)?;
+        heights.extend(items.iter().map(|item| (item.region.id, item.shown_height)));
         commit_parsed_regions(worksheet, items)?;
     }
     Ok(())
@@ -5654,7 +5807,11 @@ fn build_parsed_region(
         math_format: flags.math_format.clone(),
         tag: flags.tag.clone(),
     };
-    Ok(ParsedRegion { region, size })
+    Ok(ParsedRegion {
+        region,
+        size,
+        shown_height: 0.0,
+    })
 }
 
 fn parse_region_node<R: Read + Seek>(
@@ -5697,6 +5854,16 @@ fn parse_region_node<R: Read + Seek>(
             element, child, region, position, size, region_id, worksheet, parts, warnings, depth,
         )?;
         items.append(&mut produced);
+    }
+    let shown_height = ["actualHeight", "height"]
+        .into_iter()
+        .find_map(|name| attr_local(region, name)?.trim().parse::<f32>().ok())
+        .filter(|height| height.is_finite() && *height > 0.0)
+        .map_or(0.0, |height| height * POINTS_PER_DIP);
+    for item in &mut items {
+        if item.shown_height == 0.0 {
+            item.shown_height = shown_height;
+        }
     }
     if !saw_content {
         return Err(McdxError::Invalid(
@@ -5828,6 +5995,18 @@ fn handle_region_math(
                     McdxWarningKind::Approximated,
                     "id",
                     format!("name '{raw}' is not a valid identifier; imported as '{name}'"),
+                );
+            }
+            for (name, algorithm) in replaced_algorithms(child) {
+                push_warning(
+                    warnings,
+                    region_id,
+                    McdxWarningKind::Approximated,
+                    "id",
+                    format!(
+                        "{name} was set to the algorithm '{algorithm}'; Mathcrab uses its own, \
+                         so the result can differ"
+                    ),
                 );
             }
             Ok(vec![build_parsed_region(
@@ -6685,6 +6864,18 @@ fn evaluate_numeric_column(expr: &Expr) -> Option<Vec<f64>> {
     Some(out)
 }
 
+/// Height of the title bar of an area in Prime.
+const PRIME_AREA_HEADER_PT: f32 = 13.87 * POINTS_PER_DIP;
+
+/// Where the content of an area starts in Mathcrab, below its title bar.
+const AREA_BODY_TOP_PT: f32 = 24.0;
+
+/// Room below the content of an area in Mathcrab.
+const AREA_BOTTOM_PADDING_PT: f32 = 8.0;
+
+/// Height of a closed area in Mathcrab: its title bar.
+const CLOSED_AREA_PT: f32 = 22.0;
+
 fn parse_area_content<R: Read + Seek>(
     area_node: Node<'_, '_>,
     worksheet: &mut Worksheet,
@@ -6702,8 +6893,7 @@ fn parse_area_content<R: Read + Seek>(
     let height = attr_ci(area_node, "AreaHeight")
         .and_then(|raw| raw.trim().parse::<f32>().ok())
         .filter(|value| value.is_finite() && *value >= 0.0)
-        .map(|value| value * POINTS_PER_DIP)
-        .unwrap_or(0.0);
+        .map_or(0.0, |value| value * POINTS_PER_DIP + PRIME_AREA_HEADER_PT);
     let mut locked = false;
     let mut protection_hash = None;
     if let Some(protection) = find_child_local(area_node, "ProtectionData") {
@@ -6725,6 +6915,7 @@ fn parse_area_content<R: Read + Seek>(
         }
     }
 
+    let mut content_bottom = 0.0_f32;
     let mut children = Vec::new();
     if let Some(regions) = find_child_local(area_node, "regions") {
         for child in regions.children().filter(Node::is_element) {
@@ -6739,6 +6930,9 @@ fn parse_area_content<R: Read + Seek>(
                 depth + 1,
                 Some(parent_position),
             )?;
+            for item in &parsed {
+                content_bottom = content_bottom.max(item.region.pos.y + item.shown_height);
+            }
             children.extend(parsed.drain(..).map(|item| item.region));
             if children.len() > crate::mcrab::MAX_CONTAINER_CHILDREN {
                 return Err(McdxError::Invalid(format!(
@@ -6748,6 +6942,11 @@ fn parse_area_content<R: Read + Seek>(
             }
         }
     }
+    // Prime measures from below the title bar of the area.
+    for child in &mut children {
+        child.pos.y += AREA_BODY_TOP_PT;
+    }
+    let height = height.max(AREA_BODY_TOP_PT + content_bottom + AREA_BOTTOM_PADDING_PT);
     Ok(Area {
         collapsed,
         show_border,

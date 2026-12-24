@@ -115,10 +115,10 @@ fn limits_and_series() {
         ("lim(Si(x), x, ∞) ->", "π/2"),
         ("lim(x*J0(x), x, 0) ->", "0"),
         ("lim((Si(x) - x)/x^3, x, 0) ->", "-1/18"),
-        ("J0(x) -> series, x, 6", "1 - x^2/4 + x^4/64 - x^6/2304"),
+        ("J0(x) -> series, x, 7", "1 - x^2/4 + x^4/64 - x^6/2304"),
         ("Si(x) -> series, x, 7", "x - x^3/18 + x^5/600 - x^7/35280"),
         (
-            "LambertW(x) -> series, x, 6",
+            "LambertW(x) -> series, x",
             "x - x^2 + 3*x^3/2 - 8*x^4/3 + 125*x^5/24 - 54*x^6/5",
         ),
     ]);

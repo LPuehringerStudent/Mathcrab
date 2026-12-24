@@ -9,6 +9,7 @@ use mathcrab_document::{
     HeaderFooterRunContent, MAX_HEADER_FOOTER_ITEMS, MAX_HEADER_FOOTER_TEXT_BYTES, Position,
 };
 
+use super::spelling::TextPlace;
 use super::*;
 use crate::header_footer_editor::{
     BandGrid, HeaderFooterFieldMeasurer, HeaderFooterItemEdit, HeaderFooterItemEditor,
@@ -379,7 +380,7 @@ impl MathcrabApp {
     }
 
     /// Change the item being typed in, as one undo step.
-    fn edit_header_footer_item(
+    pub(super) fn edit_header_footer_item(
         &mut self,
         label: &str,
         edit: impl FnOnce(&mut HeaderFooterItemEditor) -> bool,
@@ -774,6 +775,110 @@ impl MathcrabApp {
         });
         self.history.break_coalescing();
         true
+    }
+
+    /// Every text of the headers and footers that a page shows.
+    pub(super) fn header_footer_texts(&self) -> Vec<(TextPlace, RichTextDocument)> {
+        let set = &self.document.worksheet.header_footer;
+        let mut texts = Vec::new();
+        for first_page in [true, false] {
+            let page = self.page_showing_slot(first_page);
+            for band in [HeaderFooterBand::Header, HeaderFooterBand::Footer] {
+                if first_page != (page == 0 && set.different_first_page) {
+                    continue;
+                }
+                let context = self.header_footer_context(page);
+                let Some(layout) = self.band_layout(page, band, &context) else {
+                    continue;
+                };
+                let items = slot_items(set, band, first_page);
+                for entry in &layout.entries {
+                    let sources: Vec<_> = (entry.items.iter())
+                        .filter_map(|index| items.get(*index))
+                        .collect();
+                    if let (Some(item), Some(editor)) = (
+                        entry.items.first(),
+                        HeaderFooterItemEditor::from_items(&sources),
+                    ) {
+                        let place = TextPlace::Band {
+                            band,
+                            first_page,
+                            page,
+                            item: *item,
+                        };
+                        texts.push((place, editor.rich().document().clone()));
+                    }
+                }
+            }
+        }
+        texts
+    }
+
+    /// The text being typed in a header or footer.
+    pub(super) fn edited_band_text(&self) -> Option<(TextPlace, &RichTextDocument)> {
+        let mode = self.header_footer_editor.as_ref()?;
+        let edit = mode.edit.as_ref()?;
+        let place = TextPlace::Band {
+            band: mode.band,
+            first_page: mode.first_page,
+            page: mode.page,
+            item: *edit.items.first()?,
+        };
+        Some((place, edit.editor.rich().document()))
+    }
+
+    /// Open a text of a header or footer, unless it is open already.
+    pub(super) fn edit_header_footer_text(
+        &mut self,
+        band: HeaderFooterBand,
+        first_page: bool,
+        page: usize,
+        item: usize,
+    ) -> bool {
+        let place = TextPlace::Band {
+            band,
+            first_page,
+            page,
+            item,
+        };
+        if self.edited_band_text().map(|(open, _)| open) == Some(place) {
+            return true;
+        }
+        let is_active = self.header_footer_editor.as_ref().is_some_and(|mode| {
+            (mode.band, mode.first_page, mode.page) == (band, first_page, page)
+        });
+        if !is_active && !self.enter_header_footer(band, first_page, page, None) {
+            return false;
+        }
+        self.scroll_band_into_view();
+        self.open_header_footer_item(item)
+    }
+
+    /// Open the item under a right click, with the menu for its text.
+    pub(super) fn open_header_footer_menu(&mut self, ui: &egui::Ui, position: Pos2, point: Point) {
+        let Some(layout) = self.active_band_layout() else {
+            return;
+        };
+        let Some((item, _)) = self.header_footer_target(&layout, point) else {
+            return;
+        };
+        let is_open = self.header_footer_editor.as_ref().is_some_and(|mode| {
+            (mode.edit.as_ref()).is_some_and(|edit| edit.items.contains(&item))
+        });
+        if !is_open && !self.open_header_footer_item(item) {
+            return;
+        }
+        self.menu_link = None;
+        self.menu_misspelling = self.band_misspelling_at(point, ui);
+        self.open_context_menu(position, crate::context_menu::ContextTarget::Content, None);
+    }
+
+    /// Place of the item being typed in: its top-left corner and its lines.
+    pub(super) fn header_footer_edit_layout(
+        &self,
+        ui: &egui::Ui,
+    ) -> Option<(Point, RichTextLayout)> {
+        self.edit_layout(ui).map(|edit| (edit.origin, edit.layout))
     }
 
     /// Start or continue a math expression for a math command.
@@ -1235,6 +1340,12 @@ impl MathcrabApp {
             | A::OpenPageSetup
             | A::OpenDisplaySettings
             | A::OpenShortcutsHelp
+            | A::ToggleSpellCheck
+            | A::SetProofingLanguage(_)
+            | A::NextMisspelling
+            | A::IgnoreMisspelling
+            | A::AddToDictionary
+            | A::OpenDictionary
             | A::OpenAbout
             | A::ZoomIn
             | A::ZoomOut
@@ -1684,6 +1795,12 @@ impl MathcrabApp {
                 self.finish_header_footer_gesture();
             }
             return true;
+        }
+        if response.secondary_clicked()
+            && let Some(position) = response.interact_pointer_pos()
+        {
+            let point = to_doc(self, position);
+            self.open_header_footer_menu(ui, position, point);
         }
         if response.clicked()
             && let Some(position) = response.interact_pointer_pos()
@@ -2193,6 +2310,12 @@ impl MathcrabApp {
                         math: &math,
                     }
                     .paint(text, std::borrow::Cow::Borrowed, None);
+                    let words = self.misspellings_in_band(painter.ctx(), paragraph);
+                    let origin = Point {
+                        x: cell.x,
+                        y: cell.y,
+                    };
+                    self.paint_misspellings(&clipped, canvas_min, origin, text, &words);
                 }
                 HeaderFooterCellContent::Inline(rects) => {
                     for ((item, run), rect) in
@@ -2404,6 +2527,15 @@ impl MathcrabApp {
                     &edit_layout.layout,
                     |text| expand_fields(text, &context),
                     Some(edit.editor.rich()),
+                );
+                let rich = edit.editor.rich();
+                let words = self.misspellings_in(ui.ctx(), rich.document(), Some(rich));
+                self.paint_misspellings(
+                    &painter.with_clip_rect(band.intersect(canvas)),
+                    canvas_min,
+                    edit_layout.origin,
+                    &edit_layout.layout,
+                    &words,
                 );
                 if let Some(notice) = &mode.notice {
                     let below = if mode.band.is_header() {

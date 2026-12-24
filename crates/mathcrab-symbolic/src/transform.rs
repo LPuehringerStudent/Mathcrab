@@ -1310,34 +1310,12 @@ pub(crate) fn continued_fraction_expression(
         let Some(terms) = terms else {
             return Err(SymbolicError::Unsupported {
                 operation: "confrac",
-                reason: "the continued fraction of this function is infinite; give a term count"
-                    .into(),
+                reason: "the continued fraction of this function is infinite; give an order".into(),
             });
         };
-        let mut parts =
-            crate::series::continued_fraction_terms(&canonical, variable, terms, budget, cancel)?;
-        let mut tail: Option<SymbolicExpr> = None;
-        let x = SymbolicExpr::Symbol(variable.clone());
-        while let Some((coefficient, power)) = parts.pop() {
-            let power = util::integer(i128::from(power), budget)?;
-            let bindings = [("c", &coefficient), ("x", &x), ("k", &power)];
-            let numerator = if power.is_zero() {
-                coefficient
-            } else {
-                util::formula("$c*$x^$k", &bindings, budget, cancel)?
-            };
-            tail = Some(match tail {
-                None => numerator,
-                Some(inner) if parts.is_empty() => {
-                    util::add(vec![numerator, inner], budget, cancel)?
-                }
-                Some(inner) => {
-                    let denominator = util::add(vec![util::one(), inner], budget, cancel)?;
-                    util::div(numerator, denominator, budget, cancel)?
-                }
-            });
-        }
-        return Ok(tail.unwrap_or_else(util::zero));
+        let rows =
+            crate::expansions::fraction_of_function(&canonical, variable, terms, budget, cancel)?;
+        return crate::expansions::nested_function(&rows, variable, budget, cancel);
     };
     let mut variables = rf.numerator.variables();
     variables.extend(rf.denominator.variables());
@@ -1452,7 +1430,7 @@ fn continued_fraction_rational(
     nested_fraction(quotients, budget)
 }
 
-fn nested_fraction(
+pub(crate) fn nested_fraction(
     quotients: Vec<i128>,
     budget: &SymbolicBudget,
 ) -> Result<SymbolicExpr, SymbolicError> {

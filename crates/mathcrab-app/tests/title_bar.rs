@@ -44,3 +44,27 @@ fn an_open_file_is_shown_instead_of_opened_twice() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn new_worksheets_are_numbered() {
+    let mut app = mathcrab_app::app::MathcrabApp::with_preferences_path(
+        mathcrab_app::startup::StartupOptions::default(),
+        None,
+    );
+    let titles = |app: &mathcrab_app::app::MathcrabApp| -> Vec<String> {
+        (0..app.tab_count())
+            .filter_map(|tab| app.tab_title(tab))
+            .collect()
+    };
+    app.new_blank();
+    assert_eq!(titles(&app), ["Untitled"], "the unused tab is used");
+    app.new_tab();
+    app.new_tab();
+    assert_eq!(titles(&app), ["Untitled", "Untitled 2", "Untitled 3"]);
+    app.new_blank();
+    assert_eq!(titles(&app), ["Untitled", "Untitled 2", "Untitled 3"]);
+    app.switch_to_tab(1);
+    app.request_close_tab(1);
+    app.new_tab();
+    assert_eq!(titles(&app), ["Untitled", "Untitled 3", "Untitled 2"]);
+}

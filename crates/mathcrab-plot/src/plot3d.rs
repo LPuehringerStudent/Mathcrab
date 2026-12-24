@@ -35,6 +35,7 @@ use crate::layout::{
     text_label_rect,
 };
 use crate::model::{AxisScale, AxisSpec, Color, Plot, PlotLimits};
+use crate::ranges::{RangeGrid, evaluate_over_ranges};
 use crate::specialize::specialize;
 
 /// Default 3D grid resolution per parameter axis (Mathcad `m_gridNDefault`).
@@ -825,7 +826,7 @@ impl Eval3DBudget {
     }
 }
 
-fn is_domain_error(err: &mathcrab_core::ValueError) -> bool {
+pub(crate) fn is_domain_error(err: &mathcrab_core::ValueError) -> bool {
     use mathcrab_core::ValueError;
     matches!(
         err,
@@ -834,12 +835,12 @@ fn is_domain_error(err: &mathcrab_core::ValueError) -> bool {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Scalar3 {
+pub(crate) struct Scalar3 {
     value: f64,
     dim: Dimension,
 }
 
-fn scalar_parts(value: &Value) -> Result<Option<Scalar3>, PlotError> {
+pub(crate) fn scalar_parts(value: &Value) -> Result<Option<Scalar3>, PlotError> {
     match value {
         Value::Number(Number::Real(x)) => Ok(x.is_finite().then_some(Scalar3 {
             value: *x,
@@ -861,7 +862,7 @@ fn scalar_parts(value: &Value) -> Result<Option<Scalar3>, PlotError> {
     }
 }
 
-fn coord_to_display(
+pub(crate) fn coord_to_display(
     scalar: Scalar3,
     axis: &AxisSpec,
     axis_name: &'static str,
@@ -911,6 +912,9 @@ fn evaluate_trace3d(
     budget: &mut Eval3DBudget,
 ) -> Result<Trace3DGeometry, PlotError> {
     let expr = apply_named_function(parse_expression(source)?, env);
+    if let Some(grid) = evaluate_over_ranges(&expr, env, &mut budget.used, budget.max)? {
+        return range_geometry(&grid, [x_spec, y_spec, z_spec], trace_index);
+    }
     let x_unit = x_spec.unit.as_deref().and_then(lookup_unit_info);
     let y_unit = y_spec.unit.as_deref().and_then(lookup_unit_info);
     let x_dim = x_unit
@@ -1077,6 +1081,70 @@ fn evaluate_trace3d(
             message: err.to_string(),
         }),
     }
+}
+
+/// Surface or curve of an expression over its range variables.
+fn range_geometry(
+    grid: &RangeGrid,
+    axes: [&AxisSpec; 3],
+    trace_index: usize,
+) -> Result<Trace3DGeometry, PlotError> {
+    const NAMES: [&str; 3] = ["x", "y", "z"];
+    let gap = Point3::new(f64::NAN, f64::NAN, f64::NAN);
+    let display = |index: usize, scalar: Scalar3| {
+        coord_to_display(scalar, axes[index], NAMES[index], trace_index)
+    };
+    let coordinate = |index: usize, value: &Value| -> Result<f64, PlotError> {
+        scalar_parts(value)?.map_or(Ok(f64::NAN), |scalar| display(index, scalar))
+    };
+    let mut points = Vec::with_capacity(grid.values.len());
+    let mut is_height = false;
+    for (index, value) in grid.values.iter().enumerate() {
+        let Some(value) = value else {
+            points.push(gap);
+            continue;
+        };
+        if let Some([x, y, z]) = vector3_scalars(value) {
+            points.push(Point3::new(display(0, x)?, display(1, y)?, display(2, z)?));
+            continue;
+        }
+        if !matches!(value, Value::Number(_) | Value::Quantity(_)) {
+            return Err(PlotError::NonScalar {
+                trace: trace_index,
+                context: "3D trace",
+            });
+        }
+        is_height = true;
+        if grid.is_surface {
+            points.push(Point3::new(
+                coordinate(0, &grid.xs[index % grid.xs.len()])?,
+                coordinate(1, &grid.ys[index / grid.xs.len()])?,
+                coordinate(2, value)?,
+            ));
+        }
+    }
+    if grid.is_surface {
+        let (nx, ny) = (grid.xs.len(), grid.ys.len());
+        if nx < 2 || ny < 2 {
+            return Err(PlotError::InvalidConfiguration(
+                "a surface needs ranges with at least two values".to_string(),
+            ));
+        }
+        return Ok(Trace3DGeometry::Surface { nx, ny, points });
+    }
+    if is_height {
+        return Err(PlotError::InvalidConfiguration(
+            "a surface needs two range variables; a curve over one range needs a vector \
+             with x, y and z"
+                .to_string(),
+        ));
+    }
+    let segments = points
+        .split(|point| !point.is_finite())
+        .filter(|segment| !segment.is_empty())
+        .map(<[Point3]>::to_vec)
+        .collect();
+    Ok(Trace3DGeometry::Curve { segments })
 }
 
 fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {

@@ -186,12 +186,14 @@ fn nested_order(expr: &SymbolicExpr, order: TermOrder) -> TermOrder {
 }
 
 /// Position of a term inside a sum: non-polynomial terms, then descending
-/// powers, then plain numbers, then imaginary parts.
-fn term_group(term: &SymbolicExpr, powers: &BTreeMap<String, i128>) -> u8 {
+/// powers, then numbers, then imaginary parts. Beside a multiple of a generated
+/// number a constant comes first, as in `π/2 + π*_n`.
+fn term_group(term: &SymbolicExpr, powers: &BTreeMap<String, i128>, generated: bool) -> u8 {
     if is_imaginary(term) {
         return 3;
     }
-    match (powers.is_empty(), is_number(term)) {
+    let constant = is_number(term) || (!generated && term.symbols().is_empty());
+    match (powers.is_empty(), constant) {
         (false, _) => 1,
         (true, true) => 2,
         (true, false) => 0,
@@ -282,7 +284,8 @@ fn monomial_powers(term: &SymbolicExpr) -> BTreeMap<String, i128> {
                 }
                 _ => return BTreeMap::new(),
             },
-            SymbolicExpr::Exact(_) | SymbolicExpr::Approx(_) | SymbolicExpr::Constant(_) => {}
+            // Numbers, and roots of numbers such as `sqrt(2)`.
+            _ if factor.symbols().is_empty() => {}
             _ => return BTreeMap::new(),
         }
     }
@@ -351,14 +354,19 @@ fn sum_fragment(terms: &[SymbolicExpr], order: TermOrder) -> Fragment {
                 )
             });
         }
-        TermOrder::Descending => ordered.sort_by_cached_key(|term| {
-            let powers = monomial_powers(term);
-            DescendingKey {
-                group: term_group(term, &powers),
-                powers,
-                negative: fragment(term, order).negative,
-            }
-        }),
+        TermOrder::Descending => {
+            let generated = terms.iter().flat_map(flat_factors).any(|factor| {
+                matches!(factor, SymbolicExpr::Symbol(symbol) if symbol.as_str().starts_with('_'))
+            });
+            ordered.sort_by_cached_key(|term| {
+                let powers = monomial_powers(term);
+                DescendingKey {
+                    group: term_group(term, &powers, generated),
+                    powers,
+                    negative: fragment(term, order).negative,
+                }
+            });
+        }
     }
     let mut text = String::new();
     for (index, term) in ordered.into_iter().enumerate() {
@@ -401,6 +409,13 @@ fn factor_group(factor: &SymbolicExpr) -> u8 {
     }
 }
 
+/// Whether a factor is a root of a whole number, such as `sqrt(2)`.
+fn is_root(factor: &SymbolicExpr) -> bool {
+    matches!(factor, SymbolicExpr::Call { function, args }
+        if function.name() == "sqrt"
+            && matches!(args.as_slice(), [SymbolicExpr::Exact(value)] if value.is_integer()))
+}
+
 /// Name of a symbol or of the symbol raised to a power, empty otherwise.
 fn symbol_name(factor: &SymbolicExpr) -> &str {
     match factor {
@@ -417,6 +432,8 @@ fn product_fragment(factors: &[SymbolicExpr], order: TermOrder) -> Fragment {
         let group = match factor {
             // `i*sin(x)`, but `sqrt(3)*i/2`.
             SymbolicExpr::Constant(Constant::ImaginaryUnit) if !numeric => 1,
+            // `sqrt(2)*y` like `2*y`.
+            other if !numeric && is_root(other) => 1,
             other => factor_group(other),
         };
         (group, symbol_name(factor))

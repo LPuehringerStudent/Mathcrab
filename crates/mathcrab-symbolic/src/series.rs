@@ -13,7 +13,9 @@ use crate::sampling;
 use crate::util;
 
 /// Extra working degrees granted to recover terms lost to cancellation.
-const MAX_EXTRA_DEGREE: i32 = 24;
+pub(crate) const MAX_EXTRA_DEGREE: i32 = 24;
+/// Reason of the error for a series that starts with a fractional power.
+pub(crate) const PUISEUX: &str = "series with a fractional or Puiseux leading exponent";
 
 /// How the expansion variable `t` approaches zero.
 #[derive(Debug, Clone)]
@@ -270,7 +272,7 @@ impl LaurentSeries {
         tail.scalar_mul(inverse_leading, budget, cancel)
     }
 
-    fn shift_exp(
+    pub(crate) fn shift_exp(
         &self,
         delta: i32,
         budget: &SymbolicBudget,
@@ -285,7 +287,7 @@ impl LaurentSeries {
         Ok(result)
     }
 
-    fn inverse(
+    pub(crate) fn inverse(
         &self,
         budget: &SymbolicBudget,
         cancel: &dyn CancelFlag,
@@ -419,7 +421,7 @@ impl LaurentSeries {
             let Some(delta) = shifted else {
                 return Err(SymbolicError::Unsupported {
                     operation: "series",
-                    reason: "series with a fractional or Puiseux leading exponent".into(),
+                    reason: PUISEUX.into(),
                 });
             };
             return base
@@ -1375,60 +1377,4 @@ pub(crate) fn leading_term(series: &LaurentSeries) -> Option<(i32, SymbolicExpr)
     series
         .leading()
         .map(|(exponent, coefficient)| (exponent, coefficient.clone()))
-}
-
-/// Terms `(coefficient, power)` of the continued fraction
-/// `c0 + a1*x^k1/(1 + a2*x^k2/(1 + ...))` at zero, with `c0` first.
-pub(crate) fn continued_fraction_terms(
-    expr: &SymbolicExpr,
-    variable: &Symbol,
-    count: u32,
-    budget: &SymbolicBudget,
-    cancel: &dyn CancelFlag,
-) -> Result<Vec<(SymbolicExpr, i32)>, SymbolicError> {
-    let mut working = i32::try_from(count).unwrap_or(i32::MAX).min(32) + 2;
-    'retry: loop {
-        let series = laurent_around(
-            expr,
-            variable,
-            &util::zero(),
-            working,
-            &Expansion::TwoSided,
-            budget,
-            cancel,
-        )?;
-        if series.leading().is_some_and(|(exponent, _)| exponent < 0) {
-            return Err(SymbolicError::Unsupported {
-                operation: "confrac",
-                reason: "the expression has a pole at zero".into(),
-            });
-        }
-        let constant = series.coeffs.get(&0).cloned().unwrap_or_else(util::zero);
-        let mut terms = vec![(util::tidy(&constant, budget, cancel)?, 0)];
-        let mut tail = series.clone();
-        tail.coeffs.remove(&0);
-        while terms.len() < count as usize {
-            tail = tail.trimmed(budget, cancel)?;
-            let Some((power, coefficient)) = tail.leading() else {
-                // Exhausted precision looks the same as an exact end.
-                if working < MAX_EXTRA_DEGREE + 32 && !series.is_constant() {
-                    working += 8;
-                    if working >= MAX_EXTRA_DEGREE + 32 {
-                        return Ok(terms);
-                    }
-                    continue 'retry;
-                }
-                return Ok(terms);
-            };
-            let coefficient = coefficient.clone();
-            terms.push((util::tidy(&coefficient, budget, cancel)?, power));
-            // tail = a x^k / (1 + next)
-            tail = tail
-                .shift_exp(-power, budget, cancel)?
-                .inverse(budget, cancel)?
-                .scalar_mul(&coefficient, budget, cancel)?;
-            tail.coeffs.remove(&0);
-        }
-        return Ok(terms);
-    }
 }

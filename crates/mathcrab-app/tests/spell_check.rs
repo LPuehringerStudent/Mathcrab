@@ -13,8 +13,10 @@ use mathcrab_app::app::MathcrabApp;
 use mathcrab_app::spelling::{Language, SpellChecker, words_to_check};
 use mathcrab_app::startup::StartupOptions;
 use mathcrab_document::{
-    InlineNode, Paragraph, Position, RegionKind, RichTextDocument, TextRunStyle, TextScript,
-    Worksheet, from_mcrab_str, to_mcrab_string,
+    HeaderFooterField, HeaderFooterItem, HeaderFooterRichText, HeaderFooterRun,
+    HeaderFooterRunContent, HeaderFooterSet, InlineNode, Paragraph, Position, RegionKind,
+    RichTextDocument, TextAlignment, TextRunStyle, TextScript, Worksheet, from_mcrab_str,
+    to_mcrab_string,
 };
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -39,6 +41,10 @@ fn paragraph(text: &str) -> Paragraph {
 
 impl Fixture {
     fn new(text: &str) -> Self {
+        Self::with(text, HeaderFooterSet::default())
+    }
+
+    fn with(text: &str, header_footer: HeaderFooterSet) -> Self {
         // Without a frame in which the words are still being read.
         Language::EnglishUs.load();
         let dir = std::env::temp_dir().join(format!(
@@ -48,6 +54,7 @@ impl Fixture {
         ));
         fs::create_dir_all(&dir).unwrap();
         let mut sheet = Worksheet::new("Text");
+        sheet.header_footer = header_footer;
         let document = RichTextDocument {
             paragraphs: vec![paragraph(text)],
             ..RichTextDocument::default()
@@ -75,6 +82,19 @@ impl Fixture {
     fn choose(&mut self, label: &str) {
         self.harness.get_by_label(label).click();
         self.harness.run();
+    }
+
+    /// Number of words with a wave under them.
+    fn waves(&self) -> usize {
+        let shapes = self.harness.output().shapes.iter();
+        let is_wave = |shape: &egui::Shape| match shape {
+            egui::Shape::Path(path) => {
+                let red = egui::epaint::ColorMode::Solid(egui::Color32::from_rgb(0xE5, 0x3E, 0x3E));
+                !path.closed && path.points.len() > 3 && path.stroke.color == red
+            }
+            _ => false,
+        };
+        shapes.filter(|clipped| is_wave(&clipped.shape)).count()
     }
 
     fn offers(&self, label: &str) -> bool {
@@ -117,6 +137,43 @@ fn f7_goes_on_while_the_menu_is_open_and_starts_again_at_the_top() {
     assert!(fixture.offers("the") && !fixture.offers("length"));
     fixture.next_mistake();
     assert!(fixture.offers("length"));
+}
+
+#[test]
+fn f7_goes_through_headers_and_footers_too() {
+    let item = |runs| {
+        let text = HeaderFooterRichText::new(TextAlignment::Left, runs);
+        vec![HeaderFooterItem::rich_text(text)]
+    };
+    let file_name = HeaderFooterRunContent::Field(HeaderFooterField::FileName);
+    let set = HeaderFooterSet {
+        header: item(vec![
+            HeaderFooterRun::new(file_name, TextRunStyle::default()),
+            HeaderFooterRun::plain_text(" with teh beam"),
+        ]),
+        footer: item(vec![HeaderFooterRun::plain_text("The lenght")]),
+        ..HeaderFooterSet::default()
+    };
+    let mut fixture = Fixture::with("A wrod here.", set);
+    // The footer is below the visible part of the page.
+    assert_eq!(fixture.waves(), 2);
+    fixture.next_mistake();
+    fixture.choose("word");
+    fixture.next_mistake();
+    fixture.choose("the");
+    fixture.next_mistake();
+    assert!(fixture.offers("length"));
+    // From the last text to the first again: nothing else is unknown.
+    fixture.next_mistake();
+    fixture.choose("length");
+    fixture.next_mistake();
+    assert!(!fixture.offers("Add to dictionary"));
+    assert_eq!(fixture.text(), "A word here.");
+    let saved = format!("{:?}", fixture.worksheet().header_footer);
+    assert!(
+        saved.contains(" with the beam") && saved.contains("The length"),
+        "{saved}"
+    );
 }
 
 #[test]

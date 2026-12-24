@@ -2139,7 +2139,7 @@ fn evaluate_xy_trace_raw(
     budget: &mut EvalBudget,
     labels: &mut (Vec<String>, Vec<String>),
 ) -> Result<Vec<Vec<(Scalar, Scalar)>>, PlotError> {
-    let max_points = limits.sampling.max_points;
+    let max_points = limits.max_points_per_trace;
     match (&trace.x_expr, &trace.y_expr) {
         (None, None) => Err(PlotError::MissingExpression {
             trace: index,
@@ -2439,7 +2439,7 @@ fn evaluate_polar_trace_raw(
     limits: &PlotLimits,
     budget: &mut EvalBudget,
 ) -> Result<Vec<Vec<(Scalar, Scalar)>>, PlotError> {
-    let max_points = limits.sampling.max_points;
+    let max_points = limits.max_points_per_trace;
     match (&trace.r_expr, &trace.theta_expr) {
         (None, _) => Err(PlotError::MissingExpression {
             trace: index,

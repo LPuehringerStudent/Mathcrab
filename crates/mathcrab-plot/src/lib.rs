@@ -56,6 +56,7 @@ pub mod model;
 mod parallel;
 pub mod plot3d;
 mod poles;
+mod ranges;
 mod specialize;
 pub mod symbol;
 pub mod ticks;

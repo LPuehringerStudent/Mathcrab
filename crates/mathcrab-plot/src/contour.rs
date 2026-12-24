@@ -22,6 +22,7 @@ use crate::layout::{
 };
 use crate::model::{Color, LineStyle, Plot, PlotLimits};
 use crate::parallel;
+use crate::ranges::{RangeGrid, evaluate_over_ranges};
 use crate::specialize::specialize;
 
 /// Default contour sampling resolution per axis.
@@ -944,7 +945,9 @@ pub fn evaluate_contour_plot(
         max: limits.max_eval_calls,
     };
 
+    let over_ranges = evaluate_over_ranges(&expr, env, &mut budget.used, budget.max)?;
     let (grid, x_data, y_data) = match env.eval(&expr) {
+        _ if over_ranges.is_some() => contour_grid_from_ranges(over_ranges, &x_spec, &y_spec)?,
         Ok(value) => match value {
             Value::Matrix(matrix) => {
                 let (grid, x_bounds, y_bounds) = contour_grid_from_matrix(&matrix, env.origin())?;
@@ -1262,6 +1265,50 @@ fn contour_grid_from_function(
         },
     )?;
     Ok((ContourGrid { nx, ny, nodes }, x_display, y_display))
+}
+
+/// Grid of an expression over two range variables.
+fn contour_grid_from_ranges(
+    grid: Option<RangeGrid>,
+    x_spec: &crate::model::AxisSpec,
+    y_spec: &crate::model::AxisSpec,
+) -> ContourGridResult {
+    let Some(grid) = grid.filter(|grid| grid.is_surface && grid.xs.len() > 1 && grid.ys.len() > 1)
+    else {
+        return Err(PlotError::InvalidConfiguration(
+            "a contour plot needs two range variables with at least two values each".to_string(),
+        ));
+    };
+    let line = |values: &[Value], axis, name| {
+        let display = |value| {
+            crate::plot3d::scalar_parts(value)?.map_or(Ok(f64::NAN), |scalar| {
+                crate::plot3d::coord_to_display(scalar, axis, name, 0)
+            })
+        };
+        let line = values
+            .iter()
+            .map(display)
+            .collect::<Result<Vec<f64>, PlotError>>()?;
+        let low = line.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = line.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        Ok::<_, PlotError>((line, (low, high)))
+    };
+    let (xs, x_bounds) = line(&grid.xs, x_spec, "x")?;
+    let (ys, y_bounds) = line(&grid.ys, y_spec, "y")?;
+    let mut nodes = Vec::with_capacity(grid.values.len());
+    for (index, value) in grid.values.iter().enumerate() {
+        let z = match value {
+            Some(value) => scalar_parts(value)?.map_or(f64::NAN, |(z, _)| z),
+            None => f64::NAN,
+        };
+        nodes.push(ContourNode {
+            x: xs[index % xs.len()],
+            y: ys[index / xs.len()],
+            z,
+        });
+    }
+    let (nx, ny) = (xs.len(), ys.len());
+    Ok((ContourGrid { nx, ny, nodes }, x_bounds, y_bounds))
 }
 
 /// Coordinate of grid line `index` out of `count` spread over `range`.

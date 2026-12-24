@@ -1975,3 +1975,46 @@ fn polar_traces_run_over_range_variables() {
     let evaluated = evaluate_plot_with_env(&plot, &env, &PlotLimits::default()).unwrap();
     assert_eq!(evaluated.traces[0].segments[0].len(), 6);
 }
+
+#[test]
+fn long_data_is_read_completely_and_drawn_with_the_points_that_are_seen() {
+    let count = 100_000;
+    // One value far from the others must stay visible.
+    let peak = 54_321;
+    let value = |index: usize| {
+        if index == peak {
+            9.0
+        } else {
+            (index as f64 * 0.01).sin()
+        }
+    };
+    let numbers = |of: &dyn Fn(usize) -> f64| {
+        Value::vector(
+            (0..count)
+                .map(|index| Value::Number(Number::real(of(index)).unwrap()))
+                .collect(),
+        )
+        .unwrap()
+    };
+    let mut env = Environment::new();
+    env.define("xs", numbers(&|index| index as f64));
+    env.define("ys", numbers(&value));
+    let mut plot = Plot::xy();
+    plot.add_trace(TraceSpec::xy("xs", "ys"));
+    let evaluated = evaluate_plot_with_env(&plot, &env, &PlotLimits::default()).unwrap();
+    let points: usize = evaluated.traces[0].segments.iter().map(Vec::len).sum();
+    assert_eq!(points, count);
+
+    let scene = layout_plot(&evaluated, &PlotLayoutOptions::default()).unwrap();
+    let line: Vec<Point> = (scene.ops.iter())
+        .filter_map(|op| match op {
+            PlotDrawOp::Polyline { points, .. } if points.len() > 100 => Some(points.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!((1_000..12_000).contains(&line.len()), "{}", line.len());
+    let top = line.iter().map(|point| point.y).fold(f64::MAX, f64::min);
+    let usual = line.iter().filter(|point| point.y < top + 50.0).count();
+    assert!((1..=2).contains(&usual), "{usual}");
+}

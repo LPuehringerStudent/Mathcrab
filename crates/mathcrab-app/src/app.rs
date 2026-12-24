@@ -1628,7 +1628,8 @@ impl MathcrabApp {
         self.finish_editing();
         self.flush_editor_journal();
         self.store_active_tab();
-        let (blank, error) = templates::fresh_document(&self.preferences);
+        let (mut blank, error) = templates::fresh_document(&self.preferences);
+        self.number_untitled(&mut blank, None);
         let id = self.workspace.allocate_id();
         let state = self.build_workspace_tab(id, blank);
         self.workspace.push_tab(state.clone(), true);
@@ -1640,10 +1641,11 @@ impl MathcrabApp {
         id
     }
 
-    fn open_document_in_new_tab(&mut self, document: Document) {
+    fn open_document_in_new_tab(&mut self, mut document: Document) {
         self.finish_editing();
         self.flush_editor_journal();
         self.store_active_tab();
+        self.number_untitled(&mut document, None);
         let id = self.workspace.allocate_id();
         let state = self.build_workspace_tab(id, document);
         self.workspace.push_tab(state.clone(), true);
@@ -10494,7 +10496,7 @@ impl MathcrabApp {
         {
             self.open_context_menu_by_key(canvas_rect);
         }
-        self.show_next_misspelling(canvas_rect);
+        self.show_next_misspelling(ui, canvas_rect);
         self.show_context_menu(ui);
         self.flush_pending_canvas_text();
         if let Some(pointer) = pointer

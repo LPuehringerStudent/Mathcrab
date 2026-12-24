@@ -1176,7 +1176,7 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
     };
     assert!(area.collapsed);
     assert!(area.show_border);
-    assert!((area.height - 108.0).abs() < 0.01);
+    assert!((area.height - 118.4).abs() < 0.01);
     assert!(area.locked);
     assert_eq!(area.protection_hash.as_deref(), Some("hunter2"));
     assert_eq!(area.children.len(), 2);

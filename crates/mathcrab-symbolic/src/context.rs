@@ -15,6 +15,7 @@ use crate::command::{
     Simplification, SolveResult, SymbolicCommand,
 };
 use crate::error::{CancelFlag, NoCancel, SymbolicBudget, SymbolicError};
+use crate::expansions;
 use crate::expr::{Equation, Symbol, SymbolicExpr};
 use crate::keywords;
 use crate::limits;
@@ -341,6 +342,34 @@ impl SymbolicContext {
         keywords::factor_expression(&canonical, &self.limits, cancel)
     }
 
+    /// Factor a polynomial or rational function over the rationals extended by
+    /// `roots`, such as `sqrt(2)` or `i`.
+    pub fn factor_over(
+        &self,
+        expr: &SymbolicExpr,
+        roots: &[SymbolicExpr],
+        cancel: &dyn CancelFlag,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        let canonical = self.canonicalize(expr, cancel)?;
+        let roots = roots
+            .iter()
+            .map(|root| self.canonicalize(root, cancel))
+            .collect::<Result<Vec<_>, _>>()?;
+        crate::factor_over::factor_over_roots(&canonical, &roots, &self.limits, cancel)
+    }
+
+    /// Factor a polynomial or rational function by its real roots, or by all
+    /// of its roots, in decimals.
+    pub fn factor_in_decimals(
+        &self,
+        expr: &SymbolicExpr,
+        complex: bool,
+        cancel: &dyn CancelFlag,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        let canonical = self.canonicalize(expr, cancel)?;
+        crate::factor_over::factor_in_decimals(&canonical, complex, &self.limits, cancel)
+    }
+
     /// Collect terms by powers of `variable` (or the first free symbol).
     pub fn collect(
         &self,
@@ -640,6 +669,38 @@ impl SymbolicContext {
         series::series_expression(&canonical, variable, &point, order, &self.limits, cancel)
     }
 
+    /// Series around a point with `terms` powers, counted from the first one
+    /// that occurs: two terms of `sin(x)^2` reach up to `x^3`.
+    pub fn series_terms(
+        &self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        point: &SymbolicExpr,
+        terms: u32,
+        cancel: &dyn CancelFlag,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        let canonical = self.canonicalize(expr, cancel)?;
+        let point = self.canonicalize(point, cancel)?;
+        expansions::leading_terms(&canonical, variable, &point, terms, &self.limits, cancel)
+    }
+
+    /// Series in several variables around a point, up to the total degree
+    /// `degree`.
+    pub fn series_in_several(
+        &self,
+        expr: &SymbolicExpr,
+        at: &[(Symbol, SymbolicExpr)],
+        degree: u32,
+        cancel: &dyn CancelFlag,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        let canonical = self.canonicalize(expr, cancel)?;
+        let at = at
+            .iter()
+            .map(|(variable, point)| Ok((variable.clone(), self.canonicalize(point, cancel)?)))
+            .collect::<Result<Vec<_>, SymbolicError>>()?;
+        expansions::multivariate(&canonical, &at, degree, &self.limits, cancel)
+    }
+
     /// Compute a limit from the left, right or both sides.
     pub fn limit(
         &self,
@@ -682,6 +743,40 @@ impl SymbolicContext {
     ) -> Result<SymbolicExpr, SymbolicError> {
         let canonical = self.canonicalize(expr, cancel)?;
         transform::continued_fraction_expression(&canonical, variable, terms, &self.limits, cancel)
+    }
+
+    /// Partial quotients of a number, as many as `digits` decimals determine,
+    /// with the nested fraction. `None` when `expr` is not a real number.
+    pub fn number_fraction(
+        &self,
+        expr: &SymbolicExpr,
+        digits: u32,
+        cancel: &dyn CancelFlag,
+    ) -> Result<Option<(Vec<i128>, SymbolicExpr)>, SymbolicError> {
+        let canonical = self.canonicalize(expr, cancel)?;
+        let Some(quotients) = expansions::quotients_of_number(&canonical, digits, cancel)? else {
+            return Ok(None);
+        };
+        let nested = expansions::nested_number(&quotients)?;
+        Ok(Some((quotients, nested)))
+    }
+
+    /// Continued fraction `b0 + x^k1/(b1 + x^k2/(b2 + ...))` of a function at
+    /// zero, as pairs of `b` and the exponent behind it, with the nested
+    /// fraction. The exponents add up to less than `order`.
+    #[allow(clippy::type_complexity)]
+    pub fn function_fraction(
+        &self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        order: u32,
+        cancel: &dyn CancelFlag,
+    ) -> Result<(Vec<(SymbolicExpr, Option<i32>)>, SymbolicExpr), SymbolicError> {
+        let canonical = self.canonicalize(expr, cancel)?;
+        let rows =
+            expansions::fraction_of_function(&canonical, variable, order, &self.limits, cancel)?;
+        let nested = expansions::nested_function(&rows, variable, &self.limits, cancel)?;
+        Ok((rows, nested))
     }
 
     /// Apply an integral transform family.
