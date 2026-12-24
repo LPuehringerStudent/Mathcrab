@@ -261,6 +261,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Text boxes in headers and footers keep the width they are dragged to, and the
+  text wraps inside. Shift with the left and right arrow keys changes the width
+  too. The grid there is half a square of the page, also on metric paper (#197).
 - Vectors and matrices with units follow the unit system of the worksheet, like
   single results: `[1 m; 2 m]` is shown in feet with USCS (#206).
 - On GNOME the window has the title bar of other applications, in light and

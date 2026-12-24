@@ -755,3 +755,104 @@ fn entering_populated_band_from_ribbon_places_crosshair_clear_of_existing_conten
         "new text should not overlap existing item at default crosshair: {rects:?}"
     );
 }
+
+fn corner(harness: &Ui, item: usize) -> egui::Pos2 {
+    let (_, rect) = item_rect(harness, item);
+    page_point(harness, 0, rect.right(), rect.bottom()) + egui::vec2(3.0, 3.0)
+}
+
+fn item_rect(harness: &Ui, item: usize) -> (usize, mathcrab_app::render_bridge::Rect) {
+    let rects = harness.state().header_footer_item_rects();
+    let found = rects.into_iter().find(|(index, _)| *index == item);
+    found.expect("item is drawn")
+}
+
+#[test]
+fn a_text_box_is_as_wide_as_it_was_dragged() {
+    let mut app = blank_app();
+    let text = "A longer title that takes two lines";
+    let items = vec![HeaderFooterItem::text(text).at(90.0, 9.0)];
+    assert!(app.set_header_footer_items(HeaderFooterBand::Header, items));
+    let mut harness = build_harness(app);
+    begin(&mut harness, HeaderFooterBand::Header);
+    let zoom = harness.state().view_model().view.zoom();
+    let (_, natural) = item_rect(&harness, 0);
+    // The corner of a selected item resizes it.
+    let at = grip(&harness, 0);
+    click(&mut harness, at, 1);
+    let from = corner(&harness, 0);
+
+    // Wider than the text: the box stays where the pointer left it.
+    drag(&mut harness, from, egui::vec2(100.0, 0.0) * zoom);
+    let (_, wide) = item_rect(&harness, 0);
+    assert!((wide.width - natural.width - 100.0).abs() < 4.0, "{wide:?}");
+    assert_eq!(wide.height, natural.height);
+    let grid = (wide.right() - 18.0) / 7.2;
+    assert!((grid - grid.round()).abs() < 0.01, "on the grid: {wide:?}");
+
+    // Moving keeps the width.
+    let start = grip(&harness, 0);
+    drag(&mut harness, start, egui::vec2(36.0, 0.0) * zoom);
+    let (_, moved) = item_rect(&harness, 0);
+    assert_eq!(moved.width, wide.width);
+    assert!((moved.x - wide.x - 36.0).abs() < 0.1);
+
+    // Narrower: the text wraps and the box grows down.
+    let from = corner(&harness, 0);
+    let less = egui::vec2(60.0 - moved.width * 0.5 - 100.0, 0.0);
+    drag(&mut harness, from, less * zoom);
+    let (_, narrow) = item_rect(&harness, 0);
+    assert!(narrow.width < natural.width);
+    assert!(narrow.height > natural.height * 1.5, "{narrow:?}");
+
+    // However far it is dragged, everything stays inside the band.
+    let from = corner(&harness, 0);
+    drag(&mut harness, from, egui::vec2(-400.0, 0.0) * zoom);
+    let (_, least) = item_rect(&harness, 0);
+    let band = harness.state().header_footer_band_rect().unwrap();
+    assert!(least.bottom() <= band.bottom() + 0.1, "{least:?}");
+
+    // Saved and exported with the same box.
+    let worksheet = &harness.state().document().worksheet;
+    let saved = from_mcrab_str(&to_mcrab_string(worksheet).unwrap()).unwrap();
+    assert_eq!(saved.header_footer, worksheet.header_footer);
+    let width = header(&harness)[0].size.unwrap().width;
+    let html = worksheet_to_html(worksheet);
+    assert!(html.contains(&format!("width:{width:.2}pt")), "{html}");
+}
+
+#[test]
+fn shift_and_arrows_change_the_width_of_an_item() {
+    let mut app = blank_app();
+    let items = vec![HeaderFooterItem::text("Title").at(90.0, 9.0)];
+    assert!(app.set_header_footer_items(HeaderFooterBand::Header, items));
+    let mut harness = build_harness(app);
+    begin(&mut harness, HeaderFooterBand::Header);
+    let at = grip(&harness, 0);
+    click(&mut harness, at, 1);
+    let width = |harness: &Ui| item_rect(harness, 0).1.width;
+    let natural = width(&harness);
+    for _ in 0..3 {
+        harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowRight);
+        harness.run();
+    }
+    let wide = width(&harness);
+    assert!((wide - natural - 21.6).abs() < 4.0, "{natural} {wide}");
+    harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowLeft);
+    harness.run();
+    assert!((wide - width(&harness) - 7.2).abs() < 0.1);
+}
+
+#[test]
+fn the_band_grid_is_half_a_square_of_the_page() {
+    let mut worksheet = mathcrab_document::Worksheet::new("Metric");
+    worksheet.pages[0] = mathcrab_document::Page {
+        width: 595.28,
+        height: 841.89,
+    };
+    use mathcrab_app::header_footer_editor::BandGrid;
+    let metric = BandGrid::new(worksheet.pages[0]);
+    assert!((metric.step - 2.5 * 72.0 / 25.4).abs() < 0.001);
+    let us = BandGrid::new(mathcrab_document::Page::default());
+    assert!((us.step - 7.2).abs() < 0.001);
+}
