@@ -566,6 +566,7 @@ fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
                 collect_expr_program_names(arg, out);
             }
         }
+        Statement::ShownDefinition { base, .. } => collect_statement_local_names(base, out),
         Statement::Define { expr, .. } | Statement::GlobalDefine { expr, .. } => {
             collect_expr_program_names(expr, out);
         }
@@ -596,6 +597,7 @@ fn collect_edit_stmt_local_names(stmt: &MathEditStmt, out: &mut HashSet<String>)
                 collect_edit_node_program_names(arg, out);
             }
         }
+        MathEditStmt::ShownDefinition { base, .. } => collect_edit_stmt_local_names(base, out),
         MathEditStmt::Bare(node) => collect_edit_node_program_names(node, out),
         MathEditStmt::Define { lhs, rhs } | MathEditStmt::GlobalDefine { lhs, rhs } => {
             if let MathEditNode::Call { args, .. } = lhs {
@@ -964,7 +966,7 @@ fn embedded_math_layout(
     shaper: &dyn TextShaper,
     is_unit: Option<&dyn Fn(&str) -> bool>,
 ) -> (mathcrab_render::LayoutBox, SlotMap) {
-    if let MathEditStmt::SymbolicChain { .. } = editor.stmt() {
+    if editor.stmt().is_chain() {
         let outcome = outcome.and_then(Option::as_ref);
         let is_unit = is_unit.unwrap_or(&|_| false);
         return symbolic_chain_layout(editor, None, outcome, None, style, shaper, is_unit);
@@ -3398,6 +3400,7 @@ impl MathcrabApp {
             se.set_unit_slot(region.display_unit.as_deref());
         }
         se.open_keyword_slot();
+        se.open_unit_slot();
         se.show_hidden_parts();
         self.struct_editor = Some((region_id, se));
         self.struct_select_all = false;
@@ -10986,7 +10989,7 @@ impl MathcrabApp {
             && self.editor.active_region() == Some(region.id)
         {
             let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
-            if let MathEditStmt::SymbolicChain { .. } = se.stmt()
+            if se.stmt().is_chain()
                 && let RegionDisplayKind::Math {
                     outcome,
                     result_matrix,
@@ -11078,12 +11081,12 @@ impl MathcrabApp {
                         _ => None,
                     }),
             }
-            .filter(|statement| matches!(statement, Statement::SymbolicChain { .. }))
+            .filter(|statement| statement.is_chain())
             .map(StructEditor::from_statement)
         } else {
             StructEditor::from_source(source)
                 .ok()
-                .filter(|se| matches!(se.stmt(), MathEditStmt::SymbolicChain { .. }))
+                .filter(|se| se.stmt().is_chain())
         };
         if let Some(se) = chain {
             let (layout_box, _) = symbolic_chain_layout(

@@ -75,7 +75,7 @@ use std::path::Path;
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IntegralAlgorithm,
     IterationBounds, LimitDirection, LogicalOp, NameLabel, NumericEval, PRIME_OPERATOR,
-    ProgramStep, Statement, SymbolicKeyword, SymbolicSpec, lookup_unit_info,
+    ProgramStep, Statement, SymbolicKeyword, SymbolicSpec, lookup_unit_info, unit_text,
 };
 use mathcrab_plot::{
     AxisScale, AxisSpec, Color as PlotColor, GridSpec, LegendPosition, LegendSpec,
@@ -2075,10 +2075,8 @@ fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), 
         "globalDefine" => parse_global_define(expression_node, 0)?,
         "symEval" | "eval" => {
             let (expr, tail) = parse_evaluation(expression_node, 0)?;
-            if tail.is_none() {
-                display_unit = parse_unit_override(expression_node, 0)?
-                    .as_ref()
-                    .and_then(mathcrab_core::unit_text);
+            if tail.symbolic.is_none() {
+                display_unit = tail.numeric.as_ref().and_then(NumericEval::unit_text);
             }
             with_tail(Statement::Evaluate(expr), tail)
         }
@@ -2254,13 +2252,18 @@ fn parse_function_define(
     ))
 }
 
-/// Symbolic evaluation behind an expression, with the numeric one chained to it.
-type EvaluationTail = Option<(SymbolicSpec, Option<NumericEval>)>;
+/// The symbolic evaluation behind an expression and the numeric one after it.
+#[derive(Default)]
+struct EvaluationTail {
+    symbolic: Option<SymbolicSpec>,
+    numeric: Option<NumericEval>,
+}
 
 fn with_tail(base: Statement, tail: EvaluationTail) -> Statement {
-    match tail {
-        Some((symbolic, numeric)) => base.with_symbolic(symbolic, numeric),
-        None => base,
+    match (tail.symbolic, tail.numeric) {
+        (Some(symbolic), numeric) => base.with_symbolic(symbolic, numeric),
+        (None, Some(numeric)) => base.with_shown_value(numeric),
+        (None, None) => base,
     }
 }
 
@@ -2270,30 +2273,45 @@ fn parse_evaluation(node: Node<'_, '_>, depth: usize) -> Result<(Expr, Evaluatio
     match local_name(node) {
         "symEval" => {
             let (expr, symbolic) = parse_sym_eval(node, depth)?;
-            Ok((expr, Some((symbolic, None))))
+            let tail = EvaluationTail {
+                symbolic: Some(symbolic),
+                numeric: None,
+            };
+            Ok((expr, tail))
         }
         "eval" => {
             let mut children = node.children().filter(Node::is_element);
-            let Some(inner) = children.find(|child| local_name(*child) == "symEval") else {
-                return Ok((parse_eval(node, depth)?, None));
-            };
             let unit = parse_unit_override(node, depth)?;
+            let numeric = Some(NumericEval { unit });
+            let Some(inner) = children.find(|child| local_name(*child) == "symEval") else {
+                let tail = EvaluationTail {
+                    symbolic: None,
+                    numeric,
+                };
+                return Ok((parse_eval(node, depth)?, tail));
+            };
             let (expr, symbolic) = parse_sym_eval(inner, depth + 1)?;
-            Ok((expr, Some((symbolic, Some(NumericEval { unit })))))
+            let tail = EvaluationTail {
+                symbolic: Some(symbolic),
+                numeric,
+            };
+            Ok((expr, tail))
         }
-        _ => Ok((parse_expr(node, depth)?, None)),
+        _ => Ok((parse_expr(node, depth)?, EvaluationTail::default())),
     }
 }
 
 /// The unit chosen for the result of an `eval` element, if any.
 fn parse_unit_override(node: Node<'_, '_>, depth: usize) -> Result<Option<Expr>, McdxError> {
-    node.children()
+    let unit = node
+        .children()
         .filter(Node::is_element)
         .find(|child| local_name(*child) == "unitOverride")
         .and_then(|unit| unit.children().find(Node::is_element))
         .filter(|unit| local_name(*unit) != "placeholder")
         .map(|unit| parse_expr(unit, depth + 1))
-        .transpose()
+        .transpose()?;
+    Ok(unit.filter(|unit| unit_text(unit).is_some()))
 }
 
 fn parse_sym_eval(node: Node<'_, '_>, depth: usize) -> Result<(Expr, SymbolicSpec), McdxError> {
@@ -7431,7 +7449,9 @@ fn statement_to_source(statement: &Statement) -> Option<String> {
             expr_to_source(body)
         )),
         Statement::SymbolicEval { expr, .. } => Some(expr_to_source(expr)),
-        Statement::SymbolicChain { base, .. } => statement_to_source(base),
+        Statement::SymbolicChain { base, .. } | Statement::ShownDefinition { base, .. } => {
+            statement_to_source(base)
+        }
     }
 }
 

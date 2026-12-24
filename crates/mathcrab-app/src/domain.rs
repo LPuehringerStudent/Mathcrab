@@ -848,7 +848,7 @@ fn math_layout(
                 options,
             )
         }
-        Statement::SymbolicChain { .. } => {
+        Statement::SymbolicChain { .. } | Statement::ShownDefinition { .. } => {
             let editor = source
                 .and_then(|source| StructEditor::from_source(source).ok())
                 .unwrap_or_else(|| StructEditor::from_statement(statement));
@@ -1158,6 +1158,7 @@ fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
                 collect_keyword_names(parts.keywords, out);
             }
         }
+        Statement::ShownDefinition { base, .. } => collect_statement_local_names(base, out),
         Statement::Define { expr, .. } | Statement::GlobalDefine { expr, .. } => {
             collect_expr_local_names(expr, out);
         }
@@ -2116,6 +2117,18 @@ fn build_region_display(
                                 eval_state = RegionState::Error;
                             }
                         }
+                    }
+                    Some(Statement::ShownDefinition { numeric, .. }) => {
+                        (outcome, result_matrix) = outcome_from_evaluation_with_format(
+                            true,
+                            evaluation,
+                            numeric.unit_text().as_deref(),
+                            unit_system,
+                            &active_format,
+                        );
+                        result_embedded = !outcome
+                            .as_ref()
+                            .is_some_and(|outcome| outcome.is_error() || outcome.stale_was_error());
                     }
                     Some(Statement::Evaluate(_)) if explicit_eval => {
                         let (computed, grid) = outcome_from_evaluation_with_format(

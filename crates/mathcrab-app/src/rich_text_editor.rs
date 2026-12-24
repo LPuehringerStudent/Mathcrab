@@ -3741,6 +3741,7 @@ pub fn layout_rich_text(
                         Statement::SymbolicChain { base, symbolic, .. } => {
                             base.as_ref().clone().with_symbolic(symbolic.clone(), None)
                         }
+                        Statement::ShownDefinition { base, .. } => base.as_ref().clone(),
                         other => other.clone(),
                     };
                     let mut metrics = measurer.measure_embedded_math(

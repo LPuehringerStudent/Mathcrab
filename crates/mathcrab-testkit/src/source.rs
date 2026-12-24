@@ -188,7 +188,8 @@ pub fn statement_to_source(statement: &Statement) -> String {
         Statement::Evaluate(expr) => expr_to_source(expr),
         Statement::GlobalDefine { .. }
         | Statement::SymbolicEval { .. }
-        | Statement::SymbolicChain { .. } => mathcrab_render::to_text(statement),
+        | Statement::SymbolicChain { .. }
+        | Statement::ShownDefinition { .. } => mathcrab_render::to_text(statement),
     }
 }
 

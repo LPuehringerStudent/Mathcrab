@@ -56,7 +56,9 @@
 //!   `{"kind":"symbolic_eval","expr":...,"keywords":[{"name":...,"arguments":[...]}],"hide_lhs":true?,"hide_keywords":true?}`
 //!   (the hide flags are omitted when false), `Statement::SymbolicChain` is
 //!   `{"kind":"symbolic_chain","base":...,"keywords":[...],"hide_lhs":true?,"hide_keywords":true?,"numeric":true?,"unit":...?}`
-//!   with a definition or evaluation as `base`, and `Statement::Evaluate` is
+//!   with a definition or evaluation as `base`, `Statement::ShownDefinition` is
+//!   `{"kind":"shown_definition","base":...,"unit":...?}` with a definition of
+//!   a variable as `base`, and `Statement::Evaluate` is
 //!   `{"kind":"evaluate","expr":...}`.
 //! - Expressions are tagged with `kind`: `number`, `bool`, `string`,
 //!   `affine_quantity`, `ident`, `neg`, `not`, `binary` (`op` one of `add`,
@@ -5575,6 +5577,22 @@ fn parse_statement(value: &JsonValue, path: &JsonPath<'_>) -> Result<Statement, 
             }
             Ok(base.with_symbolic(symbolic, numeric.then_some(NumericEval { unit })))
         }
+        "shown_definition" => {
+            check_unknown_fields(object, &["kind", "base", "unit"], path)?;
+            let base_path = child_path(path, "base");
+            let base = parse_statement(require_field(object, "base", path)?, &base_path)?;
+            if !matches!(
+                base,
+                Statement::Define { .. } | Statement::GlobalDefine { .. }
+            ) {
+                return Err(validation(base_path, "expected a definition of a variable"));
+            }
+            let unit = object
+                .get("unit")
+                .map(|unit| parse_expr(unit, &child_path(path, "unit"), 1))
+                .transpose()?;
+            Ok(base.with_shown_value(NumericEval { unit }))
+        }
         other => Err(unsupported_feature(
             kind_path,
             format!("unknown or reserved statement kind {other:?}"),
@@ -9562,6 +9580,31 @@ impl CanonicalWriter {
                             &child_path(path, "unit"),
                         )?;
                     }
+                }
+                self.out.push('\n');
+            }
+            Statement::ShownDefinition { base, numeric } => {
+                self.push_indent(field_indent);
+                self.out.push_str("\"kind\": \"shown_definition\",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"base\": ");
+                self.write_statement(
+                    base,
+                    field_indent,
+                    json_depth + 1,
+                    &child_path(path, "base"),
+                )?;
+                if let Some(unit) = &numeric.unit {
+                    self.out.push_str(",\n");
+                    self.push_indent(field_indent);
+                    self.out.push_str("\"unit\": ");
+                    self.write_expr(
+                        unit,
+                        field_indent,
+                        json_depth + 1,
+                        1,
+                        &child_path(path, "unit"),
+                    )?;
                 }
                 self.out.push('\n');
             }

@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `=` behind a definition shows its value: `F := m·a = 20 N`, with a unit of your
+  choice. Mathcad files keep it too.
 - A result shows an empty box for its unit while it is edited, and a click on the
   result leads there. It takes units such as `kN·m` and `km/hr` as well. An
   operator typed into the empty box continues the expression.

@@ -1789,6 +1789,12 @@ fn normalize_placeholder_stmt(stmt: &mut MathEditStmt) {
                 normalize_placeholder_node(unit);
             }
         }
+        MathEditStmt::ShownDefinition { base, unit_slot } => {
+            normalize_placeholder_stmt(base);
+            if let Some(unit) = unit_slot {
+                normalize_placeholder_node(unit);
+            }
+        }
     }
 }
 
@@ -2636,14 +2642,41 @@ pub enum MathEditStmt {
         /// Display-unit slot of that `=`.
         unit_slot: Option<MathEditNode>,
     },
+    /// A definition that shows its value (`lhs := rhs = [unit]`).
+    ShownDefinition {
+        /// [`Define`](Self::Define) or [`GlobalDefine`](Self::GlobalDefine).
+        /// Its slots keep the paths they have without the `=`.
+        base: Box<MathEditStmt>,
+        /// Display-unit slot of the `=`.
+        unit_slot: Option<MathEditNode>,
+    },
 }
 
 impl MathEditStmt {
-    /// The statement without a chained symbolic evaluation.
+    /// The statement without the evaluations chained behind it.
     pub fn base(&self) -> &MathEditStmt {
         match self {
-            Self::SymbolicChain { base, .. } => base.base(),
+            Self::SymbolicChain { base, .. } | Self::ShownDefinition { base, .. } => base.base(),
             other => other,
+        }
+    }
+
+    /// True for evaluations chained behind another statement.
+    pub fn is_chain(&self) -> bool {
+        matches!(
+            self,
+            Self::SymbolicChain { .. } | Self::ShownDefinition { .. }
+        )
+    }
+
+    /// Definition of a variable that has a value to show, such as `a := 2`.
+    fn defines_a_value(&self) -> bool {
+        match self {
+            Self::Define { lhs, rhs } | Self::GlobalDefine { lhs, rhs } => {
+                !matches!(lhs, MathEditNode::Call { .. })
+                    && !matches!(rhs, MathEditNode::Placeholder)
+            }
+            _ => false,
         }
     }
 
@@ -2674,7 +2707,9 @@ impl MathEditStmt {
     pub fn shows_value(&self) -> bool {
         matches!(
             self,
-            Self::Evaluate { .. } | Self::SymbolicChain { numeric: true, .. }
+            Self::Evaluate { .. }
+                | Self::SymbolicChain { numeric: true, .. }
+                | Self::ShownDefinition { .. }
         )
     }
 
@@ -2705,7 +2740,9 @@ impl MathEditStmt {
             Self::GlobalDefine { .. } => PathStep::StmtGlobalRhs,
             Self::Evaluate { .. } => PathStep::StmtEvalExpr,
             Self::SymbolicEval { .. } => PathStep::StmtSymbolicExpr,
-            Self::SymbolicChain { base, .. } => base.expression_step(),
+            Self::SymbolicChain { base, .. } | Self::ShownDefinition { base, .. } => {
+                base.expression_step()
+            }
         }
     }
 
@@ -2719,7 +2756,9 @@ impl MathEditStmt {
             (Self::GlobalDefine { rhs, .. }, PathStep::StmtGlobalRhs) => rhs,
             (Self::Evaluate { expr, .. }, PathStep::StmtEvalExpr) => expr,
             (
-                Self::Evaluate { unit_slot, .. } | Self::SymbolicChain { unit_slot, .. },
+                Self::Evaluate { unit_slot, .. }
+                | Self::SymbolicChain { unit_slot, .. }
+                | Self::ShownDefinition { unit_slot, .. },
                 PathStep::StmtEvalUnit,
             ) => unit_slot.as_ref()?,
             (Self::SymbolicEval { expr, .. }, PathStep::StmtSymbolicExpr) => expr,
@@ -2729,7 +2768,9 @@ impl MathEditStmt {
             (_, PathStep::StmtSymbolicKeywordArg(keyword, arg)) => {
                 self.symbolic_keywords()?.get(*keyword)?.args.get(*arg)?
             }
-            (Self::SymbolicChain { base, .. }, _) => return base.slot(step),
+            (Self::SymbolicChain { base, .. } | Self::ShownDefinition { base, .. }, _) => {
+                return base.slot(step);
+            }
             _ => return None,
         })
     }
@@ -2743,7 +2784,9 @@ impl MathEditStmt {
             (Self::GlobalDefine { rhs, .. }, PathStep::StmtGlobalRhs) => rhs,
             (Self::Evaluate { expr, .. }, PathStep::StmtEvalExpr) => expr,
             (
-                Self::Evaluate { unit_slot, .. } | Self::SymbolicChain { unit_slot, .. },
+                Self::Evaluate { unit_slot, .. }
+                | Self::SymbolicChain { unit_slot, .. }
+                | Self::ShownDefinition { unit_slot, .. },
                 PathStep::StmtEvalUnit,
             ) => unit_slot.as_mut()?,
             (Self::SymbolicEval { expr, .. }, PathStep::StmtSymbolicExpr) => expr,
@@ -2755,7 +2798,9 @@ impl MathEditStmt {
                 .get_mut(*keyword)?
                 .args
                 .get_mut(*arg)?,
-            (Self::SymbolicChain { base, .. }, _) => return base.slot_mut(step),
+            (Self::SymbolicChain { base, .. } | Self::ShownDefinition { base, .. }, _) => {
+                return base.slot_mut(step);
+            }
             _ => return None,
         })
     }
@@ -2768,7 +2813,9 @@ impl MathEditStmt {
             Self::GlobalDefine { .. } => vec![PathStep::StmtGlobalLhs, PathStep::StmtGlobalRhs],
             Self::Evaluate { .. } => vec![PathStep::StmtEvalExpr],
             Self::SymbolicEval { .. } => vec![PathStep::StmtSymbolicExpr],
-            Self::SymbolicChain { base, .. } => base.slot_steps(),
+            Self::SymbolicChain { base, .. } | Self::ShownDefinition { base, .. } => {
+                base.slot_steps()
+            }
         };
         for (index, keyword) in self.symbolic_keywords().into_iter().flatten().enumerate() {
             steps.push(PathStep::StmtSymbolicKeyword(index));
@@ -3414,6 +3461,10 @@ impl StructEditor {
                     .and_then(|numeric| numeric.unit.as_ref())
                     .map(MathEditNode::from_expr),
             },
+            Statement::ShownDefinition { base, numeric } => MathEditStmt::ShownDefinition {
+                base: Box::new(Self::from_statement(base).stmt),
+                unit_slot: numeric.unit.as_ref().map(MathEditNode::from_expr),
+            },
             Statement::Evaluate(expr) => MathEditStmt::Evaluate {
                 expr: MathEditNode::from_expr(expr),
                 unit_slot: None,
@@ -3656,6 +3707,10 @@ impl StructEditor {
             | MathEditStmt::SymbolicChain {
                 unit_slot: Some(node),
                 ..
+            }
+            | MathEditStmt::ShownDefinition {
+                unit_slot: Some(node),
+                ..
             } if !node.has_placeholders() => Some(node.to_canonical_source()),
             _ => None,
         }
@@ -3678,6 +3733,22 @@ impl StructEditor {
                 Some(sym) => Some(unit_node(sym)),
                 None => Some(MathEditNode::Placeholder),
             };
+        }
+    }
+
+    /// Show the empty unit box behind a chained `=`.
+    pub fn open_unit_slot(&mut self) {
+        if let MathEditStmt::SymbolicChain {
+            numeric: true,
+            unit_slot: unit_slot @ None,
+            ..
+        }
+        | MathEditStmt::ShownDefinition {
+            unit_slot: unit_slot @ None,
+            ..
+        } = &mut self.stmt
+        {
+            *unit_slot = Some(MathEditNode::Placeholder);
         }
     }
 
@@ -3729,6 +3800,10 @@ impl StructEditor {
                     unit: unit_slot.as_ref().and_then(MathEditNode::to_expr),
                 });
                 Some(Self::stmt_to_core(base)?.with_symbolic(symbolic, numeric))
+            }
+            MathEditStmt::ShownDefinition { base, unit_slot } => {
+                let unit = unit_slot.as_ref().and_then(MathEditNode::to_expr);
+                Some(Self::stmt_to_core(base)?.with_shown_value(NumericEval { unit }))
             }
         }
     }
@@ -3806,6 +3881,9 @@ impl StructEditor {
                     out.push_str(&numeric_tail_source(unit_slot.as_ref()));
                 }
                 out
+            }
+            MathEditStmt::ShownDefinition { base, unit_slot } => {
+                Self::stmt_source(base) + &numeric_tail_source(unit_slot.as_ref())
             }
         }
     }
@@ -4269,21 +4347,28 @@ impl StructEditor {
         }
     }
 
+    /// Whether the caret stands right behind the `:=` of a definition.
+    fn caret_at_expression_start(&self) -> bool {
+        let expression = NodePath::single(self.stmt.expression_step());
+        self.cursor.caret == 0
+            && !self.cursor.after_structure
+            && self.first_leaf_under(&expression).as_ref() == Some(&self.cursor.path)
+    }
+
     /// Go from the empty unit of a result to the end of its expression, where
     /// an operator belongs.
     fn leave_empty_unit(&mut self) {
         let is_empty_unit = self.cursor.path.0 == [PathStep::StmtEvalUnit]
+            && !self.stmt.is_symbolic()
             && matches!(
-                self.stmt,
-                MathEditStmt::Evaluate {
-                    unit_slot: Some(MathEditNode::Placeholder),
-                    ..
-                }
+                self.stmt.slot(&PathStep::StmtEvalUnit),
+                Some(MathEditNode::Placeholder)
             );
+        let expression = self.stmt.expression_step();
         let leaves = self.leaf_paths();
         let end = leaves
             .iter()
-            .rfind(|leaf| leaf.0.first() == Some(&PathStep::StmtEvalExpr));
+            .rfind(|leaf| leaf.0.first() == Some(&expression));
         if is_empty_unit && let Some(end) = end {
             self.cursor = self.cursor_at_end(end, 1);
         }
@@ -5311,6 +5396,7 @@ impl StructEditor {
                 MathEditOutcome::Changed
             }
             MathEditStmt::SymbolicChain { base, .. }
+            | MathEditStmt::ShownDefinition { base, .. }
                 if matches!(**base, MathEditStmt::Define { .. }) =>
             {
                 self.edit_chain_base(Self::insert_global_define)
@@ -5381,6 +5467,7 @@ impl StructEditor {
                     MathEditStmt::Evaluate { expr, unit_slot } => {
                         (MathEditStmt::Bare(expr), true, unit_slot)
                     }
+                    MathEditStmt::ShownDefinition { base, unit_slot } => (*base, true, unit_slot),
                     definition => (definition, false, None),
                 };
                 MathEditStmt::SymbolicChain {
@@ -5447,7 +5534,9 @@ impl StructEditor {
         &mut self,
         edit: impl FnOnce(&mut Self) -> MathEditOutcome,
     ) -> MathEditOutcome {
-        let MathEditStmt::SymbolicChain { base, .. } = &self.stmt else {
+        let (MathEditStmt::SymbolicChain { base, .. } | MathEditStmt::ShownDefinition { base, .. }) =
+            &self.stmt
+        else {
             return edit(self);
         };
         let base = (**base).clone();
@@ -5459,8 +5548,18 @@ impl StructEditor {
             snapshot.stmt = whole.clone();
         }
         let edited = std::mem::replace(&mut self.stmt, whole);
-        if let MathEditStmt::SymbolicChain { base, .. } = &mut self.stmt {
-            **base = edited;
+        match (&mut self.stmt, edited) {
+            (MathEditStmt::SymbolicChain { base, .. }, edited) => **base = edited,
+            // Without its `:=` a definition is a plain evaluation.
+            (MathEditStmt::ShownDefinition { unit_slot, .. }, MathEditStmt::Bare(expr)) => {
+                let unit_slot = unit_slot.take();
+                self.stmt = MathEditStmt::Evaluate { expr, unit_slot };
+                if let Some(first) = self.cursor.path.0.first_mut() {
+                    *first = PathStep::StmtEvalExpr;
+                }
+            }
+            (MathEditStmt::ShownDefinition { base, .. }, edited) => **base = edited,
+            _ => {}
         }
         outcome
     }
@@ -6719,7 +6818,8 @@ impl StructEditor {
             | MathEditStmt::GlobalDefine { .. }
             | MathEditStmt::Evaluate { .. }
             | MathEditStmt::SymbolicEval { .. }
-            | MathEditStmt::SymbolicChain { .. } => MathEditOutcome::NoOp,
+            | MathEditStmt::SymbolicChain { .. }
+            | MathEditStmt::ShownDefinition { .. } => MathEditOutcome::NoOp,
         }
     }
 
@@ -6755,6 +6855,25 @@ impl StructEditor {
                     unit_slot: Some(unit.unwrap_or(MathEditNode::Placeholder)),
                 };
                 self.cursor = EditCursor::new(NodePath::single(PathStep::StmtEvalUnit), 0);
+                MathEditOutcome::Changed
+            }
+            // `a := 2 + 3 =` shows the value it defines.
+            stmt if stmt.defines_a_value()
+                && self.cursor.path.0.first() == Some(&stmt.expression_step())
+                && !self.caret_at_expression_start() =>
+            {
+                self.push_undo();
+                let placeholder = MathEditStmt::Bare(MathEditNode::Placeholder);
+                self.stmt = MathEditStmt::ShownDefinition {
+                    base: Box::new(std::mem::replace(&mut self.stmt, placeholder)),
+                    unit_slot: Some(MathEditNode::Placeholder),
+                };
+                self.cursor = EditCursor::new(NodePath::single(PathStep::StmtEvalUnit), 0);
+                MathEditOutcome::Changed
+            }
+            MathEditStmt::ShownDefinition { .. } => {
+                self.open_unit_slot();
+                self.place_caret(&NodePath::single(PathStep::StmtEvalUnit), CaretAt::End);
                 MathEditOutcome::Changed
             }
             MathEditStmt::Define { rhs, .. } => {
@@ -7934,6 +8053,7 @@ impl StructEditor {
             MathEditStmt::Define { lhs, rhs } => (lhs, rhs, PathStep::StmtDefineRhs),
             MathEditStmt::GlobalDefine { lhs, rhs } => (lhs, rhs, PathStep::StmtGlobalRhs),
             MathEditStmt::SymbolicChain { base, .. }
+            | MathEditStmt::ShownDefinition { base, .. }
                 if !matches!(**base, MathEditStmt::Bare(_)) && self.cursor_in_chain_base() =>
             {
                 return self.edit_chain_base(Self::remove_definition_operator);
@@ -8179,9 +8299,14 @@ impl StructEditor {
                 unit_slot.clone().unwrap_or(MathEditNode::Placeholder),
                 CaretAt::Start,
             ),
-            (MathEditStmt::SymbolicChain { base, .. }, _)
-                if self.cursor_in_chain_base() && !matches!(**base, MathEditStmt::Bare(_)) =>
-            {
+            (MathEditStmt::ShownDefinition { .. }, PathStep::StmtEvalUnit) => {
+                return self.hide_defined_value();
+            }
+            (
+                MathEditStmt::SymbolicChain { base, .. }
+                | MathEditStmt::ShownDefinition { base, .. },
+                _,
+            ) if self.cursor_in_chain_base() && !matches!(**base, MathEditStmt::Bare(_)) => {
                 return self
                     .edit_chain_base(|editor| editor.unwrap_empty_statement_slot(step, forward));
             }
@@ -8357,6 +8482,9 @@ impl StructEditor {
         if !numeric {
             return self.remove_symbolic_eval();
         }
+        if matches!(self.stmt, MathEditStmt::ShownDefinition { .. }) {
+            return self.hide_defined_value();
+        }
         self.push_undo();
         match &mut self.stmt {
             MathEditStmt::SymbolicChain {
@@ -8373,6 +8501,19 @@ impl StructEditor {
                 }
             }
         }
+        MathEditOutcome::Changed
+    }
+
+    /// Take the `=` from behind a definition.
+    fn hide_defined_value(&mut self) -> MathEditOutcome {
+        let MathEditStmt::ShownDefinition { base, .. } = &self.stmt else {
+            return MathEditOutcome::NoOp;
+        };
+        let base = (**base).clone();
+        self.push_undo();
+        let expression = NodePath::single(base.expression_step());
+        self.stmt = base;
+        self.place_caret(&expression, CaretAt::End);
         MathEditOutcome::Changed
     }
 
@@ -8401,6 +8542,10 @@ impl StructEditor {
                 ..
             } => match *base {
                 MathEditStmt::Bare(expr) if numeric => MathEditStmt::Evaluate { expr, unit_slot },
+                base if numeric && base.defines_a_value() => MathEditStmt::ShownDefinition {
+                    base: Box::new(base),
+                    unit_slot,
+                },
                 base => base,
             },
             _ => return MathEditOutcome::NoOp,
@@ -10557,6 +10702,17 @@ fn layout_stmt(
                 .then(|| layout_node(expr, &NodePath::single(PathStep::StmtSymbolicExpr), &ctx));
             layout_symbolic_stmt(expr, keywords, *hide_keywords, eval_text, &ctx)
         }
+        MathEditStmt::ShownDefinition { base, unit_slot } => {
+            let definition = layout_stmt(base, style, shaper, None, None, ctx.is_unit);
+            let mut items = vec![definition];
+            push_numeric_tail(&mut items, eval_layout, eval_text, unit_slot.as_ref(), &ctx);
+            make_row_annotated(
+                items,
+                style.font_size * style.operator_gap,
+                style.font_size,
+                None,
+            )
+        }
         MathEditStmt::SymbolicChain {
             base,
             keywords,
@@ -12627,13 +12783,14 @@ mod tests {
     }
 
     #[test]
-    fn define_equals_on_complete_rhs_returns_request_eval() {
+    fn equals_behind_a_complete_definition_shows_its_value() {
         let mut ed = StructEditor::new_empty();
         type_chars(&mut ed, "x:10");
         assert_eq!(
             ed.apply(MathEditAction::InsertChar('=')),
-            MathEditOutcome::RequestEval
+            MathEditOutcome::Changed
         );
+        assert!(ed.stmt().shows_value());
     }
 
     #[test]
@@ -14326,7 +14483,7 @@ mod tests {
 
         assert_eq!(
             ed.clone().apply(MathEditAction::InsertChar('=')),
-            MathEditOutcome::RequestEval
+            MathEditOutcome::Changed
         );
         type_text(&mut ed, "+1");
         assert_eq!(

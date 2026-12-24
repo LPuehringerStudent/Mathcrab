@@ -612,7 +612,8 @@ impl SourceFeatures {
                 },
                 Statement::GlobalDefine { .. }
                 | Statement::SymbolicEval { .. }
-                | Statement::SymbolicChain { .. } => {}
+                | Statement::SymbolicChain { .. }
+                | Statement::ShownDefinition { .. } => {}
             }
         }
     }

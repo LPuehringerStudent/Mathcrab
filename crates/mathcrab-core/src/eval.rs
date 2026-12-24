@@ -596,7 +596,9 @@ impl Environment {
             Statement::SymbolicEval { .. } => Ok(Value::Bool(true)),
             // Those callers execute the result; without them the expression
             // left of the arrow stands for it.
-            Statement::SymbolicChain { base, .. } => self.exec(base),
+            Statement::SymbolicChain { base, .. } | Statement::ShownDefinition { base, .. } => {
+                self.exec(base)
+            }
             Statement::Evaluate(expr) => {
                 let cleared = stmt.cleared_names();
                 if cleared.is_empty() || self.vars.get("clear").is_some() {

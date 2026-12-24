@@ -491,6 +491,14 @@ pub enum Statement {
         /// Numeric evaluation of the symbolic result, if chained.
         numeric: Option<NumericEval>,
     },
+    /// A definition that also shows its value: `a := expr = [unit]` or
+    /// `a ≡ expr = [unit]`. Build it with [`Statement::with_shown_value`].
+    ShownDefinition {
+        /// The definition.
+        base: Box<Statement>,
+        /// The numeric evaluation behind it.
+        numeric: NumericEval,
+    },
     /// Evaluate an expression without changing the environment.
     Evaluate(Expr),
 }
@@ -601,6 +609,13 @@ impl Statement {
             (Statement::SymbolicChain { base, .. }, numeric) => {
                 base.with_symbolic(symbolic, numeric)
             }
+            (
+                Statement::ShownDefinition {
+                    base,
+                    numeric: shown,
+                },
+                numeric,
+            ) => base.with_symbolic(symbolic, numeric.or(Some(shown))),
             (Statement::Evaluate(expr) | Statement::SymbolicEval { expr, .. }, None) => {
                 Statement::SymbolicEval {
                     expr,
@@ -622,9 +637,25 @@ impl Statement {
         }
     }
 
-    /// The statement without a chained symbolic evaluation.
+    /// Show the value of a definition of a variable behind it. Other
+    /// statements stay as they are.
+    pub fn with_shown_value(self, numeric: NumericEval) -> Self {
+        match self {
+            Statement::Define { .. } | Statement::GlobalDefine { .. } => {
+                Statement::ShownDefinition {
+                    base: Box::new(self),
+                    numeric,
+                }
+            }
+            Statement::ShownDefinition { base, .. } => Statement::ShownDefinition { base, numeric },
+            other => other,
+        }
+    }
+
+    /// The statement without the evaluations chained behind it.
     pub fn base(&self) -> &Statement {
         match self {
+            Statement::ShownDefinition { base, .. } => base,
             Statement::SymbolicChain { base, .. } => base.base(),
             other => other,
         }
@@ -638,7 +669,9 @@ impl Statement {
             | Statement::DefineFunction { body: expr, .. }
             | Statement::SymbolicEval { expr, .. }
             | Statement::Evaluate(expr) => expr,
-            Statement::SymbolicChain { base, .. } => base.expr(),
+            Statement::SymbolicChain { base, .. } | Statement::ShownDefinition { base, .. } => {
+                base.expr()
+            }
         }
     }
 
@@ -711,12 +744,23 @@ impl Statement {
         }
     }
 
-    /// The numeric evaluation chained behind a symbolic one, if any.
+    /// The numeric evaluation chained behind a definition or a symbolic
+    /// evaluation, if any.
     pub fn chained_numeric(&self) -> Option<&NumericEval> {
         match self {
             Statement::SymbolicChain { numeric, .. } => numeric.as_ref(),
+            Statement::ShownDefinition { numeric, .. } => Some(numeric),
             _ => None,
         }
+    }
+
+    /// Whether evaluations are chained behind another statement, as in
+    /// `a := expr → expand` or `a := expr =`.
+    pub fn is_chain(&self) -> bool {
+        matches!(
+            self,
+            Statement::SymbolicChain { .. } | Statement::ShownDefinition { .. }
+        )
     }
 
     /// Whether the statement displays a numeric value (`expr =`).

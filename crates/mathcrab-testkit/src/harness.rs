@@ -337,6 +337,11 @@ fn statement_exprs(statement: &Statement) -> Vec<&Expr> {
             out.extend(numeric.iter().filter_map(|numeric| numeric.unit.as_ref()));
             out
         }
+        Statement::ShownDefinition { base, numeric } => {
+            let mut out = statement_exprs(base);
+            out.extend(numeric.unit.as_ref());
+            out
+        }
         Statement::Evaluate(expr) => vec![expr],
     }
 }

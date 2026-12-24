@@ -2022,6 +2022,7 @@ fn mathml_statement(statement: &Statement) -> String {
             );
             format!("<mrow>{}{tail}</mrow>", mathml_definition_head(base))
         }
+        Statement::ShownDefinition { base, .. } => return mathml_statement(base),
         Statement::Evaluate(expr) => mathml_expr(expr),
     };
     format!("<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"inline\">{body}</math>")
@@ -2907,6 +2908,7 @@ fn statement_linear(statement: &Statement) -> String {
             };
             head + &symbolic_linear(base.expr(), &symbolic.keywords)
         }
+        Statement::ShownDefinition { base, .. } => statement_linear(base),
         Statement::Evaluate(expr) => expr_linear(expr),
     }
 }
