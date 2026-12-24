@@ -57,6 +57,7 @@ mod parallel;
 pub mod plot3d;
 mod poles;
 mod specialize;
+pub mod symbol;
 pub mod ticks;
 
 pub use bindings::Bindings;
@@ -83,7 +84,7 @@ pub use layout::{
 pub use model::{
     AxisScale, AxisSpec, AxisStyle, BackgroundSpec, Color, GridSpec, LegendPosition, LegendSpec,
     LineStyle, MarkerOrientation, MarkerSpec, Plot, PlotKind, PlotLimits, SamplingConfig,
-    SymbolKind, TraceDomain, TraceSpec, TraceStyle,
+    SymbolKind, TickFormat, TraceDomain, TraceSpec, TraceStyle,
 };
 pub use plot3d::{
     Bounds3, Camera3D, DEFAULT_PITCH_DEG, DEFAULT_PLOT3D_GRID_RESOLUTION, DEFAULT_YAW_DEG,
@@ -92,7 +93,8 @@ pub use plot3d::{
     ProjectedPoint, Projection, Trace3DGeometry, Trace3DKind, depth_order_back_to_front,
     evaluate_plot3d,
 };
+pub use symbol::{SymbolShape, symbol_line_width, symbol_shape};
 pub use ticks::{
-    auto_range, format_tick, format_tick_with_step, linear_ticks_with_step, log10_ticks,
-    nice_linear_step, nice_linear_ticks,
+    MAX_TICK_DECIMALS, auto_range, format_tick, format_tick_as, format_tick_with_step,
+    linear_ticks_with_step, log10_ticks, nice_linear_step, nice_linear_ticks,
 };

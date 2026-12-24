@@ -29,6 +29,7 @@ use super::text_format::TextTarget;
 use super::*;
 use crate::math_palette::{CALCULUS_TILES, MATRIX_TILES, MathTileSection, OPERATOR_TILES};
 use crate::number_entry::NumberRule;
+use mathcrab_plot::TickFormat as PlotTickFormat;
 
 /// Height of the Ribbon body shared by all tabs.
 pub(super) const RIBBON_HEIGHT: f32 = PADDING_TOP + LARGE_TOOL_HEIGHT + TITLE_HEIGHT + 3.0;
@@ -946,68 +947,31 @@ fn plot_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
         PlotKind::Contour => contour_groups(ui, plot, out),
         _ => trace_groups(ui, plot, out),
     }
-    group(ui, "Axes", |ui| {
-        column(ui, |ui| {
-            out.check(
-                ui,
-                true,
-                plot.log_x,
-                "Log scale X",
-                "Logarithmic scale on the horizontal axis",
-                RibbonAction::PlotToggleLogX,
-            );
-            out.check(
-                ui,
-                true,
-                plot.log_y,
-                "Log scale Y",
-                "Logarithmic scale on the vertical axis",
-                RibbonAction::PlotToggleLogY,
-            );
-            out.check(
-                ui,
-                true,
-                plot.gridlines_x || plot.gridlines_y,
-                "Gridlines",
-                "Show grid lines behind the curves",
-                RibbonAction::PlotToggleGridlines,
-            );
-        });
-        column(ui, |ui| {
-            for (icon, name, hint, boxed) in [
-                (
-                    Icon::AxesBoxed,
-                    "Boxed",
-                    "Draw the axes as a frame around the plot",
-                    true,
-                ),
-                (
-                    Icon::AxesCrossed,
-                    "Crossed",
-                    "Draw the axes through the origin",
-                    false,
-                ),
-            ] {
-                let current = plot.boxed == boxed;
-                let clicked = hinted(
-                    ui,
-                    Tool::new(icon, name).min_width(84.0).selected(current),
-                    hint,
-                );
-                if clicked && !current {
-                    out.actions.push(RibbonAction::PlotToggleBoxedCrossed);
+    group(ui, "Labels", |ui| {
+        let tool = Tool::new(Icon::Titles, "Titles").large();
+        out.tool(
+            ui,
+            tool,
+            "Title of the plot, titles of the axes and names in the legend",
+            RibbonAction::PlotOpenTitles,
+        );
+        if matches!(plot.kind, PlotKind::Xy | PlotKind::Polar) {
+            let tool = Tool::new(Icon::Legend, "Legend")
+                .large()
+                .selected(plot.legend.is_some());
+            tool_menu(ui, tool, "Show the names of the traces in a corner", |ui| {
+                ui.set_min_width(150.0);
+                for &(position, label) in PLOT_LEGENDS {
+                    let action = RibbonAction::PlotSetLegend(position);
+                    out.choice(ui, plot.legend == position, label, action);
                 }
-            }
-            out.check(
-                ui,
-                true,
-                plot.show_axis_expressions,
-                "Axis expr",
-                "Show the fields for axis expressions and limits",
-                RibbonAction::PlotToggleAxisExpressions,
-            );
-        });
+            });
+        }
     });
+    axes_group(ui, plot, out);
+    if plot.kind == PlotKind::Plot3D {
+        return;
+    }
     group(ui, "Read values", |ui| {
         let tool = Tool::new(Icon::Marker, "Markers").large();
         tool_menu(ui, tool, "Straight lines at a chosen value", |ui| {
@@ -1036,79 +1000,389 @@ fn plot_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
     });
 }
 
+fn axes_group(ui: &mut egui::Ui, plot: PlotRibbonInfo, out: &mut RibbonOutput) {
+    let names: &[(PlotAxis, Icon, &str)] = match plot.kind {
+        PlotKind::Polar => &[
+            (PlotAxis::X, Icon::PlotPolar, "Angle"),
+            (PlotAxis::Y, Icon::AxisX, "Radius"),
+        ],
+        PlotKind::Plot3D => &[
+            (PlotAxis::X, Icon::AxisX, "X axis"),
+            (PlotAxis::Y, Icon::AxisY, "Y axis"),
+            (PlotAxis::Z, Icon::AxisZ, "Z axis"),
+        ],
+        PlotKind::Xy | PlotKind::Contour => &[
+            (PlotAxis::X, Icon::AxisX, "X axis"),
+            (PlotAxis::Y, Icon::AxisY, "Y axis"),
+        ],
+    };
+    group(ui, "Axes", |ui| {
+        for &(axis, icon, name) in names {
+            let tool = Tool::new(icon, name).large();
+            tool_menu(
+                ui,
+                tool,
+                "Scale, grid lines, tick marks and numbers",
+                |ui| {
+                    axis_menu(ui, plot, axis, out);
+                },
+            );
+        }
+        let flat = plot.kind != PlotKind::Plot3D;
+        if flat {
+            column(ui, |ui| {
+                for (icon, name, hint, boxed) in [
+                    (
+                        Icon::AxesBoxed,
+                        "Boxed",
+                        "Draw the axes as a frame around the plot",
+                        true,
+                    ),
+                    (
+                        Icon::AxesCrossed,
+                        "Crossed",
+                        "Draw the axes through the origin",
+                        false,
+                    ),
+                ] {
+                    let current = plot.boxed == boxed;
+                    let clicked = hinted(
+                        ui,
+                        Tool::new(icon, name).min_width(84.0).selected(current),
+                        hint,
+                    );
+                    if clicked && !current {
+                        out.actions.push(RibbonAction::PlotToggleBoxedCrossed);
+                    }
+                }
+                out.check(
+                    ui,
+                    true,
+                    plot.show_axis_expressions,
+                    "Limits",
+                    "Show the fields for the first and last value of the axes",
+                    RibbonAction::PlotToggleAxisExpressions,
+                );
+            });
+        }
+        column(ui, |ui| {
+            const LABEL: f32 = 78.0;
+            if flat {
+                let current = color_name(PLOT_GRID_COLORS, plot.grid_color);
+                let tool = Tool::text("Grid color").caption(current).field(96.0);
+                field_menu(ui, "Grid color", LABEL, tool, |ui| {
+                    for &(label, color) in PLOT_GRID_COLORS {
+                        let current = plot.grid_color == color;
+                        let action = RibbonAction::PlotSetGridColor(color);
+                        color_choice(ui, label, color, current, action, out);
+                    }
+                });
+            }
+            let current = PLOT_BACKGROUNDS
+                .iter()
+                .find(|(_, color)| *color == plot.background)
+                .map_or("Custom", |(name, _)| *name);
+            let tool = Tool::text("Background").caption(current).field(96.0);
+            field_menu(ui, "Background", LABEL, tool, |ui| {
+                for &(label, color) in PLOT_BACKGROUNDS {
+                    let current = plot.background == color;
+                    let action = RibbonAction::PlotSetBackground(color);
+                    match color {
+                        Some(color) => color_choice(ui, label, color, current, action, out),
+                        None => out.choice(ui, current, label, action),
+                    }
+                }
+            });
+            if !flat {
+                points_field(ui, plot, LABEL, 96.0, out);
+            }
+        });
+    });
+}
+
+/// Settings of one axis. Check boxes leave the menu open, so that several can
+/// be changed at once.
+fn axis_menu(ui: &mut egui::Ui, plot: PlotRibbonInfo, axis: PlotAxis, out: &mut RibbonOutput) {
+    let info = plot.axes[match axis {
+        PlotAxis::X => 0,
+        PlotAxis::Y => 1,
+        PlotAxis::Z => 2,
+    }];
+    let edit = |edit| RibbonAction::PlotEditAxis(axis, edit);
+    ui.set_min_width(210.0);
+    let mut check = |ui: &mut egui::Ui, checked, label, hint, change| {
+        out.check(ui, true, checked, label, hint, edit(change));
+    };
+    if plot.kind == PlotKind::Xy {
+        check(
+            ui,
+            info.log,
+            "Logarithmic scale",
+            "Equal distances for equal ratios, for values over many powers of ten",
+            PlotAxisEdit::ToggleLogScale,
+        );
+    }
+    if plot.kind != PlotKind::Plot3D {
+        check(
+            ui,
+            info.gridlines,
+            "Grid lines",
+            "Lines across the plot at every tick",
+            PlotAxisEdit::ToggleGridlines,
+        );
+    }
+    check(
+        ui,
+        info.ticks,
+        "Tick marks",
+        "Short marks on the axis",
+        PlotAxisEdit::ToggleTicks,
+    );
+    check(
+        ui,
+        info.values,
+        "Tick values",
+        "Numbers beside the tick marks",
+        PlotAxisEdit::ToggleTickValues,
+    );
+    ui.separator();
+    menu_heading(ui, "Numbers");
+    for &(format, label) in PLOT_TICK_FORMATS {
+        let example = match format {
+            PlotTickFormat::Automatic => "",
+            PlotTickFormat::Decimal => "12500",
+            PlotTickFormat::Scientific => "1.25 · 10⁴",
+            PlotTickFormat::Engineering => "12.5 · 10³",
+        };
+        let row = MenuRow::choice(label, info.format == format).example(example);
+        if ui.add(row).clicked() {
+            out.actions.push(edit(PlotAxisEdit::SetFormat(format)));
+            ui.close();
+        }
+    }
+    if info.format == PlotTickFormat::Automatic {
+        return;
+    }
+    ui.separator();
+    menu_heading(ui, "Decimal places");
+    row(ui, |ui| {
+        ui.add_space(6.0);
+        for decimals in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
+            let (name, label) = match decimals {
+                None => ("As many as needed".to_owned(), "Auto".to_owned()),
+                Some(count) => (format!("{count} decimal places"), count.to_string()),
+            };
+            let tool = Tool::text(name)
+                .caption(label)
+                .selected(info.decimals == decimals);
+            if ui.add(tool).clicked() {
+                out.actions.push(edit(PlotAxisEdit::SetDecimals(decimals)));
+                ui.close();
+            }
+        }
+    });
+}
+
+fn color_name(colors: &[(&'static str, PlotColor)], color: PlotColor) -> &'static str {
+    colors
+        .iter()
+        .find(|(_, choice)| *choice == color)
+        .map_or("Custom", |(name, _)| *name)
+}
+
+fn color_choice(
+    ui: &mut egui::Ui,
+    label: &str,
+    color: PlotColor,
+    current: bool,
+    action: RibbonAction,
+    out: &mut RibbonOutput,
+) {
+    let row = MenuRow::choice(label, current).swatch(Color32::from_rgb(color.r, color.g, color.b));
+    if ui.add(row).clicked() {
+        out.actions.push(action);
+        ui.close();
+    }
+}
+
+/// Number of points at which functions are calculated.
+fn points_field(
+    ui: &mut egui::Ui,
+    plot: PlotRibbonInfo,
+    label: f32,
+    field: f32,
+    out: &mut RibbonOutput,
+) {
+    let (choices, usual, most): (&[usize], usize, usize) = match plot.kind {
+        PlotKind::Contour => (
+            &[21, 41, 61, 101, 201],
+            mathcrab_plot::DEFAULT_CONTOUR_GRID_RESOLUTION,
+            mathcrab_plot::MAX_CONTOUR_GRID_RESOLUTION,
+        ),
+        PlotKind::Plot3D => (
+            &[11, 21, 41, 61, 101],
+            mathcrab_plot::DEFAULT_PLOT3D_GRID_RESOLUTION,
+            mathcrab_plot::MAX_PLOT3D_GRID_RESOLUTION,
+        ),
+        PlotKind::Xy | PlotKind::Polar => (&[20, 50, 100, 500, 1000], 500, 3000),
+    };
+    let current = plot
+        .points
+        .map_or_else(|| "Automatic".to_owned(), |points| points.to_string());
+    let tool = Tool::text("Points").caption(current).field(field);
+    field_menu(ui, "Points", label, tool, |ui| {
+        ui.set_min_width(190.0);
+        let set = RibbonAction::PlotSetPoints;
+        out.choice(ui, plot.points.is_none(), "Automatic", set(None));
+        for &points in choices {
+            let current = plot.points == Some(points);
+            out.choice(ui, current, &points.to_string(), set(Some(points)));
+        }
+        ui.separator();
+        let exact = NumberField {
+            name: "Exactly",
+            label_width: 70.0,
+            hint: "Points at which each function is calculated",
+            value: plot.points.unwrap_or(usual) as f64,
+            default: None,
+            rule: NumberRule::whole(2.0, most as f64),
+        };
+        if let Some(points) = exact.show(ui) {
+            out.actions.push(set(Some(points as usize)));
+        }
+    });
+}
+
 /// Trace commands of XY and polar plots.
 fn trace_groups(ui: &mut egui::Ui, plot: PlotRibbonInfo, out: &mut RibbonOutput) {
     group(ui, "Traces", |ui| {
         trace_buttons(ui, plot, out);
     });
     group(ui, "Selected trace", |ui| {
-        const LABEL: f32 = 66.0;
-        const FIELD: f32 = 116.0;
+        const LABEL: f32 = 72.0;
+        const FIELD: f32 = 104.0;
+        let color = Color32::from_rgb(plot.color.r, plot.color.g, plot.color.b);
+        let polar = plot.kind == PlotKind::Polar;
+        // Columns and bars are plain areas.
+        let filled = !polar
+            && matches!(
+                plot.trace_style,
+                PlotTraceStyle::Column | PlotTraceStyle::Bar
+            );
         column(ui, |ui| {
-            let style = current_label(PLOT_TRACE_STYLES, &plot.trace_style);
-            let tool = Tool::text("Trace type").caption(style).field(FIELD);
-            field_menu(ui, "Type", LABEL, tool, |ui| {
-                for &(style, label) in PLOT_TRACE_STYLES {
-                    let action = RibbonAction::PlotSetTraceStyle(style);
-                    out.choice(ui, plot.trace_style == style, label, action);
-                }
-            });
-            let style = current_label(PLOT_LINE_STYLES, &plot.line_style);
-            let tool = Tool::text("Line style").caption(style).field(FIELD);
+            if !polar {
+                let current = PLOT_TRACE_TYPES
+                    .iter()
+                    .find(|choice| choice.style == plot.trace_style)
+                    .map_or("Custom", |choice| choice.label);
+                let tool = Tool::text("Trace type").caption(current).field(FIELD);
+                field_menu(ui, "Type", LABEL, tool, |ui| {
+                    let rows = PLOT_TRACE_TYPES.iter().map(|choice| {
+                        let row = MenuRow::new(Some(choice.icon), choice.label, choice.needs)
+                            .current(choice.style == plot.trace_style);
+                        (choice.style, row)
+                    });
+                    let rows: Vec<_> = rows.collect();
+                    let width = rows.iter().map(|(_, row)| row.natural_width(ui));
+                    ui.set_min_width(width.fold(150.0, f32::max));
+                    for (style, row) in rows {
+                        if ui.add(row).clicked() {
+                            out.actions.push(RibbonAction::PlotSetTraceStyle(style));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            let current = current_label(PLOT_LINE_STYLES, &plot.line_style);
+            let tool = Tool::text("Line style")
+                .caption(current)
+                .field(FIELD)
+                .enabled(!filled);
             field_menu(ui, "Line", LABEL, tool, |ui| {
+                ui.set_min_width(190.0);
                 for &(style, label) in PLOT_LINE_STYLES {
-                    let action = RibbonAction::PlotSetLineStyle(style);
-                    out.choice(ui, plot.line_style == style, label, action);
-                }
-            });
-            let tool = Tool::text("Thickness")
-                .caption(format_thickness(plot.thickness))
-                .field(FIELD);
-            field_menu(ui, "Thickness", LABEL, tool, |ui| {
-                for &thickness in PLOT_THICKNESSES {
-                    out.choice(
-                        ui,
-                        (plot.thickness - thickness).abs() < 1e-6,
-                        &format_thickness(thickness),
-                        RibbonAction::PlotSetThickness(thickness),
-                    );
-                }
-            });
-        });
-        column(ui, |ui| {
-            let symbol = current_label(PLOT_SYMBOLS, &plot.symbol);
-            let tool = Tool::text("Symbol").caption(symbol).field(FIELD);
-            field_menu(ui, "Symbol", LABEL, tool, |ui| {
-                for &(symbol, label) in PLOT_SYMBOLS {
-                    let action = RibbonAction::PlotSetSymbol(symbol);
-                    out.choice(ui, plot.symbol == symbol, label, action);
-                }
-            });
-            let color = PLOT_COLORS
-                .iter()
-                .find(|(_, color)| *color == plot.color)
-                .map_or("Default", |(name, _)| *name);
-            let tool = Tool::text("Color").caption(color).field(FIELD);
-            field_menu(ui, "Color", LABEL, tool, |ui| {
-                for &(label, color) in PLOT_COLORS {
-                    let row = MenuRow::choice(label, plot.color == color)
-                        .swatch(Color32::from_rgb(color.r, color.g, color.b));
+                    let sample = |painter: &egui::Painter, rect: egui::Rect, _: Color32| {
+                        paint_line_sample(painter, rect, style, 1.5, color);
+                    };
+                    let row = MenuRow::choice(label, plot.line_style == style).sample(&sample);
                     if ui.add(row).clicked() {
-                        out.actions.push(RibbonAction::PlotSetColor(color));
+                        out.actions.push(RibbonAction::PlotSetLineStyle(style));
                         ui.close();
                     }
                 }
             });
-            out.check(
-                ui,
-                true,
-                plot.legend_visible,
-                "Legend",
-                "Show the names of the traces",
-                RibbonAction::PlotToggleLegend,
-            );
+            let tool = Tool::text("Thickness")
+                .caption(format_thickness(plot.thickness))
+                .field(FIELD)
+                .enabled(!filled && plot.line_style != PlotLineStyle::None);
+            field_menu(ui, "Thickness", LABEL, tool, |ui| {
+                for &thickness in PLOT_THICKNESSES {
+                    let sample = |painter: &egui::Painter, rect: egui::Rect, _: Color32| {
+                        paint_line_sample(painter, rect, PlotLineStyle::Solid, thickness, color);
+                    };
+                    let current = (plot.thickness - thickness).abs() < 1e-6;
+                    let label = format_thickness(thickness);
+                    let row = MenuRow::choice(&label, current).sample(&sample);
+                    if ui.add(row).clicked() {
+                        out.actions.push(RibbonAction::PlotSetThickness(thickness));
+                        ui.close();
+                    }
+                }
+            });
+        });
+        column(ui, |ui| {
+            let current = color_name(PLOT_COLORS, plot.color);
+            let tool = Tool::text("Color").caption(current).field(FIELD);
+            field_menu(ui, "Color", LABEL, tool, |ui| {
+                for &(label, color) in PLOT_COLORS {
+                    let action = RibbonAction::PlotSetColor(color);
+                    color_choice(ui, label, color, plot.color == color, action, out);
+                }
+            });
+            let current = current_label(PLOT_SYMBOLS, &plot.symbol);
+            let tool = Tool::text("Symbol")
+                .caption(current)
+                .field(FIELD)
+                .enabled(!filled);
+            field_menu(ui, "Symbol", LABEL, tool, |ui| {
+                ui.set_min_width(170.0);
+                for &(symbol, label) in PLOT_SYMBOLS {
+                    let sample = |painter: &egui::Painter, rect: egui::Rect, _: Color32| {
+                        let center = Pos2::new(rect.right() - 10.0, rect.center().y);
+                        paint_plot_symbol(painter, center, symbol, 5.0, color, 1.0);
+                    };
+                    let row = MenuRow::choice(label, plot.symbol == symbol).sample(&sample);
+                    if ui.add(row).clicked() {
+                        out.actions.push(RibbonAction::PlotSetSymbol(symbol));
+                        ui.close();
+                    }
+                }
+            });
+            points_field(ui, plot, LABEL, FIELD, out);
         });
     });
+}
+
+fn paint_line_sample(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    style: PlotLineStyle,
+    thickness: f32,
+    color: Color32,
+) {
+    if style == PlotLineStyle::None {
+        return;
+    }
+    let y = rect.center().y;
+    let pattern = style.dash_pattern();
+    paint_plot_polyline(
+        painter,
+        &[Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+        Stroke::new(thickness, color),
+        (!pattern.is_empty()).then_some(pattern),
+        thickness,
+        1.0,
+    );
 }
 
 fn trace_buttons(ui: &mut egui::Ui, plot: PlotRibbonInfo, out: &mut RibbonOutput) {
@@ -1221,6 +1495,7 @@ fn contour_groups(ui: &mut egui::Ui, plot: PlotRibbonInfo, out: &mut RibbonOutpu
                 RibbonAction::PlotToggleContourColorbar,
             );
         });
+        column(ui, |ui| points_field(ui, plot, 52.0, 96.0, out));
     });
 }
 

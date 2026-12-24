@@ -165,6 +165,7 @@ impl MathcrabApp {
                 Some(RegionKind::Control(control)) => Some(control.hide_name),
                 _ => None,
             },
+            plot: region.is_some_and(|region| matches!(region.kind, RegionKind::Plot(_))),
             in_matrix: self.cursor_in_matrix(),
             grid: self.preferences.show_grid,
         };

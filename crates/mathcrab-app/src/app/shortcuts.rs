@@ -670,6 +670,7 @@ mod tests {
                 area: None,
                 symbolic: None,
                 control: Some(false),
+                plot: true,
                 in_matrix: true,
                 grid: true,
             };

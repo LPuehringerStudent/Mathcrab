@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Plots have all of Mathcad's trace types: line, column, bar, stem, step,
+  waterfall, error bars, box and effects. The line and the symbol of a trace
+  are chosen separately, columns, bars and boxes of several traces stand side
+  by side, and a vector of texts names the places on an axis. New are the
+  dash-dot-dot line, star and hollow symbols, the number of points of a trace,
+  hidden tick marks and tick values, the number notation of an axis, and a
+  Titles window that also opens with a double click on the plot. All of it is
+  read from `.mcdx` files (#205).
 - Drop-downs, list boxes and radio buttons choose a row of a table with one or
   more value columns, each with a title and a unit. One column gives its value,
   several give a vector such as area and inertia of the chosen beam, and an
@@ -172,6 +180,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place (#196).
 
 ### Changed
+- The mouse wheel zooms a 3D plot only when it is selected, so scrolling through
+  a worksheet no longer stops at a plot and changes it. One undo takes back the
+  whole zoom (#205).
 - New XY plots have two bold lines through zero with an arrowhead at the
   positive end of each, and no box. If zero is out of range, the axis is at the
   edge. "Boxed" on the Plot tab still draws the frame (#198).

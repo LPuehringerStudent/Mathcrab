@@ -44,7 +44,7 @@ use mathcrab_document::{
 use mathcrab_plot::{
     AxisScale, AxisStyle, Color as PlotColor, ColorMap as PlotColorMap, LineStyle as PlotLineStyle,
     MarkerSpec, PlotDrawOp, PlotKind, Projection as PlotProjection, SymbolKind as PlotSymbolKind,
-    TextAnchor, TraceStyle as PlotTraceStyle,
+    SymbolShape, TextAnchor, TraceStyle as PlotTraceStyle,
 };
 use mathcrab_render::{
     Baseline, Height, LayoutOptions, LayoutStyle, Metrics, TextRole, TextShaper, TextStyle, Width,
@@ -110,9 +110,10 @@ use crate::render_bridge::{
     DrawOp, Point, Rect as DocRect, layout_to_draw_ops, math_layout_to_draw_ops,
 };
 use crate::ribbon_model::{
-    CONSTANTS_PALETTE, ColorSwatch, GREEK_PALETTE, InputControlTool, PLOT_COLORMAPS, PLOT_COLORS,
-    PLOT_LINE_STYLES, PLOT_SYMBOLS, PLOT_THICKNESSES, PLOT_TRACE_STYLES, RibbonAction, RibbonState,
-    RibbonTab, TEXT_BACKGROUND_PALETTE, TEXT_COLOR_PALETTE, TEXT_FONT_SIZES,
+    CONSTANTS_PALETTE, ColorSwatch, GREEK_PALETTE, InputControlTool, PLOT_BACKGROUNDS,
+    PLOT_COLORMAPS, PLOT_COLORS, PLOT_GRID_COLORS, PLOT_LEGENDS, PLOT_LINE_STYLES, PLOT_SYMBOLS,
+    PLOT_THICKNESSES, PLOT_TICK_FORMATS, PLOT_TRACE_TYPES, PlotAxis, PlotAxisEdit, RibbonAction,
+    RibbonState, RibbonTab, TEXT_BACKGROUND_PALETTE, TEXT_COLOR_PALETTE, TEXT_FONT_SIZES,
     TEXT_HIGHLIGHT_PALETTE, UNIT_PALETTE, UnitCategory,
 };
 use crate::rich_text_editor::{
@@ -156,6 +157,7 @@ mod math_format;
 mod menus;
 mod page_setup_dialog;
 mod plot_fields;
+mod plot_titles;
 mod ribbon;
 mod shortcuts;
 mod small_dialogs;
@@ -683,6 +685,9 @@ struct HyperlinkDialogState {
 /// Serif math font families registered in `install_ui_font` (Mathcad-style
 /// Liberation Serif regular/italic/bold/bold-italic, with sans fallback for
 /// glyphs outside the serif face).
+/// Label of the undo step that joins the steps of one wheel zoom.
+const ZOOM_3D_PLOT: &str = "zoom 3D plot";
+
 const MATH_FONT_REGULAR_FAMILY: &str = "mathcrab-math-regular";
 const MATH_FONT_ITALIC_FAMILY: &str = "mathcrab-math-italic";
 const MATH_FONT_BOLD_FAMILY: &str = "mathcrab-math-bold";
@@ -1037,6 +1042,32 @@ impl TableEditorState {
     }
 }
 
+/// Settings of one axis of the active plot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlotAxisInfo {
+    log: bool,
+    gridlines: bool,
+    ticks: bool,
+    values: bool,
+    format: mathcrab_plot::TickFormat,
+    decimals: Option<u8>,
+}
+
+impl PlotAxisInfo {
+    fn new(axis: Option<&mathcrab_plot::AxisSpec>, gridlines: bool) -> Self {
+        let fallback = mathcrab_plot::AxisSpec::default();
+        let axis = axis.unwrap_or(&fallback);
+        Self {
+            log: axis.scale == AxisScale::Log10,
+            gridlines,
+            ticks: axis.show_ticks,
+            values: axis.show_tick_values,
+            format: axis.tick_format,
+            decimals: axis.tick_decimals,
+        }
+    }
+}
+
 /// Snapshot of active-plot ribbon state copied before building the ribbon UI.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PlotRibbonInfo {
@@ -1048,13 +1079,13 @@ struct PlotRibbonInfo {
     thickness: f32,
     symbol: PlotSymbolKind,
     color: PlotColor,
-    log_x: bool,
-    log_y: bool,
+    points: Option<usize>,
+    axes: [PlotAxisInfo; 3],
     boxed: bool,
-    gridlines_x: bool,
-    gridlines_y: bool,
+    grid_color: PlotColor,
+    background: Option<PlotColor>,
     marker_count: usize,
-    legend_visible: bool,
+    legend: Option<mathcrab_plot::LegendPosition>,
     show_axis_expressions: bool,
     equal_scale: bool,
     contour_filled: bool,
@@ -1178,6 +1209,7 @@ pub struct MathcrabApp {
     last_autosave_ms: u64,
     page_setup_dialog: Option<page_setup_dialog::PageSetupDraft>,
     display_dialog: Option<DisplaySettingsDraft>,
+    plot_titles: Option<plot_titles::PlotTitles>,
     shortcuts_dialog_open: bool,
     about_dialog_open: bool,
     dialog_focus_pending: bool,
@@ -1310,6 +1342,7 @@ impl MathcrabApp {
             last_autosave_ms: 0,
             page_setup_dialog: None,
             display_dialog: None,
+            plot_titles: None,
             shortcuts_dialog_open: false,
             about_dialog_open: false,
             dialog_focus_pending: false,
@@ -1729,16 +1762,6 @@ impl MathcrabApp {
         let trace = plot.plot.traces.get(active_trace);
         let default_trace = mathcrab_plot::TraceSpec::default();
         let trace = trace.unwrap_or(&default_trace);
-        let x_scale = plot
-            .plot
-            .x_axes
-            .first()
-            .map_or(AxisScale::Linear, |axis| axis.scale);
-        let y_scale = plot
-            .plot
-            .y_axes
-            .first()
-            .map_or(AxisScale::Linear, |axis| axis.scale);
         let boxed = plot
             .plot
             .x_axes
@@ -1762,13 +1785,27 @@ impl MathcrabApp {
             thickness: trace.thickness as f32,
             symbol: trace.symbol,
             color: trace.color,
-            log_x: x_scale == AxisScale::Log10,
-            log_y: y_scale == AxisScale::Log10,
+            points: match plot.plot.kind {
+                PlotKind::Contour => Some(contour.grid_resolution)
+                    .filter(|points| *points != mathcrab_plot::DEFAULT_CONTOUR_GRID_RESOLUTION),
+                PlotKind::Plot3D => Some(plot3d.grid_resolution)
+                    .filter(|points| *points != mathcrab_plot::DEFAULT_PLOT3D_GRID_RESOLUTION),
+                PlotKind::Xy | PlotKind::Polar => trace.points,
+            },
+            axes: [
+                PlotAxisInfo::new(plot.plot.x_axes.first(), plot.plot.gridlines.x),
+                PlotAxisInfo::new(plot.plot.y_axes.first(), plot.plot.gridlines.y),
+                PlotAxisInfo::new(Some(&plot3d.z_axis), false),
+            ],
             boxed,
-            gridlines_x: plot.plot.gridlines.x,
-            gridlines_y: plot.plot.gridlines.y,
+            grid_color: plot.plot.gridlines.color,
+            background: plot.plot.background.color,
             marker_count: plot.plot.markers.len(),
-            legend_visible: plot.plot.legend.visible,
+            legend: plot
+                .plot
+                .legend
+                .visible
+                .then_some(plot.plot.legend.position),
             show_axis_expressions: plot.show_axis_expressions,
             equal_scale: plot.equal_scale,
             contour_filled: contour.filled,
@@ -2045,6 +2082,7 @@ impl MathcrabApp {
 
     /// Close any open modal dialog without applying changes.
     pub fn close_dialogs(&mut self) {
+        self.plot_titles = None;
         self.page_setup_dialog = None;
         self.display_dialog = None;
         self.shortcuts_dialog_open = false;
@@ -2073,6 +2111,7 @@ impl MathcrabApp {
     fn any_dialog_open(&self) -> bool {
         self.page_setup_dialog.is_some()
             || self.display_dialog.is_some()
+            || self.plot_titles.is_some()
             || self.shortcuts_dialog_open
             || self.about_dialog_open
             || self.hyperlink_dialog.is_some()
@@ -2254,6 +2293,7 @@ impl MathcrabApp {
         self.status_notice = None;
         self.page_setup_dialog = None;
         self.display_dialog = None;
+        self.plot_titles = None;
         self.shortcuts_dialog_open = false;
         self.dialog_focus_pending = false;
         self.focus_is_canvas = true;
@@ -2959,11 +2999,16 @@ impl MathcrabApp {
         if before.worksheet == after.worksheet && before.editor == after.editor {
             return false;
         }
-        self.history.record_structural(StructuralTransaction {
+        let transaction = StructuralTransaction {
             label: label.to_string(),
             before,
             after,
-        });
+        };
+        if label == ZOOM_3D_PLOT {
+            self.history.record_structural_step(transaction);
+        } else {
+            self.history.record_structural(transaction);
+        }
         self.document.mark_dirty();
         self.history.break_coalescing();
         self.structure_revision = self.structure_revision.wrapping_add(1);
@@ -5839,6 +5884,10 @@ impl MathcrabApp {
                 RibbonAction::PlotSetTraceStyle(style) => {
                     let trace = ensure_plot_trace(plot, active_trace);
                     trace.style = style;
+                    // The points are what matters on a stem.
+                    if style == PlotTraceStyle::Stem && trace.symbol == PlotSymbolKind::None {
+                        trace.symbol = PlotSymbolKind::Circle;
+                    }
                 }
                 RibbonAction::PlotSetLineStyle(style) => {
                     let trace = ensure_plot_trace(plot, active_trace);
@@ -5853,25 +5902,37 @@ impl MathcrabApp {
                 RibbonAction::PlotSetSymbol(symbol) => {
                     let trace = ensure_plot_trace(plot, active_trace);
                     trace.symbol = symbol;
-                    if trace.style == PlotTraceStyle::Lines
-                        || trace.style == PlotTraceStyle::Bar
-                        || trace.style == PlotTraceStyle::Step
-                    {
-                        trace.style = PlotTraceStyle::LinesAndPoints;
-                    }
                 }
                 RibbonAction::PlotSetColor(color) => {
                     let trace = ensure_plot_trace(plot, active_trace);
                     trace.color = color;
                 }
-                RibbonAction::PlotToggleLogX => {
-                    if let Some(axis) = plot.primary_x_axis_mut() {
-                        toggle_axis_log_scale(axis);
+                RibbonAction::PlotSetPoints(points) => match plot.plot.kind {
+                    PlotKind::Contour => {
+                        plot.plot
+                            .contour
+                            .get_or_insert_with(Default::default)
+                            .grid_resolution =
+                            points.unwrap_or(mathcrab_plot::DEFAULT_CONTOUR_GRID_RESOLUTION);
                     }
-                }
-                RibbonAction::PlotToggleLogY => {
-                    if let Some(axis) = plot.primary_y_axis_mut() {
-                        toggle_axis_log_scale(axis);
+                    PlotKind::Plot3D => {
+                        plot.plot
+                            .plot3d
+                            .get_or_insert_with(Default::default)
+                            .grid_resolution =
+                            points.unwrap_or(mathcrab_plot::DEFAULT_PLOT3D_GRID_RESOLUTION);
+                    }
+                    PlotKind::Xy | PlotKind::Polar => {
+                        ensure_plot_trace(plot, active_trace).points = points;
+                    }
+                },
+                RibbonAction::PlotEditAxis(axis, edit) => edit_plot_axis(plot, axis, edit),
+                RibbonAction::PlotSetGridColor(color) => plot.plot.gridlines.color = color,
+                RibbonAction::PlotSetBackground(color) => plot.plot.background.color = color,
+                RibbonAction::PlotSetLegend(position) => {
+                    plot.plot.legend.visible = position.is_some();
+                    if let Some(position) = position {
+                        plot.plot.legend.position = position;
                     }
                 }
                 RibbonAction::PlotToggleBoxedCrossed => {
@@ -5899,11 +5960,6 @@ impl MathcrabApp {
                         axis.axis_style = next;
                     }
                 }
-                RibbonAction::PlotToggleGridlines => {
-                    let enabled = plot.plot.gridlines.x || plot.plot.gridlines.y;
-                    plot.plot.gridlines.x = !enabled;
-                    plot.plot.gridlines.y = !enabled;
-                }
                 RibbonAction::PlotAddVerticalMarker | RibbonAction::PlotAddHorizontalMarker => {
                     let vertical = matches!(action, RibbonAction::PlotAddVerticalMarker);
                     let value = if plot.plot.kind == PlotKind::Polar {
@@ -5922,9 +5978,6 @@ impl MathcrabApp {
                 }
                 RibbonAction::PlotClearMarkers => {
                     plot.plot.markers.clear();
-                }
-                RibbonAction::PlotToggleLegend => {
-                    plot.plot.legend.visible = !plot.plot.legend.visible;
                 }
                 RibbonAction::PlotToggleAxisExpressions => {
                     plot.show_axis_expressions = !plot.show_axis_expressions;
@@ -7129,6 +7182,7 @@ impl MathcrabApp {
             RibbonAction::ErrorTrace(navigation) => {
                 self.navigate_error(navigation);
             }
+            RibbonAction::PlotOpenTitles => self.open_plot_titles(),
             RibbonAction::InsertXyPlot
             | RibbonAction::InsertPolarPlot
             | RibbonAction::InsertContourPlot
@@ -7149,15 +7203,16 @@ impl MathcrabApp {
             | RibbonAction::PlotSetThickness(_)
             | RibbonAction::PlotSetSymbol(_)
             | RibbonAction::PlotSetColor(_)
-            | RibbonAction::PlotToggleLogX
-            | RibbonAction::PlotToggleLogY
+            | RibbonAction::PlotSetPoints(_)
+            | RibbonAction::PlotEditAxis(..)
+            | RibbonAction::PlotSetGridColor(_)
+            | RibbonAction::PlotSetBackground(_)
+            | RibbonAction::PlotSetLegend(_)
             | RibbonAction::PlotToggleBoxedCrossed
-            | RibbonAction::PlotToggleGridlines
             | RibbonAction::PlotAddVerticalMarker
             | RibbonAction::PlotAddHorizontalMarker
             | RibbonAction::PlotClearMarkers
             | RibbonAction::PlotToggleCrosshair
-            | RibbonAction::PlotToggleLegend
             | RibbonAction::PlotToggleAxisExpressions => {
                 self.apply_plot_ribbon_action(action);
             }
@@ -8569,6 +8624,7 @@ impl MathcrabApp {
         self.show_hyperlink_dialog(ctx);
         self.show_page_setup_dialog(ctx);
         self.show_display_dialog(ctx);
+        self.show_plot_titles(ctx);
         self.show_shortcuts_dialog(ctx);
         self.show_about_dialog(ctx);
         self.show_table_editor_dialog(ctx);
@@ -9270,7 +9326,10 @@ impl MathcrabApp {
                 None
             } else {
                 let doc_point = self.model.view.screen_to_doc(anchor);
+                // Only a selected plot takes the wheel: scrolling through the
+                // worksheet must not stop at a plot and change its view.
                 self.plot3d_hit_at_doc(doc_point)
+                    .filter(|&id| self.selected_ids() == [id])
             };
             if let Some(region_id) = plot3d_under_pointer {
                 let factor = if (zoom_delta - 1.0).abs() > 1e-4 {
@@ -9288,7 +9347,7 @@ impl MathcrabApp {
                         let spec = plot.plot.plot3d.get_or_insert_with(Default::default);
                         spec.zoom_by(factor);
                     }
-                    self.finish_structural("zoom 3D plot", before);
+                    self.finish_structural(ZOOM_3D_PLOT, before);
                 }
             } else if (zoom_delta - 1.0).abs() > 1e-4 {
                 self.model.view.zoom_at(anchor, zoom_delta);
@@ -9733,6 +9792,20 @@ impl MathcrabApp {
                 if let Some(region) = self.sheet.regions.iter().find(|r| r.id == region_id) {
                     self.current_page = region.page;
                 }
+                handled = true;
+            }
+            if !handled
+                && response.double_clicked()
+                && self.placement.is_none()
+                && let Some((id, _)) = target
+                && self
+                    .document
+                    .worksheet
+                    .region(id)
+                    .is_some_and(|region| matches!(region.kind, RegionKind::Plot(_)))
+            {
+                self.select_region(id);
+                self.open_plot_titles();
                 handled = true;
             }
             if !handled
@@ -13468,6 +13541,34 @@ fn ensure_plot_trace(plot: &mut PlotRegion, index: usize) -> &mut mathcrab_plot:
     &mut plot.plot.traces[index]
 }
 
+fn edit_plot_axis(plot: &mut PlotRegion, axis: PlotAxis, edit: PlotAxisEdit) {
+    if edit == PlotAxisEdit::ToggleGridlines {
+        let shown = match axis {
+            PlotAxis::X => &mut plot.plot.gridlines.x,
+            PlotAxis::Y => &mut plot.plot.gridlines.y,
+            PlotAxis::Z => return,
+        };
+        *shown = !*shown;
+        return;
+    }
+    let spec = match axis {
+        PlotAxis::X => plot.primary_x_axis_mut(),
+        PlotAxis::Y => plot.primary_y_axis_mut(),
+        PlotAxis::Z => plot.plot.plot3d.as_mut().map(|plot3d| &mut plot3d.z_axis),
+    };
+    let Some(spec) = spec else {
+        return;
+    };
+    match edit {
+        PlotAxisEdit::ToggleLogScale => toggle_axis_log_scale(spec),
+        PlotAxisEdit::ToggleGridlines => {}
+        PlotAxisEdit::ToggleTicks => spec.show_ticks = !spec.show_ticks,
+        PlotAxisEdit::ToggleTickValues => spec.show_tick_values = !spec.show_tick_values,
+        PlotAxisEdit::SetFormat(format) => spec.tick_format = format,
+        PlotAxisEdit::SetDecimals(decimals) => spec.tick_decimals = decimals,
+    }
+}
+
 fn toggle_axis_log_scale(axis: &mut mathcrab_plot::AxisSpec) {
     if axis.scale == AxisScale::Log10 {
         axis.scale = AxisScale::Linear;
@@ -13602,63 +13703,46 @@ fn paint_plot_symbol(
     zoom: f32,
 ) {
     let half = (size * zoom).max(0.8);
-    match symbol {
-        PlotSymbolKind::Circle => {
-            painter.circle_filled(center, half, color);
+    let outline = Stroke::new(
+        mathcrab_plot::symbol_line_width(f64::from(half)) as f32,
+        color,
+    );
+    let middle = mathcrab_plot::Point::new(f64::from(center.x), f64::from(center.y));
+    let screen = |point: mathcrab_plot::Point| Pos2::new(point.x as f32, point.y as f32);
+    match mathcrab_plot::symbol_shape(symbol, middle, f64::from(half)) {
+        None => {}
+        Some(SymbolShape::Circle { filled, .. }) => {
+            if filled {
+                painter.circle_filled(center, half, color);
+            } else {
+                painter.circle_stroke(center, half, outline);
+            }
         }
-        PlotSymbolKind::Square => {
-            painter.rect_filled(
-                egui::Rect::from_center_size(center, Vec2::splat(half * 2.0)),
-                0.0,
-                color,
-            );
+        Some(SymbolShape::Polygon { points, filled }) => {
+            let points: Vec<Pos2> = points.into_iter().map(screen).collect();
+            if !filled {
+                painter.add(egui::Shape::closed_line(points, outline));
+            } else if points.len() <= 4 {
+                painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+            } else {
+                // A star is not convex, but its center sees every corner.
+                let mut mesh = egui::Mesh::default();
+                mesh.colored_vertex(center, color);
+                for &point in &points {
+                    mesh.colored_vertex(point, color);
+                }
+                let count = points.len() as u32;
+                for index in 0..count {
+                    mesh.add_triangle(0, index + 1, (index + 1) % count + 1);
+                }
+                painter.add(egui::Shape::mesh(mesh));
+                painter.add(egui::Shape::closed_line(points, Stroke::new(0.75, color)));
+            }
         }
-        PlotSymbolKind::Diamond => {
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    center + Vec2::new(0.0, -half),
-                    center + Vec2::new(half, 0.0),
-                    center + Vec2::new(0.0, half),
-                    center + Vec2::new(-half, 0.0),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        PlotSymbolKind::Triangle => {
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    center + Vec2::new(0.0, -half),
-                    center + Vec2::new(half, half),
-                    center + Vec2::new(-half, half),
-                ],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        PlotSymbolKind::Cross => {
-            let r = half * 0.8;
-            let stroke = Stroke::new((0.8 * zoom).max(0.75), color);
-            painter.line_segment(
-                [center + Vec2::new(-r, -r), center + Vec2::new(r, r)],
-                stroke,
-            );
-            painter.line_segment(
-                [center + Vec2::new(-r, r), center + Vec2::new(r, -r)],
-                stroke,
-            );
-        }
-        PlotSymbolKind::Plus => {
-            let r = half * 0.8;
-            let stroke = Stroke::new((0.8 * zoom).max(0.75), color);
-            painter.line_segment(
-                [center + Vec2::new(-r, 0.0), center + Vec2::new(r, 0.0)],
-                stroke,
-            );
-            painter.line_segment(
-                [center + Vec2::new(0.0, -r), center + Vec2::new(0.0, r)],
-                stroke,
-            );
+        Some(SymbolShape::Strokes(strokes)) => {
+            for [from, to] in strokes {
+                painter.line_segment([screen(from), screen(to)], outline);
+            }
         }
     }
 }

@@ -584,8 +584,15 @@ pub(super) struct MenuRow<'a> {
     submenu: bool,
     checked: Option<bool>,
     swatch: Option<Color32>,
+    sample: Option<Sample<'a>>,
     enabled: bool,
 }
+
+/// Paints an example of a choice into a rectangle, in the given ink.
+pub(super) type Sample<'a> = &'a dyn Fn(&egui::Painter, Rect, Color32);
+
+/// Size of the example at the end of a row.
+const SAMPLE_SIZE: Vec2 = Vec2::new(46.0, 20.0);
 
 impl<'a> MenuRow<'a> {
     /// Row labelled `label`; `shortcut` may be empty.
@@ -597,6 +604,7 @@ impl<'a> MenuRow<'a> {
             submenu: false,
             checked: None,
             swatch: None,
+            sample: None,
             enabled: true,
         }
     }
@@ -612,6 +620,18 @@ impl<'a> MenuRow<'a> {
     /// Paint a square of `color` at the end of the row.
     pub(super) fn swatch(mut self, color: Color32) -> Self {
         self.swatch = Some(color);
+        self
+    }
+
+    /// Mark a row that has an icon as the current choice.
+    pub(super) fn current(mut self, current: bool) -> Self {
+        self.checked = Some(current);
+        self
+    }
+
+    /// Paint an example of the choice at the end of the row.
+    pub(super) fn sample(mut self, sample: Sample<'a>) -> Self {
+        self.sample = Some(sample);
         self
     }
 
@@ -652,7 +672,16 @@ impl MenuRow<'_> {
                 .size()
                 .x
         };
-        self.lead() + width(self.label, 13.0) + 28.0 + width(self.shortcut, 11.5) + 10.0
+        self.lead()
+            + width(self.label, 13.0)
+            + 28.0
+            + width(self.shortcut, 11.5)
+            + self.sample_width()
+            + 10.0
+    }
+
+    fn sample_width(&self) -> f32 {
+        self.sample.map_or(0.0, |_| SAMPLE_SIZE.x)
     }
 
     fn lead(&self) -> f32 {
@@ -672,7 +701,7 @@ impl MenuRow<'_> {
         let label = layout(self.label, 13.0, palette.chrome_ink);
         let shortcut = layout(self.shortcut, 11.5, palette.chrome_muted);
         let lead = self.lead();
-        let natural = lead + label.size().x + 28.0 + shortcut.size().x + 10.0;
+        let natural = lead + label.size().x + 28.0 + shortcut.size().x + self.sample_width() + 10.0;
         let size = Vec2::new(natural.max(width), 28.0);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         let enabled = ui.is_enabled();
@@ -685,7 +714,12 @@ impl MenuRow<'_> {
             )
         });
         let painter = ui.painter();
-        if response.hovered() || response.has_focus() {
+        // The place of the tick is taken by the icon.
+        let marked = self.icon.is_some() && self.checked == Some(true);
+        if marked {
+            painter.rect_filled(rect, TOOL_RADIUS, palette.tool_selected);
+        }
+        if (response.hovered() || response.has_focus()) && !marked {
             let fill = if response.is_pointer_button_down_on() {
                 palette.tool_pressed
             } else {
@@ -698,7 +732,7 @@ impl MenuRow<'_> {
             let center = Pos2::new(rect.left() + 16.0, y);
             paint_icon(painter, icon, center, palette.icon_ink, palette.icon_accent);
         }
-        if self.checked == Some(true) {
+        if self.checked == Some(true) && !marked {
             let tick = [(-4.0, 0.3), (-1.2, 3.2), (4.2, -3.2)]
                 .map(|(x, dy)| Pos2::new(rect.left() + 16.0 + x, y + dy));
             painter.add(egui::Shape::line(
@@ -713,6 +747,14 @@ impl MenuRow<'_> {
             y - shortcut.size().y / 2.0,
         );
         painter.galley(shortcut_pos, shortcut, palette.chrome_muted);
+        if let Some(sample) = self.sample {
+            let min = Pos2::new(rect.right() - 10.0 - SAMPLE_SIZE.x, y - SAMPLE_SIZE.y / 2.0);
+            sample(
+                painter,
+                Rect::from_min_size(min, SAMPLE_SIZE),
+                palette.chrome_ink,
+            );
+        }
         if let Some(color) = self.swatch {
             let center = Pos2::new(rect.right() - 17.0, y);
             painter.rect_filled(

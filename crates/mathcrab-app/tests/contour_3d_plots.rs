@@ -524,19 +524,49 @@ fn mouse_drag_orbits_3d_camera_and_scroll_zooms() {
         "worksheet zoom must not change when scrolling over a 3D plot"
     );
 
-    // Undo restores the camera orbit.
+    // One undo takes back the whole zoom, the next one the rotation.
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     harness.run();
-    let yaw_after_undo = plot_display(harness.state(), plot3d_id)
+    let spec = plot_display(harness.state(), plot3d_id)
+        .0
+        .plot
+        .plot3d
+        .unwrap();
+    assert!((spec.zoom - zoom_before).abs() < 1e-9);
+    assert!((spec.yaw_deg - spec_after.yaw_deg).abs() < 1e-9);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    let spec = plot_display(harness.state(), plot3d_id)
+        .0
+        .plot
+        .plot3d
+        .unwrap();
+    assert!((spec.yaw_deg - spec_before.yaw_deg).abs() < 1e-9);
+
+    // Over a plot that is not selected the wheel scrolls the page.
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    harness.state_mut().select_regions([]);
+    harness.run();
+    let pan_before = harness.state().view_model().view.pan();
+    harness.hover_at(center);
+    harness.step();
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -40.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run();
+    let zoom = plot_display(harness.state(), plot3d_id)
         .0
         .plot
         .plot3d
         .unwrap()
-        .yaw_deg;
-    assert!(
-        (yaw_after_undo - spec_before.yaw_deg).abs() < 1e-9
-            || (yaw_after_undo - spec_after.yaw_deg).abs() < 1e-9
-    );
+        .zoom;
+    assert!((zoom - zoom_before).abs() < 1e-9);
+    assert!(harness.state().view_model().view.pan().y < pan_before.y);
 
     let _ = fs::remove_dir_all(&dir);
 }

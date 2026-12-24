@@ -5,11 +5,13 @@
 //! ribbon state transitions, formatting option mappings, and catalog integrity
 //! invariants can be tested headlessly.
 
+use crate::icons::Icon;
 use mathcrab_core::FormatOptions;
 use mathcrab_document::{GridSize, PageViewMode};
 use mathcrab_plot::{
-    Color as PlotColor, ColorMap as PlotColorMap, LineStyle as PlotLineStyle,
-    SymbolKind as PlotSymbolKind, TraceStyle as PlotTraceStyle,
+    Color as PlotColor, ColorMap as PlotColorMap, LegendPosition as PlotLegendPosition,
+    LineStyle as PlotLineStyle, SymbolKind as PlotSymbolKind, TickFormat as PlotTickFormat,
+    TraceStyle as PlotTraceStyle,
 };
 
 use crate::calculation::UnitSystemSetting;
@@ -379,25 +381,114 @@ pub const CONSTANTS_PALETTE: &[ConstantPaletteItem] = &[
 /// Prime's `PlotLineTicknessType` menu (`0.5`, `1`, `2`, `4`, `6`).
 pub const PLOT_THICKNESSES: &[f32] = &[0.5, 1.0, 2.0, 4.0, 6.0];
 
-/// Named trace colors matching Mathcad Prime's default plot color table.
+/// Named colors for traces and grid lines. The first ones are given to new
+/// traces in this order; the others are the colors of Mathcad's plots.
 pub const PLOT_COLORS: &[(&str, PlotColor)] = &[
-    ("Dark Blue", PlotColor::rgb(0, 0, 139)),
-    ("Black", PlotColor::rgb(0, 0, 0)),
-    ("Red", PlotColor::rgb(255, 0, 0)),
+    ("Blue", PlotColor::BLUE),
+    ("Orange", PlotColor::ORANGE),
+    ("Green", PlotColor::GREEN),
+    ("Red", PlotColor::RED),
+    ("Purple", PlotColor::PURPLE),
+    ("Teal", PlotColor::TEAL),
+    ("Black", PlotColor::BLACK),
+    ("Gray", PlotColor::GRAY),
+    ("Dark blue", PlotColor::rgb(0, 0, 139)),
+    ("Bright blue", PlotColor::rgb(0, 0, 255)),
+    ("Bright red", PlotColor::rgb(255, 0, 0)),
+    ("Bright orange", PlotColor::rgb(255, 165, 0)),
+    ("Dark green", PlotColor::rgb(0, 128, 0)),
     ("Yellow", PlotColor::rgb(255, 255, 0)),
-    ("Orange", PlotColor::rgb(255, 165, 0)),
-    ("Green", PlotColor::rgb(0, 128, 0)),
-    ("Blue", PlotColor::rgb(0, 0, 255)),
 ];
 
-/// Trace rendering styles offered by the Plots Ribbon tab.
-pub const PLOT_TRACE_STYLES: &[(PlotTraceStyle, &str)] = &[
-    (PlotTraceStyle::Lines, "Line"),
-    (PlotTraceStyle::Bar, "Bar"),
-    (PlotTraceStyle::Points, "Scatter"),
-    (PlotTraceStyle::LinesAndPoints, "Line + Symbol"),
-    (PlotTraceStyle::Stem, "Stem"),
-    (PlotTraceStyle::Step, "Step"),
+/// Colors of grid lines.
+pub const PLOT_GRID_COLORS: &[(&str, PlotColor)] = &[
+    ("Light gray", PlotColor::LIGHT_GRAY),
+    ("Gray", PlotColor::rgb(161, 163, 166)),
+    ("Dark gray", PlotColor::DARK_GRAY),
+    ("Blue", PlotColor::rgb(160, 196, 228)),
+    ("Green", PlotColor::rgb(163, 209, 163)),
+    ("Red", PlotColor::rgb(238, 170, 170)),
+];
+
+/// Backgrounds of plots; `None` shows the page.
+pub const PLOT_BACKGROUNDS: &[(&str, Option<PlotColor>)] = &[
+    ("None", None),
+    ("White", Some(PlotColor::WHITE)),
+    ("Gray", Some(PlotColor::rgb(240, 240, 240))),
+    ("Blue", Some(PlotColor::rgb(234, 243, 251))),
+    ("Green", Some(PlotColor::rgb(236, 246, 236))),
+    ("Yellow", Some(PlotColor::rgb(255, 250, 226))),
+];
+
+/// Type of a trace with its name, icon, and what it needs or shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraceTypeChoice {
+    /// The type.
+    pub style: PlotTraceStyle,
+    /// Name in the menu.
+    pub label: &'static str,
+    /// Picture of the type.
+    pub icon: Icon,
+    /// What the values have to be, where that is not obvious.
+    pub needs: &'static str,
+}
+
+/// Every trace type, the common ones first.
+pub const PLOT_TRACE_TYPES: &[TraceTypeChoice] = &[
+    TraceTypeChoice {
+        style: PlotTraceStyle::Lines,
+        label: "Line",
+        icon: Icon::PlotXy,
+        needs: "",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Column,
+        label: "Column",
+        icon: Icon::TraceType,
+        needs: "",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Bar,
+        label: "Bar",
+        icon: Icon::TraceBar,
+        needs: "",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Stem,
+        label: "Stem",
+        icon: Icon::TraceStem,
+        needs: "",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Step,
+        label: "Step",
+        icon: Icon::TraceStep,
+        needs: "",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Waterfall,
+        label: "Waterfall",
+        icon: Icon::TraceWaterfall,
+        needs: "a curve per column",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Error,
+        label: "Error",
+        icon: Icon::TraceError,
+        needs: "2 columns: low, high",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Box,
+        label: "Box",
+        icon: Icon::TraceBox,
+        needs: "a box per row",
+    },
+    TraceTypeChoice {
+        style: PlotTraceStyle::Effects,
+        label: "Effects",
+        icon: Icon::TraceEffects,
+        needs: "2 columns: low, high",
+    },
 ];
 
 /// Line dash styles offered by the Plots Ribbon tab.
@@ -405,18 +496,72 @@ pub const PLOT_LINE_STYLES: &[(PlotLineStyle, &str)] = &[
     (PlotLineStyle::Solid, "Solid"),
     (PlotLineStyle::Dashed, "Dashed"),
     (PlotLineStyle::Dotted, "Dotted"),
-    (PlotLineStyle::DashDot, "Dash Dot"),
+    (PlotLineStyle::DashDot, "Dash dot"),
+    (PlotLineStyle::DashDotDot, "Dash dot dot"),
+    (PlotLineStyle::None, "None"),
 ];
 
 /// Point symbol shapes offered by the Plots Ribbon tab.
 pub const PLOT_SYMBOLS: &[(PlotSymbolKind, &str)] = &[
+    (PlotSymbolKind::None, "None"),
     (PlotSymbolKind::Circle, "Circle"),
     (PlotSymbolKind::Square, "Square"),
     (PlotSymbolKind::Diamond, "Diamond"),
+    (PlotSymbolKind::Triangle, "Triangle"),
+    (PlotSymbolKind::Star, "Star"),
+    (PlotSymbolKind::HollowCircle, "Open circle"),
+    (PlotSymbolKind::HollowSquare, "Open square"),
+    (PlotSymbolKind::HollowDiamond, "Open diamond"),
+    (PlotSymbolKind::HollowTriangle, "Open triangle"),
+    (PlotSymbolKind::HollowStar, "Open star"),
     (PlotSymbolKind::Cross, "Cross"),
     (PlotSymbolKind::Plus, "Plus"),
-    (PlotSymbolKind::Triangle, "Triangle"),
 ];
+
+/// Notations of the values on an axis.
+pub const PLOT_TICK_FORMATS: &[(PlotTickFormat, &str)] = &[
+    (PlotTickFormat::Automatic, "Automatic"),
+    (PlotTickFormat::Decimal, "Decimal"),
+    (PlotTickFormat::Scientific, "Scientific"),
+    (PlotTickFormat::Engineering, "Engineering"),
+];
+
+/// Places of the legend; `None` hides it.
+pub const PLOT_LEGENDS: &[(Option<PlotLegendPosition>, &str)] = &[
+    (None, "No legend"),
+    (Some(PlotLegendPosition::TopLeft), "Top left"),
+    (Some(PlotLegendPosition::TopRight), "Top right"),
+    (Some(PlotLegendPosition::BottomLeft), "Bottom left"),
+    (Some(PlotLegendPosition::BottomRight), "Bottom right"),
+];
+
+/// Axis of a plot. In polar plots `X` is the angle and `Y` the radius.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlotAxis {
+    /// Horizontal axis.
+    X,
+    /// Vertical axis.
+    Y,
+    /// Height of a 3D plot.
+    Z,
+}
+
+/// One change to an axis of a plot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlotAxisEdit {
+    /// Switch between a linear and a logarithmic scale.
+    ToggleLogScale,
+    /// Show or hide the grid lines at the ticks.
+    ToggleGridlines,
+    /// Show or hide the tick marks.
+    ToggleTicks,
+    /// Show or hide the values at the ticks.
+    ToggleTickValues,
+    /// Write the values in this notation.
+    SetFormat(PlotTickFormat),
+    /// Write this many decimal places, or as many as needed.
+    SetDecimals(Option<u8>),
+}
 
 /// Surface and contour colormap palettes offered by the Plots Ribbon tab.
 pub const PLOT_COLORMAPS: &[(PlotColorMap, &str)] = &[
@@ -722,14 +867,20 @@ pub enum RibbonAction {
     PlotSetSymbol(PlotSymbolKind),
     /// Change the active trace color.
     PlotSetColor(PlotColor),
-    /// Toggle base-10 logarithmic scaling on the primary X (or θ) axis.
-    PlotToggleLogX,
-    /// Toggle base-10 logarithmic scaling on the primary Y (or radial) axis.
-    PlotToggleLogY,
+    /// Number of points at which functions are calculated, or automatic.
+    PlotSetPoints(Option<usize>),
+    /// Change one axis of the active plot.
+    PlotEditAxis(PlotAxis, PlotAxisEdit),
+    /// Change the color of the grid lines.
+    PlotSetGridColor(PlotColor),
+    /// Change what is behind the traces; `None` shows the page.
+    PlotSetBackground(Option<PlotColor>),
+    /// Show the legend at a corner, or hide it.
+    PlotSetLegend(Option<PlotLegendPosition>),
+    /// Edit the titles of the plot and its axes, and the names of the traces.
+    PlotOpenTitles,
     /// Toggle crossed-at-origin versus boxed axes.
     PlotToggleBoxedCrossed,
-    /// Toggle plot gridlines.
-    PlotToggleGridlines,
     /// Add a vertical marker line at the plot midpoint or hovered X value.
     PlotAddVerticalMarker,
     /// Add a horizontal marker line at the plot midpoint or hovered Y value.
@@ -738,8 +889,6 @@ pub enum RibbonAction {
     PlotClearMarkers,
     /// Toggle the hover crosshair coordinate readout.
     PlotToggleCrosshair,
-    /// Toggle the plot legend.
-    PlotToggleLegend,
     /// Toggle inline axis-expression placeholders.
     PlotToggleAxisExpressions,
     /// Toggle the searchable All Functions side panel.

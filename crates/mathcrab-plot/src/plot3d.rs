@@ -795,7 +795,12 @@ fn tune_3d_ticks(axis: &mut ResolvedAxis, target: usize, max_ticks: usize) {
             .into_iter()
             .map(|value| crate::eval::AxisTick {
                 value,
-                label: crate::ticks::format_tick_with_step(value, step),
+                label: crate::ticks::format_tick_as(
+                    value,
+                    Some(step),
+                    axis.spec.tick_format,
+                    axis.spec.tick_decimals,
+                ),
             })
             .collect();
     }
@@ -2318,7 +2323,8 @@ fn draw_box_and_axes(
             }
             let (dir_x, dir_y) = screen_dir(world);
             let tick_end = Point::new(p.point.x + dir_x * 4.5, p.point.y + dir_y * 4.5);
-            if let Some((from, to)) = clip_segment(p.point, tick_end, area)
+            if axis.spec.show_ticks
+                && let Some((from, to)) = clip_segment(p.point, tick_end, area)
                 && ((from.x - to.x).abs() > 1.0e-9 || (from.y - to.y).abs() > 1.0e-9)
             {
                 ops.push(PlotDrawOp::Line {
@@ -2326,6 +2332,9 @@ fn draw_box_and_axes(
                     to,
                     stroke: tick_stroke,
                 });
+            }
+            if !axis.spec.show_tick_values {
+                continue;
             }
             let metrics = measure_text(&tick.label, font_size);
             let anchor = if dir_x > 0.35 {

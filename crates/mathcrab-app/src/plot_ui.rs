@@ -1066,6 +1066,17 @@ fn axis_value_to_position(
     Some(start + (end - start) * t)
 }
 
+/// The name at `value` on an axis with names, or else the number.
+fn axis_text(axis: &mathcrab_plot::ResolvedAxis, value: f64) -> String {
+    let nearest = value.round();
+    if nearest >= 0.0
+        && let Some(name) = axis.categories.get(nearest as usize)
+    {
+        return name.clone();
+    }
+    with_unit(value, axis.unit.as_deref())
+}
+
 /// Convert a content-local pointer point to a live axis-unit coordinate readout.
 ///
 /// When the evaluated plot contains trace samples, the readout and marker snap
@@ -1137,11 +1148,7 @@ pub fn hover_plot(data: &PlotRenderData, content_point: Point) -> Option<PlotHov
                     axis_value_at(y_axis, ty)?,
                 )
             };
-            let readout = format!(
-                "x = {}, y = {}",
-                with_unit(x, x_unit.as_deref()),
-                with_unit(y, y_unit.as_deref())
-            );
+            let readout = format!("x = {}, y = {}", axis_text(x_axis, x), axis_text(y_axis, y));
             Some(PlotHover {
                 content_point: snapped_point,
                 readout,
@@ -1476,7 +1483,7 @@ mod tests {
         region.plot.traces[0].line_style = mathcrab_plot::LineStyle::Dashed;
         region.plot.traces[1].y_expr = Some("cos(x)".into());
         region.plot.traces[1].color = Color::GREEN;
-        region.plot.traces[1].style = TraceStyle::Points;
+        region.plot.traces[1].style = TraceStyle::Column;
         assert!(remove_trace(&mut region, 1));
         assert_eq!(region.plot.traces.len(), 1);
         assert_eq!(region.plot.traces[0].y_expr.as_deref(), Some("sin(x)"));
@@ -1657,7 +1664,6 @@ mod tests {
             .with_label("y");
         region.plot.traces[0].x_expr = Some("[1, 10, 100]".into());
         region.plot.traces[0].y_expr = Some("[0.01 m, 0.1 m, 1 m]".into());
-        region.plot.traces[0].style = TraceStyle::LinesAndPoints;
         region.plot.traces[0].line_style = mathcrab_plot::LineStyle::Dashed;
         region.plot.traces[0].thickness = 2.0;
         region.plot.traces[0].symbol = mathcrab_plot::SymbolKind::Diamond;

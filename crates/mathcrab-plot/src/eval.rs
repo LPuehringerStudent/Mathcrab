@@ -20,8 +20,7 @@ use crate::parallel;
 use crate::poles;
 use crate::specialize::specialize;
 use crate::ticks::{
-    auto_range_for_axis, format_tick, format_tick_with_step, linear_ticks_with_step, log10_ticks,
-    nice_linear_step,
+    auto_range_for_axis, format_tick_as, linear_ticks_with_step, log10_ticks, nice_linear_step,
 };
 
 /// One resolved tick on an axis.
@@ -48,6 +47,8 @@ pub struct ResolvedAxis {
     pub max: f64,
     /// Resolved ticks in the display unit.
     pub ticks: Vec<AxisTick>,
+    /// Texts plotted along this axis instead of numbers, at 0, 1, 2 and so on.
+    pub categories: Vec<String>,
 }
 
 /// A plotted point in axis display coordinates.
@@ -404,7 +405,7 @@ fn evaluate(
                 "polar trace {index} must use primary axes (0, 0)"
             )));
         }
-        let segments = match cache.as_deref_mut() {
+        let raw = match cache.as_deref_mut() {
             Some(cache) => cache.segments(plot, index, trace, env, limits, &mut budget)?,
             None => Arc::new(evaluate_trace_raw(
                 plot,
@@ -415,7 +416,7 @@ fn evaluate(
                 &mut budget,
             )?),
         };
-        let count: usize = segments.iter().map(Vec::len).sum();
+        let count: usize = raw.segments.iter().map(Vec::len).sum();
         if count == 0 {
             return Err(PlotError::NoValidSamples { trace: index });
         }
@@ -427,7 +428,7 @@ fn evaluate(
                 requested: total_points,
             });
         }
-        raw_traces.push(segments);
+        raw_traces.push(raw);
     }
     if let Some(cache) = cache {
         cache.traces.truncate(plot.traces.len());
@@ -451,7 +452,7 @@ fn evaluate(
     }
 
     for (index, trace) in plot.traces.iter().enumerate() {
-        let segments = &raw_traces[index];
+        let segments = &raw_traces[index].segments;
         match plot.kind {
             PlotKind::Xy => {
                 check_coordinate_dimensions(segments, index, "x", trace.x_axis, &mut x_dims, 0)?;
@@ -481,24 +482,43 @@ fn evaluate(
         }
     }
 
+    let mut x_categories = vec![Categories::default(); plot.x_axes.len()];
+    let mut y_categories = vec![Categories::default(); plot.y_axes.len()];
     let mut x_values: Vec<Vec<f64>> = vec![Vec::new(); plot.x_axes.len()];
     let mut y_values: Vec<Vec<f64>> = vec![Vec::new(); plot.y_axes.len()];
     let mut evaluated_traces = Vec::with_capacity(plot.traces.len());
 
     for (index, trace) in plot.traces.iter().enumerate() {
-        let segments = &raw_traces[index];
+        let segments = &raw_traces[index].segments;
         let evaluated = match plot.kind {
             PlotKind::Xy => {
                 let x_unit = x_units[trace.x_axis].as_ref();
                 let y_unit = y_units[trace.y_axis].as_ref();
                 let x_log = plot.x_axes[trace.x_axis].scale == AxisScale::Log10;
                 let y_log = plot.y_axes[trace.y_axis].scale == AxisScale::Log10;
+                let raw = &raw_traces[index];
+                let x_places = x_categories[trace.x_axis].add(&raw.x_labels);
+                let y_places = y_categories[trace.y_axis].add(&raw.y_labels);
+                let place = |places: &[f64], value: Option<f64>| match places {
+                    [] => value,
+                    places => places.get(value? as usize).copied(),
+                };
                 let mut out_segments = Vec::new();
                 for segment in segments.iter() {
                     let mut current = Vec::with_capacity(segment.len());
-                    for (x_raw, y_raw) in segment {
+                    for (at, (x_raw, y_raw)) in segment.iter().enumerate() {
                         let x_disp = to_display(*x_raw, x_unit, index, "x", trace.x_axis)?;
                         let y_disp = to_display(*y_raw, y_unit, index, "y", trace.y_axis)?;
+                        let mut x_disp = place(&x_places, x_disp);
+                        let y_disp = place(&y_places, y_disp);
+                        if trace.style == TraceStyle::Effects {
+                            let side = if at == 0 {
+                                -EFFECT_OFFSET
+                            } else {
+                                EFFECT_OFFSET
+                            };
+                            x_disp = x_disp.map(|x| x + side);
+                        }
                         let valid = match (x_disp, y_disp) {
                             (Some(x), Some(y)) => (!x_log || x > 0.0) && (!y_log || y > 0.0),
                             _ => false,
@@ -520,7 +540,8 @@ fn evaluate(
                 }
                 x_values[trace.x_axis].extend(out_segments.iter().flatten().map(|point| point.x));
                 let heights = &mut y_values[trace.y_axis];
-                let steady = if y_log {
+                let is_curve = matches!(trace.style, TraceStyle::Lines | TraceStyle::Step);
+                let steady = if y_log || !is_curve {
                     vec![]
                 } else {
                     poles::away_from_poles(&out_segments)
@@ -529,6 +550,22 @@ fn evaluate(
                     heights.extend(out_segments.iter().flatten().map(|point| point.y));
                 } else {
                     heights.extend(steady.into_iter().flatten().map(|point| point.y));
+                }
+                let across = if trace.style == TraceStyle::Bar {
+                    (&mut y_values[trace.y_axis], &out_segments, false, y_log)
+                } else {
+                    (&mut x_values[trace.x_axis], &out_segments, true, x_log)
+                };
+                add_room_for_width(trace.style, across.0, across.1, across.2, across.3);
+                if trace.style.starts_at_zero() {
+                    let (values, log) = if trace.style == TraceStyle::Bar {
+                        (&mut x_values[trace.x_axis], x_log)
+                    } else {
+                        (&mut y_values[trace.y_axis], y_log)
+                    };
+                    if !log {
+                        values.push(0.0);
+                    }
                 }
                 EvaluatedTrace {
                     name: trace_legend_label(plot.kind, trace),
@@ -603,6 +640,9 @@ fn evaluate(
         evaluated_traces.push(evaluated);
     }
 
+    let has_effects = |axis: usize| {
+        (plot.traces.iter()).any(|trace| trace.style == TraceStyle::Effects && trace.x_axis == axis)
+    };
     let mut evaluated_markers = Vec::with_capacity(plot.markers.len());
     for (index, marker) in plot.markers.iter().enumerate() {
         if !marker.value.is_finite() {
@@ -697,6 +737,11 @@ fn evaluate(
     match plot.kind {
         PlotKind::Xy => {
             for (index, spec) in plot.x_axes.iter().enumerate() {
+                let categories = &x_categories[index].0;
+                if !categories.is_empty() {
+                    resolved_x.push(category_axis("x", spec, categories, has_effects(index))?);
+                    continue;
+                }
                 let dim = x_dims[index].unwrap_or(Dimension::DIMENSIONLESS);
                 resolved_x.push(resolve_axis(
                     "x",
@@ -709,6 +754,11 @@ fn evaluate(
                 )?);
             }
             for (index, spec) in plot.y_axes.iter().enumerate() {
+                let categories = &y_categories[index].0;
+                if !categories.is_empty() {
+                    resolved_y.push(category_axis("y", spec, categories, false)?);
+                    continue;
+                }
                 let dim = y_dims[index].unwrap_or(Dimension::DIMENSIONLESS);
                 resolved_y.push(resolve_axis(
                     "y",
@@ -749,7 +799,12 @@ fn evaluate(
                     axis.ticks = values
                         .into_iter()
                         .map(|value| {
-                            let mut label = format_tick_with_step(value, step);
+                            let mut label = format_tick_as(
+                                value,
+                                Some(step),
+                                spec.tick_format,
+                                spec.tick_decimals,
+                            );
                             if let Some(suffix) = angular_suffix
                                 && !label.ends_with(suffix)
                             {
@@ -1077,7 +1132,7 @@ pub(crate) fn resolve_axis(
             .into_iter()
             .map(|value| AxisTick {
                 value,
-                label: format_tick_with_step(value, step),
+                label: format_tick_as(value, Some(step), spec.tick_format, spec.tick_decimals),
             })
             .collect()
     } else {
@@ -1089,7 +1144,12 @@ pub(crate) fn resolve_axis(
                     .into_iter()
                     .map(|value| AxisTick {
                         value,
-                        label: format_tick_with_step(value, step),
+                        label: format_tick_as(
+                            value,
+                            Some(step),
+                            spec.tick_format,
+                            spec.tick_decimals,
+                        ),
                     })
                     .collect()
             }
@@ -1106,7 +1166,7 @@ pub(crate) fn resolve_axis(
                     .into_iter()
                     .map(|value| AxisTick {
                         value,
-                        label: format_tick(value),
+                        label: format_tick_as(value, None, spec.tick_format, spec.tick_decimals),
                     })
                     .collect()
             }
@@ -1120,6 +1180,86 @@ pub(crate) fn resolve_axis(
         min,
         max,
         ticks,
+        categories: Vec::new(),
+    })
+}
+
+/// How far apart both ends of an effect are drawn from their x value.
+pub(crate) const EFFECT_OFFSET: f64 = 0.25;
+
+/// Widen the values of an axis by half a column on both sides, so that the
+/// first and the last column are not cut off.
+fn add_room_for_width(
+    style: TraceStyle,
+    values: &mut Vec<f64>,
+    segments: &[Vec<PlotPoint>],
+    along_x: bool,
+    log: bool,
+) {
+    if !matches!(
+        style,
+        TraceStyle::Column | TraceStyle::Bar | TraceStyle::Box | TraceStyle::Stem
+    ) || log
+    {
+        return;
+    }
+    let mut places: Vec<f64> = segments
+        .iter()
+        .flatten()
+        .map(|point| if along_x { point.x } else { point.y })
+        .collect();
+    places.sort_by(f64::total_cmp);
+    let gap = places
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .filter(|gap| *gap > 0.0)
+        .reduce(f64::min);
+    if let (Some(gap), Some(first), Some(last)) = (gap, places.first(), places.last()) {
+        values.push(first - gap * 0.5);
+        values.push(last + gap * 0.5);
+    }
+}
+
+/// Axis with a text at each of its values.
+fn category_axis(
+    axis: &'static str,
+    spec: &AxisSpec,
+    categories: &[String],
+    has_effects: bool,
+) -> Result<ResolvedAxis, PlotError> {
+    let min = spec.min.unwrap_or(-0.5);
+    let max = spec.max.unwrap_or(categories.len() as f64 - 0.5);
+    if !min.is_finite() || !max.is_finite() || min >= max {
+        return Err(PlotError::InvalidRange { axis, min, max });
+    }
+    let mut ticks = Vec::with_capacity(categories.len());
+    for (index, label) in categories.iter().enumerate() {
+        let mut push = |value: f64, label: &str| {
+            if (min..=max).contains(&value) {
+                let label = label.to_string();
+                ticks.push(AxisTick { value, label });
+            }
+        };
+        let at = index as f64;
+        if has_effects {
+            push(at - EFFECT_OFFSET, "(−)");
+        }
+        push(at, label);
+        if has_effects {
+            push(at + EFFECT_OFFSET, "(+)");
+        }
+    }
+    Ok(ResolvedAxis {
+        spec: AxisSpec {
+            scale: AxisScale::Linear,
+            ..spec.clone()
+        },
+        dimension: Dimension::DIMENSIONLESS,
+        unit: None,
+        min,
+        max,
+        ticks,
+        categories: categories.to_vec(),
     })
 }
 
@@ -1241,8 +1381,50 @@ fn validate_plot_config(plot: &Plot, limits: &PlotLimits) -> Result<(), PlotErro
     Ok(())
 }
 
-/// Raw samples of one trace, split at gaps.
+/// Raw samples split at gaps.
 type RawSegments = Vec<Vec<(Scalar, Scalar)>>;
+
+/// Raw samples of one trace.
+#[derive(Debug, Clone)]
+struct RawTrace {
+    segments: RawSegments,
+    /// Texts plotted along x or y. The samples hold their numbers, from 0.
+    x_labels: Vec<String>,
+    y_labels: Vec<String>,
+}
+
+/// These types read several values for each point from a matrix.
+fn reads_columns(style: TraceStyle) -> bool {
+    matches!(
+        style,
+        TraceStyle::Error | TraceStyle::Box | TraceStyle::Effects
+    )
+}
+
+/// Texts along one axis, collected from all its traces.
+#[derive(Debug, Clone, Default)]
+struct Categories(Vec<String>);
+
+impl Categories {
+    /// Add the texts of one trace. Returns the position of each on the axis.
+    fn add(&mut self, labels: &[String]) -> Vec<f64> {
+        let mut used = vec![false; self.0.len()];
+        let mut positions = Vec::with_capacity(labels.len());
+        for label in labels {
+            // A text that occurs twice in one trace has two places.
+            let known =
+                (self.0.iter().zip(&used)).position(|(known, used)| known == label && !used);
+            let at = known.unwrap_or_else(|| {
+                self.0.push(label.clone());
+                used.push(false);
+                self.0.len() - 1
+            });
+            used[at] = true;
+            positions.push(at as f64);
+        }
+        positions
+    }
+}
 
 /// Samples of each trace of one plot, kept between evaluations.
 ///
@@ -1262,7 +1444,7 @@ struct CachedTrace {
     bindings: Bindings,
     /// Evaluation calls the samples cost, still charged to the plot budget.
     cost: usize,
-    segments: Arc<RawSegments>,
+    raw: Arc<RawTrace>,
 }
 
 impl CachedTrace {
@@ -1275,6 +1457,9 @@ impl CachedTrace {
             && old.theta_expr == trace.theta_expr
             && old.parameter == trace.parameter
             && old.domain == trace.domain
+            && old.points == trace.points
+            && (old.style == trace.style
+                || !reads_columns(old.style) && !reads_columns(trace.style))
             && self.x_axis == plot.x_axes[trace.x_axis]
             && self.sampling == limits.sampling
     }
@@ -1289,7 +1474,7 @@ impl TraceCache {
         env: &Environment,
         limits: &PlotLimits,
         budget: &mut EvalBudget,
-    ) -> Result<Arc<RawSegments>, PlotError> {
+    ) -> Result<Arc<RawTrace>, PlotError> {
         if self.traces.len() <= index {
             self.traces.resize(index + 1, None);
         }
@@ -1307,11 +1492,11 @@ impl TraceCache {
             && budget.used.saturating_add(cached.cost) <= budget.max
         {
             budget.used += cached.cost;
-            return Ok(Arc::clone(&cached.segments));
+            return Ok(Arc::clone(&cached.raw));
         }
         *slot = None;
         let used = budget.used;
-        let segments = Arc::new(evaluate_trace_raw(plot, index, trace, env, limits, budget)?);
+        let raw = Arc::new(evaluate_trace_raw(plot, index, trace, env, limits, budget)?);
         *slot = bindings.map(|bindings| CachedTrace {
             kind: plot.kind,
             trace: trace.clone(),
@@ -1319,9 +1504,9 @@ impl TraceCache {
             sampling: limits.sampling.clone(),
             bindings,
             cost: budget.used - used,
-            segments: Arc::clone(&segments),
+            raw: Arc::clone(&raw),
         });
-        Ok(segments)
+        Ok(raw)
     }
 }
 
@@ -1358,6 +1543,10 @@ enum InputEval {
     Scalar(Scalar),
     Gap,
     Series(Vec<Option<Scalar>>),
+    /// Texts, plotted at 0, 1, 2 and so on.
+    Labels(Vec<String>),
+    /// Rows of a matrix with several columns.
+    Table(Vec<Vec<Option<Scalar>>>),
     Undefined(String),
 }
 
@@ -1408,6 +1597,34 @@ fn input_from_value(
     budget: &mut EvalBudget,
 ) -> Result<InputEval, PlotError> {
     match value {
+        Value::Vector(items)
+            if items.iter().all(|item| matches!(item, Value::String(_)))
+                && items.len() <= max_points =>
+        {
+            // An empty text keeps no place on the axis.
+            let texts = items.iter().filter_map(|item| match item {
+                Value::String(text) if !text.trim().is_empty() => Some(text.clone()),
+                _ => None,
+            });
+            Ok(InputEval::Labels(texts.collect()))
+        }
+        Value::Matrix(matrix) if matrix.data.len() <= max_points => {
+            let mut rows = Vec::with_capacity(matrix.rows);
+            for row in matrix.data.chunks(matrix.cols) {
+                let mut cells = Vec::with_capacity(matrix.cols);
+                for cell in row {
+                    budget.tick()?;
+                    cells.push(value_to_scalar_opt(cell, trace, context)?);
+                }
+                rows.push(cells);
+            }
+            Ok(InputEval::Table(rows))
+        }
+        Value::Matrix(matrix) => Err(PlotError::LimitExceeded {
+            what: "points per trace",
+            limit: max_points,
+            requested: matrix.data.len(),
+        }),
         Value::Vector(items) => {
             if items.len() > max_points {
                 return Err(PlotError::LimitExceeded {
@@ -1642,6 +1859,118 @@ fn domain_bounds(
     }
 }
 
+/// Number the texts of an input, so that they can be plotted like numbers.
+fn take_labels(input: InputEval) -> (InputEval, Vec<String>) {
+    match input {
+        InputEval::Labels(labels) => {
+            let places = (0..labels.len()).map(|index| {
+                Some(Scalar {
+                    value: index as f64,
+                    dim: Dimension::DIMENSIONLESS,
+                })
+            });
+            (InputEval::Series(places.collect()), labels)
+        }
+        other => (other, Vec::new()),
+    }
+}
+
+/// Columns of plain or tabular data; `None` for a function.
+fn data_columns(input: &InputEval) -> Option<Vec<Vec<Option<Scalar>>>> {
+    match input {
+        InputEval::Scalar(scalar) => Some(vec![vec![Some(*scalar)]]),
+        InputEval::Series(series) => Some(vec![series.clone()]),
+        InputEval::Table(rows) => {
+            let columns = rows.first().map_or(0, Vec::len);
+            Some(
+                (0..columns)
+                    .map(|column| rows.iter().map(|row| row[column]).collect())
+                    .collect(),
+            )
+        }
+        InputEval::Gap | InputEval::Labels(_) | InputEval::Undefined(_) => None,
+    }
+}
+
+/// Segments of a trace whose data is a matrix or whose type reads several
+/// values for each point. `None` leaves the data to the ordinary traces.
+fn table_segments(
+    style: TraceStyle,
+    x: &InputEval,
+    y: &InputEval,
+    trace: usize,
+) -> Result<Option<RawSegments>, PlotError> {
+    let is_table = |input: &InputEval| matches!(input, InputEval::Table(_));
+    if !(is_table(x) || is_table(y) || reads_columns(style)) {
+        return Ok(None);
+    }
+    let (Some(xs), Some(ys)) = (data_columns(x), data_columns(y)) else {
+        return if reads_columns(style) {
+            Err(PlotError::TooFewValues { trace, style })
+        } else {
+            Err(PlotError::NonScalar {
+                trace,
+                context: if is_table(x) { "x" } else { "y" },
+            })
+        };
+    };
+    let same_length = |x: &[Option<Scalar>], y_len: usize| {
+        if x.len() == y_len {
+            Ok(())
+        } else {
+            Err(PlotError::ShapeMismatch {
+                trace,
+                x_len: x.len(),
+                y_len,
+            })
+        }
+    };
+    if !reads_columns(style) {
+        // One line for each column; the last column of the shorter side is
+        // used again.
+        let mut segments = Vec::new();
+        for index in 0..xs.len().max(ys.len()) {
+            let (x, y) = (&xs[index.min(xs.len() - 1)], &ys[index.min(ys.len() - 1)]);
+            same_length(x, y.len())?;
+            if x.iter().zip(y).any(|(x, y)| x.is_some() && y.is_some()) {
+                segments.extend(pair_series(x, y, trace)?);
+            }
+        }
+        return Ok(Some(segments));
+    }
+    let x = &xs[0];
+    let too_few = || PlotError::TooFewValues { trace, style };
+    // The values that belong to one x.
+    let groups: Vec<Vec<Option<Scalar>>> = match (style, y) {
+        // A single box may also be written as a vector.
+        (TraceStyle::Box, InputEval::Series(values)) if x.len() == 1 => vec![values.clone()],
+        (TraceStyle::Box, _) => (0..ys[0].len())
+            .map(|row| ys.iter().map(|column| column[row]).collect())
+            .collect(),
+        _ => match ys.as_slice() {
+            [first, second] => first
+                .iter()
+                .zip(second)
+                .map(|(a, b)| vec![*a, *b])
+                .collect(),
+            _ => return Err(too_few()),
+        },
+    };
+    same_length(x, groups.len())?;
+    let least = if style == TraceStyle::Box { 5 } else { 2 };
+    let segments: RawSegments = (x.iter().zip(groups))
+        .filter_map(|(x, values)| {
+            let x = (*x)?;
+            let segment: Vec<_> = values.into_iter().flatten().map(|y| (x, y)).collect();
+            (segment.len() >= least).then_some(segment)
+        })
+        .collect();
+    if segments.is_empty() {
+        return Err(too_few());
+    }
+    Ok(Some(segments))
+}
+
 fn evaluate_trace_raw(
     plot: &Plot,
     index: usize,
@@ -1649,14 +1978,20 @@ fn evaluate_trace_raw(
     env: &Environment,
     limits: &PlotLimits,
     budget: &mut EvalBudget,
-) -> Result<Vec<Vec<(Scalar, Scalar)>>, PlotError> {
-    match plot.kind {
-        PlotKind::Xy => evaluate_xy_trace_raw(plot, index, trace, env, limits, budget),
+) -> Result<RawTrace, PlotError> {
+    let mut labels = (Vec::new(), Vec::new());
+    let segments = match plot.kind {
+        PlotKind::Xy => evaluate_xy_trace_raw(plot, index, trace, env, limits, budget, &mut labels),
         PlotKind::Polar => evaluate_polar_trace_raw(plot, index, trace, env, limits, budget),
         PlotKind::Contour | PlotKind::Plot3D => Err(PlotError::InvalidConfiguration(
             "contour and 3D plots do not evaluate 2D traces".to_string(),
         )),
-    }
+    }?;
+    Ok(RawTrace {
+        segments,
+        x_labels: labels.0,
+        y_labels: labels.1,
+    })
 }
 
 fn evaluate_xy_trace_raw(
@@ -1666,6 +2001,7 @@ fn evaluate_xy_trace_raw(
     env: &Environment,
     limits: &PlotLimits,
     budget: &mut EvalBudget,
+    labels: &mut (Vec<String>, Vec<String>),
 ) -> Result<Vec<Vec<(Scalar, Scalar)>>, PlotError> {
     let max_points = limits.sampling.max_points;
     match (&trace.x_expr, &trace.y_expr) {
@@ -1690,7 +2026,7 @@ fn evaluate_xy_trace_raw(
                     max: end,
                 });
             }
-            let eval_params = AdaptiveParams::from_limits(limits)?;
+            let eval_params = AdaptiveParams::new(limits, trace)?;
             let (env, [y_expr]) = specialize([&y_expr], env, &[&param_name]);
             let exprs = [&y_expr];
             adaptive_sample(
@@ -1732,82 +2068,100 @@ fn evaluate_xy_trace_raw(
             let x_result = eval_input(env, &x_expr, index, "x", max_points, budget);
             let y_result = eval_input(env, &y_expr, index, "y", max_points, budget);
             match (x_result, y_result) {
-                (Ok(x_input), Ok(y_input)) => match (x_input, y_input) {
-                    (InputEval::Series(xs), InputEval::Series(ys)) => pair_series(&xs, &ys, index),
-                    (InputEval::Series(xs), InputEval::Scalar(y)) => {
-                        broadcast_pair(Some(y), &xs, false, index)
+                (Ok(x_input), Ok(y_input)) => {
+                    let (x_input, x_labels) = take_labels(x_input);
+                    let (y_input, y_labels) = take_labels(y_input);
+                    *labels = (x_labels, y_labels);
+                    if let Some(segments) = table_segments(trace.style, &x_input, &y_input, index)?
+                    {
+                        return Ok(segments);
                     }
-                    (InputEval::Series(_), InputEval::Gap) => {
-                        Err(PlotError::NoValidSamples { trace: index })
+                    match (x_input, y_input) {
+                        (InputEval::Series(xs), InputEval::Series(ys)) => {
+                            pair_series(&xs, &ys, index)
+                        }
+                        (InputEval::Series(xs), InputEval::Scalar(y)) => {
+                            broadcast_pair(Some(y), &xs, false, index)
+                        }
+                        (InputEval::Series(_), InputEval::Gap) => {
+                            Err(PlotError::NoValidSamples { trace: index })
+                        }
+                        (InputEval::Scalar(x), InputEval::Series(ys)) => {
+                            broadcast_pair(Some(x), &ys, true, index)
+                        }
+                        (InputEval::Gap, InputEval::Series(_)) => {
+                            Err(PlotError::NoValidSamples { trace: index })
+                        }
+                        (InputEval::Scalar(x), InputEval::Scalar(y)) => {
+                            single_point(Some(x), Some(y), index)
+                        }
+                        (InputEval::Scalar(_), InputEval::Gap)
+                        | (InputEval::Gap, InputEval::Scalar(_))
+                        | (InputEval::Gap, InputEval::Gap) => {
+                            Err(PlotError::NoValidSamples { trace: index })
+                        }
+                        (InputEval::Series(xs), InputEval::Undefined(undefined)) => {
+                            let parameter = trace.parameter.clone().unwrap_or_else(|| {
+                                if undefined.is_empty() {
+                                    "x".to_string()
+                                } else {
+                                    undefined
+                                }
+                            });
+                            let ys = eval_against_series(
+                                env, &y_expr, &xs, &parameter, index, "y", budget,
+                            )?;
+                            pair_series(&xs, &ys, index)
+                        }
+                        (InputEval::Undefined(undefined), InputEval::Series(ys)) => {
+                            let parameter = trace.parameter.clone().unwrap_or_else(|| {
+                                if undefined.is_empty() {
+                                    "x".to_string()
+                                } else {
+                                    undefined
+                                }
+                            });
+                            let xs = eval_against_series(
+                                env, &x_expr, &ys, &parameter, index, "x", budget,
+                            )?;
+                            pair_series(&xs, &ys, index)
+                        }
+                        (InputEval::Undefined(x_undef), InputEval::Undefined(y_undef)) => {
+                            let parameter = trace.parameter.clone().unwrap_or_else(|| {
+                                if !x_undef.is_empty() {
+                                    x_undef
+                                } else if !y_undef.is_empty() {
+                                    y_undef
+                                } else {
+                                    "t".to_string()
+                                }
+                            });
+                            parametric_sample(
+                                env, &x_expr, &y_expr, &parameter, trace, index, limits, budget,
+                            )
+                        }
+                        (InputEval::Scalar(_), InputEval::Undefined(undefined))
+                        | (InputEval::Undefined(undefined), InputEval::Scalar(_))
+                        | (InputEval::Gap, InputEval::Undefined(undefined))
+                        | (InputEval::Undefined(undefined), InputEval::Gap) => {
+                            let parameter = trace.parameter.clone().unwrap_or_else(|| {
+                                if undefined.is_empty() {
+                                    "t".to_string()
+                                } else {
+                                    undefined
+                                }
+                            });
+                            parametric_sample(
+                                env, &x_expr, &y_expr, &parameter, trace, index, limits, budget,
+                            )
+                        }
+                        // Texts and tables were handled above.
+                        (InputEval::Labels(_) | InputEval::Table(_), _)
+                        | (_, InputEval::Labels(_) | InputEval::Table(_)) => {
+                            Err(PlotError::NoValidSamples { trace: index })
+                        }
                     }
-                    (InputEval::Scalar(x), InputEval::Series(ys)) => {
-                        broadcast_pair(Some(x), &ys, true, index)
-                    }
-                    (InputEval::Gap, InputEval::Series(_)) => {
-                        Err(PlotError::NoValidSamples { trace: index })
-                    }
-                    (InputEval::Scalar(x), InputEval::Scalar(y)) => {
-                        single_point(Some(x), Some(y), index)
-                    }
-                    (InputEval::Scalar(_), InputEval::Gap)
-                    | (InputEval::Gap, InputEval::Scalar(_))
-                    | (InputEval::Gap, InputEval::Gap) => {
-                        Err(PlotError::NoValidSamples { trace: index })
-                    }
-                    (InputEval::Series(xs), InputEval::Undefined(undefined)) => {
-                        let parameter = trace.parameter.clone().unwrap_or_else(|| {
-                            if undefined.is_empty() {
-                                "x".to_string()
-                            } else {
-                                undefined
-                            }
-                        });
-                        let ys =
-                            eval_against_series(env, &y_expr, &xs, &parameter, index, "y", budget)?;
-                        pair_series(&xs, &ys, index)
-                    }
-                    (InputEval::Undefined(undefined), InputEval::Series(ys)) => {
-                        let parameter = trace.parameter.clone().unwrap_or_else(|| {
-                            if undefined.is_empty() {
-                                "x".to_string()
-                            } else {
-                                undefined
-                            }
-                        });
-                        let xs =
-                            eval_against_series(env, &x_expr, &ys, &parameter, index, "x", budget)?;
-                        pair_series(&xs, &ys, index)
-                    }
-                    (InputEval::Undefined(x_undef), InputEval::Undefined(y_undef)) => {
-                        let parameter = trace.parameter.clone().unwrap_or_else(|| {
-                            if !x_undef.is_empty() {
-                                x_undef
-                            } else if !y_undef.is_empty() {
-                                y_undef
-                            } else {
-                                "t".to_string()
-                            }
-                        });
-                        parametric_sample(
-                            env, &x_expr, &y_expr, &parameter, trace, index, limits, budget,
-                        )
-                    }
-                    (InputEval::Scalar(_), InputEval::Undefined(undefined))
-                    | (InputEval::Undefined(undefined), InputEval::Scalar(_))
-                    | (InputEval::Gap, InputEval::Undefined(undefined))
-                    | (InputEval::Undefined(undefined), InputEval::Gap) => {
-                        let parameter = trace.parameter.clone().unwrap_or_else(|| {
-                            if undefined.is_empty() {
-                                "t".to_string()
-                            } else {
-                                undefined
-                            }
-                        });
-                        parametric_sample(
-                            env, &x_expr, &y_expr, &parameter, trace, index, limits, budget,
-                        )
-                    }
-                },
+                }
                 (Ok(InputEval::Series(xs)), Err(y_err)) => {
                     let parameter = trace.parameter.clone().unwrap_or_else(|| "x".to_string());
                     match eval_against_series(env, &y_expr, &xs, &parameter, index, "y", budget) {
@@ -1909,7 +2263,7 @@ fn parametric_sample(
             }
         })
         .unwrap_or_else(|| parameter.to_string());
-    let eval_params = AdaptiveParams::from_limits(limits)?;
+    let eval_params = AdaptiveParams::new(limits, trace)?;
     let (env, [x_expr, y_expr]) = specialize([x_expr, y_expr], env, &[&param_name]);
     let (x_expr, y_expr) = (&x_expr, &y_expr);
     let exprs = [x_expr, y_expr];
@@ -1958,7 +2312,7 @@ fn evaluate_polar_trace_raw(
             let r_expr = parse_expression(r_source)?;
             let axis = &plot.x_axes[trace.x_axis];
             let (param_name, start, end) = polar_theta_domain(axis, trace, index)?;
-            let eval_params = AdaptiveParams::from_limits(limits)?;
+            let eval_params = AdaptiveParams::new(limits, trace)?;
             let (env, [r_expr]) = specialize([&r_expr], env, &[&param_name, "theta", "θ"]);
             let exprs = [&r_expr];
             adaptive_sample(
@@ -1987,6 +2341,14 @@ fn evaluate_polar_trace_raw(
             let theta_result = eval_input(env, &theta_expr, index, "theta", max_points, budget);
             match (r_result, theta_result) {
                 (Ok(r_input), Ok(theta_input)) => match (r_input, theta_input) {
+                    (InputEval::Labels(_) | InputEval::Table(_), _) => Err(PlotError::NonScalar {
+                        trace: index,
+                        context: "r",
+                    }),
+                    (_, InputEval::Labels(_) | InputEval::Table(_)) => Err(PlotError::NonScalar {
+                        trace: index,
+                        context: "theta",
+                    }),
                     (InputEval::Series(rs), InputEval::Series(ts)) => pair_series(&rs, &ts, index),
                     (InputEval::Series(rs), InputEval::Scalar(t)) => {
                         broadcast_pair(Some(t), &rs, false, index)
@@ -2193,7 +2555,7 @@ fn parametric_polar_sample(
             }
         })
         .unwrap_or_else(|| parameter.to_string());
-    let eval_params = AdaptiveParams::from_limits(limits)?;
+    let eval_params = AdaptiveParams::new(limits, trace)?;
     let parameters = [&param_name, "theta", "θ"];
     let (env, [r_expr, theta_expr]) = specialize([r_expr, theta_expr], env, &parameters);
     let (r_expr, theta_expr) = (&r_expr, &theta_expr);
@@ -2234,8 +2596,18 @@ struct AdaptiveParams {
 }
 
 impl AdaptiveParams {
-    fn from_limits(limits: &PlotLimits) -> Result<Self, PlotError> {
+    fn new(limits: &PlotLimits, trace: &TraceSpec) -> Result<Self, PlotError> {
         let sampling: &SamplingConfig = &limits.sampling;
+        if let Some(points) = trace.points {
+            // Exactly these points, evenly spaced.
+            return Ok(Self {
+                initial_intervals: points.clamp(2, sampling.max_points.max(2)) - 1,
+                max_points: sampling.max_points,
+                max_depth: 0,
+                tolerance: sampling.tolerance,
+                discontinuity_factor: sampling.discontinuity_factor,
+            });
+        }
         Ok(Self {
             initial_intervals: sampling.initial_intervals,
             max_points: sampling.max_points,

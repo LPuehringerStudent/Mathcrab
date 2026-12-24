@@ -23,7 +23,7 @@ use mathcrab_core::{
 };
 use mathcrab_plot::{
     AxisOverrideExpressions, Color as PlotColor, PlotDrawOp, PlotLayoutOptions, PlotLimits,
-    PlotScene, Stroke as PlotStroke, SymbolKind as PlotSymbolKind, TextAnchor,
+    PlotScene, Stroke as PlotStroke, SymbolKind as PlotSymbolKind, SymbolShape, TextAnchor,
     evaluate_plot_with_env, layout_plot, resolve_axis_expressions,
 };
 
@@ -1676,76 +1676,7 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
                 size,
                 color,
             } => {
-                let r = size.max(0.5);
-                let color_hex = plot_color_hex(*color);
-                match symbol {
-                    PlotSymbolKind::Circle => {
-                        out.push_str("<circle");
-                        push_lengths([("cx", center.x), ("cy", center.y), ("r", r)], out);
-                        push_svg_fill(*color, out);
-                        out.push_str("/>\n");
-                    }
-                    PlotSymbolKind::Square => {
-                        let _ = writeln!(
-                            out,
-                            "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{color_hex}\"{}/>",
-                            center.x - r,
-                            center.y - r,
-                            r * 2.0,
-                            r * 2.0,
-                            svg_opacity_attr(*color)
-                        );
-                    }
-                    PlotSymbolKind::Diamond => {
-                        let _ = writeln!(
-                            out,
-                            "<polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{color_hex}\"{}/>",
-                            center.x,
-                            center.y - r,
-                            center.x + r,
-                            center.y,
-                            center.x,
-                            center.y + r,
-                            center.x - r,
-                            center.y,
-                            svg_opacity_attr(*color)
-                        );
-                    }
-                    PlotSymbolKind::Triangle => {
-                        let _ = writeln!(
-                            out,
-                            "<polygon points=\"{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}\" fill=\"{color_hex}\"{}/>",
-                            center.x,
-                            center.y - r,
-                            center.x + r,
-                            center.y + r,
-                            center.x - r,
-                            center.y + r,
-                            svg_opacity_attr(*color)
-                        );
-                    }
-                    PlotSymbolKind::Cross | PlotSymbolKind::Plus => {
-                        let lines = if *symbol == PlotSymbolKind::Cross {
-                            [
-                                (center.x - r, center.y - r, center.x + r, center.y + r),
-                                (center.x - r, center.y + r, center.x + r, center.y - r),
-                            ]
-                        } else {
-                            [
-                                (center.x - r, center.y, center.x + r, center.y),
-                                (center.x, center.y - r, center.x, center.y + r),
-                            ]
-                        };
-                        for (x1, y1, x2, y2) in lines {
-                            let _ = writeln!(
-                                out,
-                                "<line x1=\"{x1:.2}\" y1=\"{y1:.2}\" x2=\"{x2:.2}\" y2=\"{y2:.2}\" stroke=\"{color_hex}\" stroke-width=\"{:.2}\"{}/>",
-                                (r * 0.35).max(0.5),
-                                svg_opacity_attr(*color)
-                            );
-                        }
-                    }
-                }
+                push_svg_symbol(*symbol, *center, size.max(0.5), *color, out);
             }
             PlotDrawOp::Text {
                 position,
@@ -1781,6 +1712,57 @@ fn render_scene_svg(scene: &PlotScene, out: &mut String) {
         }
     }
     out.push_str("</svg>\n");
+}
+
+fn push_svg_symbol(
+    symbol: PlotSymbolKind,
+    center: mathcrab_plot::Point,
+    size: f64,
+    color: PlotColor,
+    out: &mut String,
+) {
+    let outline = PlotStroke::new(
+        color,
+        mathcrab_plot::symbol_line_width(size),
+        mathcrab_plot::LineStyle::Solid,
+    );
+    let paint = |filled: bool, out: &mut String| {
+        if filled {
+            push_svg_fill(color, out);
+        } else {
+            out.push_str(" fill=\"none\"");
+            push_svg_stroke(outline, out);
+        }
+        out.push_str("/>\n");
+    };
+    match mathcrab_plot::symbol_shape(symbol, center, size) {
+        None => {}
+        Some(SymbolShape::Circle {
+            center,
+            radius,
+            filled,
+        }) => {
+            out.push_str("<circle");
+            push_lengths([("cx", center.x), ("cy", center.y), ("r", radius)], out);
+            paint(filled, out);
+        }
+        Some(SymbolShape::Polygon { points, filled }) => {
+            out.push_str("<polygon points=\"");
+            push_points(&points, out);
+            out.push('"');
+            paint(filled, out);
+        }
+        Some(SymbolShape::Strokes(strokes)) => {
+            for [from, to] in strokes {
+                out.push_str("<line");
+                push_lengths(
+                    [("x1", from.x), ("y1", from.y), ("x2", to.x), ("y2", to.y)],
+                    out,
+                );
+                paint(false, out);
+            }
+        }
+    }
 }
 
 fn push_points(points: &[mathcrab_plot::Point], out: &mut String) {

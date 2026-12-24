@@ -57,6 +57,8 @@ pub struct ContextInfo {
     pub symbolic: Option<SymbolicState>,
     /// The block is an input control; whether its name is hidden.
     pub control: Option<bool>,
+    /// The block is a plot.
+    pub plot: bool,
     /// The math cursor is in a matrix.
     pub in_matrix: bool,
     /// The page grid is shown.
@@ -289,6 +291,16 @@ fn block_groups(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
             ),
         ]
     });
+    let plot = if info.plot {
+        vec![entry(
+            Icon::Titles,
+            "Titles…",
+            "",
+            RibbonAction::PlotOpenTitles,
+        )]
+    } else {
+        Vec::new()
+    };
     let mut block = Vec::new();
     if info.calculates {
         block.push(entry(
@@ -307,6 +319,7 @@ fn block_groups(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
     vec![
         edit,
         control.unwrap_or_default(),
+        plot,
         info.symbolic.map(symbolic_entries).unwrap_or_default(),
         block,
     ]
