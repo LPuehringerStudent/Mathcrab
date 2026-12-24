@@ -202,11 +202,18 @@ impl Matrix {
     }
 }
 
-/// Whether an array can hold `value`: a scalar, the missing value `NaN` or
-/// another array.
+fn ident(expr: &Expr) -> Option<&String> {
+    match expr {
+        Expr::Ident(name) => Some(name),
+        _ => None,
+    }
+}
+
+/// Whether an array can hold `value`: a scalar, the missing value `NaN`, a
+/// function or another array.
 pub(crate) fn is_array_element(value: &Value) -> bool {
     match value {
-        Value::Undefined => true,
+        Value::Undefined | Value::Function(_) => true,
         Value::Vector(items) => items.iter().all(is_array_element),
         Value::Matrix(matrix) => {
             matrix.data.len() == matrix.rows * matrix.cols
@@ -724,10 +731,17 @@ pub fn format_value(value: &Value, opts: &FormatOptions) -> String {
         Value::Range(range) => format_range(range, opts),
         Value::Function(function) => {
             let params = function.params.join(", ");
-            match &function.name {
-                Some(name) => format!("{name}({params})"),
-                None => format!("function({params})"),
-            }
+            // A built-in function as a value only calls itself.
+            let name = match (&function.name, &*function.body) {
+                (Some(name), _) => name,
+                (None, Expr::Call { name, args })
+                    if args.iter().map(ident).eq(function.params.iter().map(Some)) =>
+                {
+                    return name.clone();
+                }
+                _ => "function",
+            };
+            format!("{name}({params})")
         }
         Value::Error(err) => format!("error: {err}"),
         Value::Undefined => "NaN".to_string(),

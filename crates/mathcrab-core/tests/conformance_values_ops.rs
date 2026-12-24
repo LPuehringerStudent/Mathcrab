@@ -1687,16 +1687,17 @@ fn affine_temperature_point_and_interval_rules_and_to_unit() {
 
 #[test]
 fn matrix_and_vector_invariants_row_major_arithmetic_powers_and_indexing() {
-    // Reject ranges, functions and errors as elements and invalid shapes in Matrix::new and Value::vector.
+    // Reject ranges and errors as elements and invalid shapes in Matrix::new and Value::vector.
     let func_val = Value::Function(Arc::new(FunctionValue::new(
         None,
         vec![],
         Arc::new(Expr::Number(0.0)),
         Arc::new(HashMap::new()),
     )));
+    // Functions may be elements, as the distributions of `montecarlo`.
+    assert!(Value::vector(vec![func_val]).is_ok());
     let bad_elements = [
         Value::range(0.0, 1.0, 1.0, Dimension::DIMENSIONLESS, None).unwrap(),
-        func_val,
         Value::Error(Box::new(ValueError::DivisionByZero)),
         Value::Number(Number::Real(f64::INFINITY)),
         Value::Number(Number::Complex(Complex::new(1.0, f64::NAN))),

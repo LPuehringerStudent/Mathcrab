@@ -1083,7 +1083,12 @@ impl Environment {
                 Some(derivative) => {
                     derivative.map(|function| Operand::Owned(Value::Function(function)))
                 }
-                None => lookup_constant_or_unit(name).map(Operand::Owned),
+                None => match lookup_constant_or_unit(name) {
+                    Err(ValueError::UndefinedVariable(_)) if function_doc(name).is_some() => {
+                        Ok(Operand::Owned(builtin_as_value(name)))
+                    }
+                    found => found.map(Operand::Owned),
+                },
             },
         }
     }
@@ -2144,7 +2149,11 @@ impl Environment {
                 self.eval_create_space_builtin(args, ctx)
             }
             _ if is_equation_builtin(name) => self.eval_equation_builtin(name, args, ctx),
-            _ => match crate::stdlib::data_analysis::dispatch(original, name, args, self.origin)
+            _ => match self
+                .eval_experiment_builtin(original, name, args, ctx)
+                .or_else(|| {
+                    crate::stdlib::data_analysis::dispatch(original, name, args, self.origin)
+                })
                 .or_else(|| crate::stdlib::interpolation::dispatch(name, args, self.tol))
                 .or_else(|| {
                     crate::stdlib::dispatch(original, name, args, first_character, self.rng_state())
@@ -2164,6 +2173,38 @@ impl Environment {
         }
     }
 
+    /// Call a function that is the argument of another one.
+    fn call_argument(
+        &self,
+        function: &Value,
+        params: Vec<Value>,
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        match function {
+            Value::Function(function) => {
+                self.call_function("function argument", function, params, ctx)
+            }
+            other => Err(ValueError::TypeMismatch {
+                expected: "a function",
+                found: other.kind(),
+            }),
+        }
+    }
+
+    /// Design of experiments. Some of its functions call one of the worksheet.
+    #[inline(never)]
+    fn eval_experiment_builtin(
+        &self,
+        original: &str,
+        name: &str,
+        args: &[Value],
+        ctx: &EvalContext<'_>,
+    ) -> Option<Result<Value, ValueError>> {
+        let ctx = ctx.scalar();
+        let call = |function: &Value, params| self.call_argument(function, params, &ctx);
+        crate::stdlib::doe::dispatch(original, name, args, self.rng_state(), &call)
+    }
+
     #[inline(never)]
     fn eval_callable_builtin(
         &self,
@@ -2172,17 +2213,7 @@ impl Environment {
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
         let scalar_ctx = ctx.scalar();
-        let call = |function: &Value, params: Vec<Value>| -> Result<Value, ValueError> {
-            match function {
-                Value::Function(function) => {
-                    self.call_function("function argument", function, params, &scalar_ctx)
-                }
-                other => Err(ValueError::TypeMismatch {
-                    expected: "a function",
-                    found: other.kind(),
-                }),
-            }
-        };
+        let call = |function: &Value, params| self.call_argument(function, params, &scalar_ctx);
         match name {
             "genfit" | "genfit2" => crate::stdlib::fitting::genfit_builtin(args, &call),
             "linfit" => crate::stdlib::fitting::linfit_builtin(args, &call),
@@ -4489,6 +4520,17 @@ pub(crate) fn accepts_missing_values(name: &str) -> bool {
             | "isfunction"
             | "augment"
             | "stack"
+            | "quickscreen"
+            | "effects"
+            | "anova"
+            | "polyfit"
+            | "polyfitc"
+            | "polyfitstat"
+            | "multidfit"
+            | "montecarlo"
+            | "boxplot"
+            | "boxplotgraph"
+            | "doelabel"
             | "readfile"
             | "readexcel"
     )
@@ -4569,6 +4611,25 @@ fn lookup_labelled_builtin(base: &str, label: NameLabel) -> Result<Value, ValueE
         },
         _ => Err(ValueError::UndefinedVariable(base.to_string())),
     }
+}
+
+/// A built-in function to be the argument of another one or an element of an
+/// array. It takes the arguments that can't be left out.
+#[inline(never)]
+fn builtin_as_value(name: &str) -> Value {
+    let count = function_doc(name).map_or(1, |doc| doc.required_arguments().max(1));
+    let params: Vec<String> = (1..=count).map(|place| format!("x{place}")).collect();
+    let body = Expr::Call {
+        name: name.to_owned(),
+        args: params.iter().cloned().map(Expr::Ident).collect(),
+    };
+    // A name would make the call in the body one of this function itself.
+    Value::Function(Arc::new(FunctionValue::new(
+        None,
+        params,
+        Arc::new(body),
+        Arc::default(),
+    )))
 }
 
 fn lookup_constant_or_unit(name: &str) -> Result<Value, ValueError> {

@@ -253,10 +253,17 @@ fn a_long_text_is_checked_quickly_again() {
     let text = paragraph(&"The bending moment is calulated from the lenght. ".repeat(400));
     let check = || checker.unknown_words(Language::EnglishUs, &BTreeSet::new(), &text);
     assert_eq!(check().len(), 800);
-    let start = Instant::now();
-    check();
-    // A frame in a release build takes far less than this debug build.
-    assert!(start.elapsed().as_millis() < 100, "{:?}", start.elapsed());
+    // A frame in a release build takes far less than this debug build. The best
+    // of a few runs counts, as other programs may keep the machine busy.
+    let best = (0..5)
+        .map(|_| {
+            let start = Instant::now();
+            check();
+            start.elapsed()
+        })
+        .min()
+        .unwrap();
+    assert!(best.as_millis() < 100, "{best:?}");
 }
 
 #[test]

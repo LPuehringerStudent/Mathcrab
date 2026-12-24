@@ -1901,6 +1901,10 @@ pub fn formatted_result_layout(
     if trimmed.is_empty() {
         return text_box("", style.font_size, TextStyle::NORMAL, shaper);
     }
+    // Text stays as it is, even if there are units or operators in it.
+    if trimmed.starts_with('"') {
+        return text_box(trimmed, style.font_size, TextStyle::NORMAL, shaper);
+    }
     // Parenthesized numeric core followed by a unit: `(2.207 · 10³) J`.
     if let Some(close) = matching_outer_paren(trimmed) {
         let inner_text = &trimmed[1..close];
@@ -2846,6 +2850,22 @@ mod tests {
         };
         assert!(layout(&ResultFormat::default()).contains("[2×1]"));
         assert!(!layout(&ResultFormat::for_new_worksheets()).contains("[2×1]"));
+    }
+
+    #[test]
+    fn text_in_a_result_is_not_a_formula() {
+        for text in ["\"(-) Avg\"", "\"Level of A\"", "\"2 m - 3\""] {
+            let layout = formatted_result_layout(
+                text,
+                &LayoutStyle::default(),
+                &mathcrab_render::DeterministicShaper::default(),
+            );
+            let LayoutBox::Text(found) = layout else {
+                panic!("{text}: {layout:?}");
+            };
+            assert_eq!(found.text, text);
+            assert_eq!(found.style, TextStyle::NORMAL);
+        }
     }
 
     #[test]
