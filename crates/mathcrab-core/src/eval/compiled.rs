@@ -1446,7 +1446,8 @@ fn run_charged(
     depth: usize,
 ) -> Option<Exit> {
     let mut remaining = budget.map_or(usize::MAX, |budget| budget.remaining.get());
-    let exit = machine.run_once(code, &mut remaining, depth)?;
+    let stop = budget.and_then(ProgramBudget::stop_flag);
+    let exit = machine.run_once(code, &mut remaining, stop, depth)?;
     if let Some(budget) = budget {
         budget.remaining.set(remaining);
     }
@@ -2032,9 +2033,14 @@ impl<'k> CompiledLoop<'k> {
             };
         }
         let mut remaining = budget.map_or(usize::MAX, |budget| budget.remaining.get());
-        let exit = self
-            .machine
-            .run_items(&self.code, &mut remaining, self.variable, first, next);
+        let exit = self.machine.run_items(
+            &self.code,
+            &mut remaining,
+            budget.and_then(ProgramBudget::stop_flag),
+            self.variable,
+            first,
+            next,
+        );
         if let Some(budget) = budget {
             budget.remaining.set(remaining);
         }

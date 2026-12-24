@@ -1393,7 +1393,7 @@ fn outcome_from_evaluation_with_format(
                 );
                 (outcome.map(EvalOutcome::into_stale), grid)
             }
-            None => (Some(EvalOutcome::Pending), None),
+            None => (shows_result.then_some(EvalOutcome::Pending), None),
         },
         RegionState::Stale => {
             let Some(result) = &evaluation.result else {

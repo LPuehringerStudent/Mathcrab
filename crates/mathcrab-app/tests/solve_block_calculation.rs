@@ -164,6 +164,54 @@ fn long_calculations_go_on_in_the_background() {
 }
 
 #[test]
+fn quick_results_do_not_wait_for_slow_ones() {
+    let mut engine = IncrementalEngine::new();
+    engine.set_patience(Some(Duration::ZERO));
+    let specs = [math(1, "a := 2"), math(2, "a + 1"), long_spec(3)];
+    engine.sync(&specs);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while engine.state(2) != Some(RegionState::Ok) {
+        assert!(Instant::now() < deadline);
+        engine.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(shown(&engine, 2).contains("value:3"));
+    assert!(engine.is_running());
+    assert_eq!(engine.state(3), Some(RegionState::Pending));
+}
+
+#[test]
+fn a_stopped_calculation_waits_until_it_is_wanted() {
+    let mut engine = IncrementalEngine::new();
+    engine.set_patience(Some(Duration::from_millis(20)));
+    let mut slow = long_spec(2);
+    slow.statement = Some(parse_statement(&format!("s := {LONG}")).unwrap());
+    let mut specs = vec![math(1, "a := 2"), slow, math(3, "a + 1")];
+    engine.sync(&specs);
+    assert!(engine.is_running());
+    engine.stop();
+    // Neither drawing the page nor work elsewhere starts it again.
+    engine.prepare_snapshot(&specs);
+    assert!(!engine.has_pending());
+    assert!(engine.needs_calculation());
+    specs.push(math(4, "a + 2"));
+    engine.sync(&specs);
+    engine.finish();
+    assert!(shown(&engine, 4).contains("value:4"));
+    assert_eq!(engine.state(2), Some(RegionState::Pending));
+    // Using its result does, and so does asking for a calculation.
+    specs.push(math(5, "s + 1"));
+    engine.sync(&specs);
+    assert!(engine.is_running());
+    engine.stop();
+    engine.sync(&specs);
+    assert!(!engine.is_running());
+    engine.resume();
+    engine.sync(&specs);
+    assert!(engine.is_running());
+}
+
+#[test]
 fn waiting_for_a_background_calculation_gives_its_results() {
     let mut engine = IncrementalEngine::new();
     engine.set_patience(Some(Duration::ZERO));

@@ -16,8 +16,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
 
 use mathcrab_core::{EvalError, FormatOptions, Statement, Value};
 use mathcrab_document::{CalculationSettings, SolveBlock, TableData};
@@ -330,7 +330,7 @@ pub struct EvalJob {
 impl EvalJob {
     /// Execute the job synchronously and return its publishable completion.
     pub fn run(mut self) -> EvalCompletion {
-        let evaluated = self.work.evaluate_until(Some(&self.stop));
+        let evaluated = self.work.evaluate_until(Some(&self.stop), &mut |_| {});
         let mut evaluations = BTreeMap::new();
         for id in self.work.evaluation_order_for(evaluated.iter().copied()) {
             if let Some(evaluation) = self.work.evaluation(id) {
@@ -386,6 +386,9 @@ pub struct IncrementalEngine {
     graph: Arc<DependencyIndex>,
     pending_dirty: BTreeSet<RegionId>,
     outdated: BTreeSet<RegionId>,
+    /// Regions whose calculation was stopped. They wait until they change or
+    /// a calculation is asked for.
+    stopped: BTreeSet<RegionId>,
     generation: u64,
     eval_counts: BTreeMap<RegionId, u64>,
     last_report: SyncReport,
@@ -417,7 +420,21 @@ struct Running {
     /// [`IncrementalEngine::work_revision`] it was started for.
     revision: u64,
     stop: Arc<AtomicBool>,
-    done: Receiver<EvalCompletion>,
+    results: Receiver<Message>,
+}
+
+/// What the calculation in the background reports.
+enum Message {
+    Finished(Box<Finished>),
+    /// All regions are calculated.
+    Done,
+}
+
+/// New result of one region.
+struct Finished {
+    id: RegionId,
+    result: Option<Result<Value, EvalError>>,
+    solution: Option<Arc<SolveBlockEvaluation>>,
 }
 
 impl Drop for Running {
@@ -448,42 +465,77 @@ impl IncrementalEngine {
         self.running.0.is_some()
     }
 
-    /// Take over the results of a finished background calculation. Returns
-    /// `true` when there are new ones.
+    /// Take over the results that the background calculation has so far.
+    /// Returns `true` when there are new ones.
     pub fn poll(&mut self) -> bool {
-        let Some(running) = &self.running.0 else {
-            return false;
-        };
-        match running.done.try_recv() {
-            Ok(mut completion) => {
-                let current = running.revision == self.work_revision;
-                self.running.0 = None;
-                // Only the page was built again in the meantime.
-                completion.generation = self.generation;
-                current && self.apply_completion(completion)
-            }
-            Err(TryRecvError::Empty) => false,
-            Err(TryRecvError::Disconnected) => {
-                // The thread ended without results; do not try again.
-                self.cancel_pending();
-                true
-            }
-        }
+        !self.collect(Some(Duration::ZERO)).is_empty()
     }
 
     /// Wait for the calculation in the background. Returns `true` when there
     /// are new results.
     pub fn finish(&mut self) -> bool {
+        !self.collect(None).is_empty()
+    }
+
+    /// Take over results of the background calculation for as long as
+    /// `patience` allows, or all of them. Returns the changed regions.
+    fn collect(&mut self, patience: Option<Duration>) -> Vec<RegionId> {
         let Some(running) = self.running.0.take() else {
-            return false;
+            return Vec::new();
         };
-        match running.done.recv() {
-            Ok(mut completion) => {
-                completion.generation = self.generation;
-                running.revision == self.work_revision && self.apply_completion(completion)
-            }
-            Err(_) => false,
+        if running.revision != self.work_revision {
+            return Vec::new();
         }
+        let deadline = patience.map(|patience| Instant::now() + patience);
+        let mut changed = Vec::new();
+        loop {
+            let message = match deadline {
+                Some(deadline) => running
+                    .results
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                None => running
+                    .results
+                    .recv()
+                    .map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match message {
+                Ok(Message::Finished(finished)) => {
+                    let Finished {
+                        id,
+                        result,
+                        solution,
+                    } = *finished;
+                    if let Some(entry) = self.entry_mut(&id) {
+                        entry.result = result;
+                        entry.solution = solution;
+                        self.pending_dirty.remove(&id);
+                        self.outdated.remove(&id);
+                        changed.push(id);
+                    }
+                }
+                Ok(Message::Done) => {
+                    self.pending_dirty.clear();
+                    self.outdated.clear();
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.running.0 = Some(running);
+                    break;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    // The thread broke down; do not try the rest again.
+                    changed.extend(self.pending_dirty.iter().copied());
+                    self.stop();
+                    break;
+                }
+            }
+        }
+        if !changed.is_empty() {
+            self.refresh_stale_states();
+            self.last_report.stale = self.stale_ids();
+            self.last_report.evaluated = self.evaluation_order_for(changed.iter().copied());
+        }
+        changed
     }
 
     /// Calculate what is pending in the background and wait for it as long as
@@ -498,35 +550,32 @@ impl IncrementalEngine {
             return Vec::new();
         }
         self.running.0 = None;
-        let Some(job) = self.take_job() else {
+        let Some(mut job) = self.take_job() else {
             return self.evaluate_pending();
         };
-        let (sender, done) = channel();
+        let (sender, results) = channel();
         let running = Running {
             revision: self.work_revision,
             stop: Arc::clone(&job.stop),
-            done,
+            results,
         };
         // Deep function calls need more than the default stack.
         let worker = std::thread::Builder::new()
             .name("calculation".to_string())
             .stack_size(WORKER_STACK)
             .spawn(move || {
-                let _ = sender.send(job.run());
+                // Nobody listens any more once the calculation is replaced.
+                job.work.evaluate_until(Some(&job.stop), &mut |finished| {
+                    let _ = sender.send(Message::Finished(Box::new(finished)));
+                });
+                let _ = sender.send(Message::Done);
             });
         if worker.is_err() {
             return self.evaluate_pending();
         }
-        match running.done.recv_timeout(patience) {
-            Ok(completion) => {
-                self.apply_completion(completion);
-                self.last_report.evaluated.clone()
-            }
-            Err(_) => {
-                self.running.0 = Some(running);
-                Vec::new()
-            }
-        }
+        self.running.0 = Some(running);
+        let changed = self.collect(Some(patience));
+        self.evaluation_order_for(changed)
     }
 
     /// Worksheet calculation settings currently applied by the evaluator.
@@ -788,6 +837,7 @@ impl IncrementalEngine {
             if let Some(entry) = self.entries.get(id)
                 && entry.spec.has_content()
                 && entry.result.is_none()
+                && !self.stopped.contains(id)
             {
                 dirty_roots.insert(*id);
             }
@@ -842,7 +892,25 @@ impl IncrementalEngine {
             }
             graph
         };
-        let affected = propagation_graph.transitive_dependents(dirty_roots.iter().copied(), true);
+        // What was stopped goes on when a changed region needs it.
+        let mut stopped = std::mem::take(&mut self.stopped);
+        stopped.retain(|id| new_ids.contains(id));
+        let affected = loop {
+            let affected =
+                propagation_graph.transitive_dependents(dirty_roots.iter().copied(), true);
+            stopped.retain(|id| !affected.contains(id));
+            let needed: Vec<RegionId> = affected
+                .iter()
+                .filter_map(|id| new_graph.resolved_bindings.get(id))
+                .flat_map(|resolved| resolved.values().copied())
+                .filter(|id| stopped.contains(id))
+                .collect();
+            if needed.is_empty() {
+                break affected;
+            }
+            dirty_roots.extend(needed);
+        };
+        self.stopped = stopped;
         let mut pending_dirty = BTreeSet::new();
         for id in &affected {
             let Some(entry) = self.entries.get(id) else {
@@ -918,10 +986,16 @@ impl IncrementalEngine {
     ///
     /// Returns evaluated region ids in deterministic evaluation order.
     pub fn evaluate_pending(&mut self) -> Vec<RegionId> {
-        self.evaluate_until(None)
+        self.evaluate_until(None, &mut |_| {})
     }
 
-    fn evaluate_until(&mut self, stop: Option<&Arc<AtomicBool>>) -> Vec<RegionId> {
+    /// Evaluate what is pending until `stop` is set, passing on each result as
+    /// soon as it is there.
+    fn evaluate_until(
+        &mut self,
+        stop: Option<&Arc<AtomicBool>>,
+        publish: &mut dyn FnMut(Finished),
+    ) -> Vec<RegionId> {
         if self.pending_dirty.is_empty() {
             self.refresh_stale_states();
             return Vec::new();
@@ -962,6 +1036,7 @@ impl IncrementalEngine {
                     let count = self.eval_counts.entry(id).or_insert(0);
                     *count = count.saturating_add(1);
                     evaluated.push(id);
+                    self.publish(id, publish);
                 }
                 if let Some(solution) = self.entries.get(&id).and_then(|e| e.solution.as_ref()) {
                     solve_block_ui::bind_solution(&mut env, solution);
@@ -993,6 +1068,7 @@ impl IncrementalEngine {
                     let count = self.eval_counts.entry(id).or_insert(0);
                     *count = count.saturating_add(1);
                     evaluated.push(id);
+                    self.publish(id, publish);
                 } else if let Some(entry) = self.entry_mut(&id) {
                     entry.result = Some(Ok(Value::Undefined));
                 }
@@ -1015,6 +1091,7 @@ impl IncrementalEngine {
                 let count = self.eval_counts.entry(id).or_insert(0);
                 *count = count.saturating_add(1);
                 evaluated.push(id);
+                self.publish(id, publish);
             } else if let Some(Ok(value)) = &entry.result
                 && let Some(name) = statement.defined_name()
             {
@@ -1025,6 +1102,16 @@ impl IncrementalEngine {
         self.outdated.clear();
         self.refresh_stale_states();
         evaluated
+    }
+
+    fn publish(&self, id: RegionId, publish: &mut dyn FnMut(Finished)) {
+        if let Some(entry) = self.entries.get(&id) {
+            publish(Finished {
+                id,
+                result: entry.result.clone(),
+                solution: entry.solution.clone(),
+            });
+        }
     }
 
     /// Prepare a background/queued job for pending dirty regions.
@@ -1089,6 +1176,25 @@ impl IncrementalEngine {
         self.refresh_stale_states();
     }
 
+    /// End the calculation and leave what it has not reached as it is until it
+    /// changes, something that needs it changes, or [`Self::resume`].
+    pub fn stop(&mut self) {
+        let waiting = std::mem::take(&mut self.pending_dirty);
+        self.stopped.extend(waiting);
+        self.cancel_pending();
+    }
+
+    /// Calculate again what was stopped, with the next snapshot.
+    pub fn resume(&mut self) {
+        let stopped = std::mem::take(&mut self.stopped);
+        self.pending_dirty.extend(stopped);
+    }
+
+    /// Whether the result of a region is not up to date.
+    fn is_waiting(&self, id: &RegionId) -> bool {
+        self.outdated.contains(id) || self.stopped.contains(id)
+    }
+
     /// Clear all cached state and invalidate older job generations.
     pub fn reset(&mut self) {
         self.entries.clear();
@@ -1096,6 +1202,7 @@ impl IncrementalEngine {
         self.graph = Arc::default();
         self.pending_dirty.clear();
         self.outdated.clear();
+        self.stopped.clear();
         self.eval_counts.clear();
         self.last_report = SyncReport::default();
         self.display = DisplayCache::default();
@@ -1185,7 +1292,7 @@ impl IncrementalEngine {
 
     /// Whether a manual calculation would bring results up to date.
     pub fn needs_calculation(&self) -> bool {
-        !self.pending_dirty.is_empty() || !self.outdated.is_empty()
+        !self.pending_dirty.is_empty() || !self.outdated.is_empty() || !self.stopped.is_empty()
     }
 
     /// True when dirty regions are waiting for evaluation.
@@ -1272,7 +1379,7 @@ impl IncrementalEngine {
             .iter()
             .filter_map(|id| {
                 let entry = self.entries.get(id)?;
-                (entry.spec.parse_invalid || entry.stale_dependency || self.outdated.contains(id))
+                (entry.spec.parse_invalid || entry.stale_dependency || self.is_waiting(id))
                     .then_some(*id)
             })
             .collect()
@@ -1302,7 +1409,10 @@ impl IncrementalEngine {
             } else {
                 RegionState::Pending
             };
-            let state = if self.pending_dirty.contains(id) || self.outdated.contains(id) {
+            let state = if self.pending_dirty.contains(id)
+                || self.outdated.contains(id)
+                || self.stopped.contains(id)
+            {
                 waiting
             } else if entry.spec.is_text {
                 RegionState::Empty

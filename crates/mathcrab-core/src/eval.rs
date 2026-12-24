@@ -218,6 +218,11 @@ struct ProgramBudget {
 }
 
 impl ProgramBudget {
+    /// Set when the calculation is to end early.
+    fn stop_flag(&self) -> Option<&AtomicBool> {
+        self.stop.as_deref()
+    }
+
     fn consume(&self) -> Result<(), ValueError> {
         let remaining = self.remaining.get();
         if remaining == 0 {

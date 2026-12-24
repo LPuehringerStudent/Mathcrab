@@ -3777,6 +3777,7 @@ impl MathcrabApp {
         self.last_sheet_active = self.editor.active_region();
         self.structure_revision = self.structure_revision.wrapping_add(1);
         self.last_structure_revision = self.structure_revision;
+        self.evaluator.resume();
         self.rebuild_sheet(true);
         self.status_notice = None;
     }
@@ -4731,7 +4732,7 @@ impl MathcrabApp {
 
     /// Stop/cancel all pending calculations without discarding cached results.
     pub fn stop_all_calculations(&mut self) {
-        self.evaluator.cancel_pending();
+        self.evaluator.stop();
         self.structure_revision = self.structure_revision.wrapping_add(1);
         self.last_structure_revision = self.structure_revision;
         self.rebuild_sheet(false);
