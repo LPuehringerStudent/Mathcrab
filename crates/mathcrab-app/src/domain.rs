@@ -22,14 +22,13 @@ use mathcrab_render::{
     layout_statement_with_options, layout_symbolic_eval, layout_with_options, to_text,
 };
 
-use crate::calculation::{UnitSystemSetting, environment_for_settings};
+use crate::calculation::UnitSystemSetting;
 use crate::controls::{control_definition, io_policy_for_base_dir};
 use crate::dependency::RegionId;
 use crate::display_cache::{DisplayCache, MathInputs};
 use crate::document_regions::{
     DocumentLayout, DocumentRegionDisplay, build_document_region_displays_with_statuses,
     compute_layout, disabled_region_ids, solve_block_child_ids, solve_block_role_of,
-    table_column_statements,
 };
 use crate::export::MathFontShaper;
 use crate::formatting::{
@@ -48,7 +47,7 @@ use crate::recalc::{
 };
 use crate::render_bridge::{Point, Rect, text_width_estimate};
 use crate::session::{EditorSession, ParseDiagnostic, ParseState};
-use crate::solve_block_ui::{self, SolveBlockEvaluation};
+use crate::solve_block_ui::SolveBlockEvaluation;
 use crate::struct_editor::{SlotMap, StructEditor};
 use crate::symbolic_bridge::{SymbolicPass, SymbolicSeeds};
 
@@ -1699,6 +1698,15 @@ pub fn region_specs_with_base(
                     specs.push(RegionSpec::math(synthetic_id, source, statement));
                 }
             }
+            RegionKind::SolveBlock(block) => {
+                let (live, incomplete) = solve_block_with_live_children(block, editor);
+                // An empty or half-written block has no result yet and must
+                // not show an error.
+                if !incomplete && solve_block_has_solver(&live) {
+                    used_ids.insert(region.id);
+                    specs.push(RegionSpec::solve_block(region.id, live));
+                }
+            }
             _ => {}
         }
     }
@@ -1824,86 +1832,33 @@ fn plot_content_size(worksheet: &Worksheet, region_id: u64, plot: &PlotRegion) -
     (content_width, content_height)
 }
 
-/// Evaluate solve blocks encountered in reading order using the core solver.
-///
-/// Solutions bind into later definitions, so everything up to the last block is
-/// executed again; worksheets without solve blocks skip this entirely.
-fn evaluate_solve_blocks(
+/// Outcomes of the solve blocks as the engine calculated them, with the results
+/// in the current number format.
+fn solve_block_results(
+    evaluations: &BTreeMap<RegionId, RegionEvaluation>,
     worksheet: &Worksheet,
-    editor: Option<&EditorSession>,
     opts: &FormatOptions,
-    base_dir: Option<&Path>,
 ) -> BTreeMap<u64, Result<SolveBlockEvaluation, String>> {
-    let mut results = BTreeMap::new();
     let order = worksheet.evaluation_order();
-    let Some(last) = order
+    let blocks = order
         .iter()
-        .rposition(|region| matches!(region.kind, RegionKind::SolveBlock(_)))
-    else {
-        return results;
-    };
-    let disabled = disabled_region_ids(worksheet);
-    let solve_children = solve_block_child_ids(worksheet);
-    let mut env = environment_for_settings(&worksheet.calculation);
-    env.set_io_policy(io_policy_for_base_dir(base_dir));
-    let mut symbolic = binding_pass(&order, editor);
-    for region in order.into_iter().take(last + 1) {
-        if disabled.contains(&region.id) || solve_children.contains(&region.id) {
-            continue;
-        }
-        match &region.kind {
-            RegionKind::Math(_) => {
-                if let Some(statement) = effective_statement(region, editor) {
-                    let _ = env.exec(&symbolic.resolve(&statement));
+        .filter(|region| matches!(region.kind, RegionKind::SolveBlock(_)));
+    blocks
+        .filter_map(|region| {
+            let evaluation = evaluations.get(&region.id)?;
+            let result = match (&evaluation.solution, evaluation.result.as_ref()?) {
+                (Some(solution), Ok(_)) => {
+                    let mut solution = SolveBlockEvaluation::clone(solution);
+                    solution.result_text = solution.shown.text(opts);
+                    Ok(solution)
                 }
-            }
-            RegionKind::Table(table) => {
-                for statement in table_column_statements(table) {
-                    let _ = env.exec(&statement);
-                }
-            }
-            RegionKind::Control(control) => {
-                if let Ok((_, statement)) = control_definition(control) {
-                    let _ = env.exec(&statement);
-                }
-            }
-            RegionKind::Include(include) => {
-                let resolution = include_sheets::resolve_include(
-                    base_dir,
-                    &include.path,
-                    disabled.contains(&region.id),
-                );
-                for (_, statement) in resolution.definitions {
-                    let _ = env.exec(&statement);
-                }
-            }
-            RegionKind::RichText(document) => {
-                for statement in embedded_statements(region.id, document, editor) {
-                    let _ = env.exec(&symbolic.resolve(statement));
-                }
-            }
-            RegionKind::SolveBlock(block) => {
-                let (live, incomplete) = solve_block_with_live_children(block, editor);
-                if incomplete || !solve_block_has_solver(&live) {
-                    // A clean/empty, placeholder-bearing, or partially authored
-                    // solve block has no result yet and must not render a
-                    // scary error or stale result.
-                    continue;
-                }
-                match solve_block_ui::evaluate_solve_block(&live, &env, opts) {
-                    Ok(evaluation) => {
-                        solve_block_ui::bind_solution(&mut env, &evaluation);
-                        results.insert(region.id, Ok(evaluation));
-                    }
-                    Err(error) => {
-                        results.insert(region.id, Err(error));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    results
+                (_, Err(EvalError::InvalidArgument(error))) => Err(error.clone()),
+                (_, Err(error)) => Err(error.to_string()),
+                (None, Ok(_)) => return None,
+            };
+            Some((region.id, result))
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2418,7 +2373,7 @@ fn build_worksheet_displays_cached(
         }
     }
     let layout = compute_layout(worksheet, &measured, margins);
-    let solve_results = evaluate_solve_blocks(worksheet, editor, opts, base_dir);
+    let solve_results = solve_block_results(evaluations, worksheet, opts);
     // Render each solve block's solver result inline beside its solver child
     // region (`Find(x) = 3`), matching the ordinary evaluated-region look.
     for display in &mut base_displays {
@@ -2431,6 +2386,7 @@ fn build_worksheet_displays_cached(
         let Some(result) = solve_results.get(&block_id) else {
             continue;
         };
+        let calculated = evaluations.get(&block_id).map(|block| block.state);
         if let RegionDisplayKind::Math {
             outcome,
             eval_state,
@@ -2439,8 +2395,9 @@ fn build_worksheet_displays_cached(
         {
             match result {
                 Ok(evaluation) => {
-                    *outcome = Some(EvalOutcome::Value(evaluation.result_text.clone()));
-                    *eval_state = RegionState::Ok;
+                    *outcome = (!evaluation.result_text.is_empty())
+                        .then(|| EvalOutcome::Value(evaluation.result_text.clone()));
+                    *eval_state = calculated.unwrap_or(RegionState::Ok);
                 }
                 Err(error) => {
                     *outcome = Some(EvalOutcome::Error(format!("error: {error}")));

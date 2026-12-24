@@ -297,6 +297,16 @@ fn collect_references(expr: &Expr, truncated: &mut bool) -> Vec<SymbolRef> {
     references
 }
 
+/// Every name that occurs in `expressions`.
+pub(crate) fn expression_names(expressions: &[Expr]) -> BTreeSet<String> {
+    let mut truncated = false;
+    expressions
+        .iter()
+        .flat_map(|expr| collect_references(expr, &mut truncated))
+        .map(|reference| reference.name)
+        .collect()
+}
+
 /// Merge symbol summaries from multiple statements attached to one region.
 fn merge_statement_symbols(region: RegionId, statements: &[Statement]) -> StatementSymbols {
     let mut merged = StatementSymbols::default();
@@ -422,6 +432,17 @@ pub fn is_builtin_function(name: &str) -> bool {
             | "stiffb"
             | "sbval"
             | "odesolve"
+            | "pdesolve"
+            | "bulstoer"
+            | "bdf"
+            | "adamsbdf"
+            | "stiffr"
+            | "statespace"
+            | "bvalfit"
+            | "jacob"
+            | "multigrid"
+            | "relax"
+            | "numol"
     )
 }
 

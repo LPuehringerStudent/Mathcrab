@@ -688,6 +688,12 @@ struct HyperlinkDialogState {
 /// Label of the undo step that joins the steps of one wheel zoom.
 const ZOOM_3D_PLOT: &str = "zoom 3D plot";
 
+/// A calculation this fast shows its results at once, without a frame in
+/// which they are missing.
+const CALCULATION_PATIENCE: std::time::Duration = std::time::Duration::from_millis(40);
+/// Time between two looks at a calculation in the background.
+const CALCULATION_POLL: std::time::Duration = std::time::Duration::from_millis(30);
+
 const MATH_FONT_REGULAR_FAMILY: &str = "mathcrab-math-regular";
 const MATH_FONT_ITALIC_FAMILY: &str = "mathcrab-math-italic";
 const MATH_FONT_BOLD_FAMILY: &str = "mathcrab-math-bold";
@@ -1170,6 +1176,9 @@ pub struct MathcrabApp {
     select_all_requested: bool,
     display_units: HashMap<u64, String>,
     evaluator: IncrementalEngine,
+    /// How long the window waits for a calculation before it goes on in the
+    /// background; `None` always waits.
+    patience: Option<std::time::Duration>,
     last_sheet_revision: u64,
     last_sheet_active: Option<u64>,
     last_structure_revision: u64,
@@ -1249,7 +1258,12 @@ pub struct MathcrabApp {
 impl MathcrabApp {
     /// Construct the application using default OS preferences and recovery paths.
     pub fn new(options: StartupOptions) -> Self {
-        Self::with_paths(options, default_preferences_path(), default_autosave_dir())
+        Self::build(
+            options,
+            default_preferences_path(),
+            default_autosave_dir(),
+            Some(CALCULATION_PATIENCE),
+        )
     }
 
     /// Whether the About dialog is open.
@@ -1272,6 +1286,15 @@ impl MathcrabApp {
         options: StartupOptions,
         prefs_path: Option<PathBuf>,
         autosave_dir: Option<PathBuf>,
+    ) -> Self {
+        Self::build(options, prefs_path, autosave_dir, None)
+    }
+
+    fn build(
+        options: StartupOptions,
+        prefs_path: Option<PathBuf>,
+        autosave_dir: Option<PathBuf>,
+        patience: Option<std::time::Duration>,
     ) -> Self {
         let mut preferences = prefs_path
             .as_deref()
@@ -1303,6 +1326,7 @@ impl MathcrabApp {
             select_all_requested: false,
             display_units: HashMap::new(),
             evaluator,
+            patience,
             last_sheet_revision: 0,
             last_sheet_active: None,
             last_structure_revision: 0,
@@ -2233,6 +2257,7 @@ impl MathcrabApp {
             .set_precision(self.document.worksheet.settings.precision as usize);
         self.editor.reset_for_worksheet(&self.document.worksheet);
         self.evaluator.reset();
+        self.evaluator.set_patience(self.patience);
         self.evaluator
             .set_calculation_settings(self.document.worksheet.calculation);
         let base_dir = controls::worksheet_base_dir(self.document.path.as_deref());
@@ -2581,6 +2606,7 @@ impl MathcrabApp {
     /// previous file untouched and report an error in the status bar instead
     /// of panicking; success records a status notice with the page count.
     pub fn export_pdf_to_path(&mut self, path: impl AsRef<Path>, selection: PageSelection) -> bool {
+        self.finish_calculation();
         let path = path.as_ref();
         self.sync_sheet_if_needed();
         let context = self.pdf_export_context();
@@ -2641,6 +2667,7 @@ impl MathcrabApp {
 
     /// Export the live worksheet to a self-contained HTML document at `path`.
     pub fn export_html_to_path(&mut self, path: impl AsRef<Path>) -> bool {
+        self.finish_calculation();
         let path = path.as_ref();
         self.flush_editor_journal();
         let materialized = materialize_worksheet_for_save(&self.document.worksheet, &self.editor);
@@ -2665,6 +2692,7 @@ impl MathcrabApp {
 
     /// Export the live worksheet to an RTF document at `path`.
     pub fn export_rtf_to_path(&mut self, path: impl AsRef<Path>) -> bool {
+        self.finish_calculation();
         let path = path.as_ref();
         self.flush_editor_journal();
         let materialized = materialize_worksheet_for_save(&self.document.worksheet, &self.editor);
@@ -2833,6 +2861,7 @@ impl MathcrabApp {
     /// in the status notice. Failures are surfaced in the status bar; the
     /// temporary file is left in place for manual opening.
     pub fn print_or_open_pdf(&mut self, selection: PageSelection) -> bool {
+        self.finish_calculation();
         let path = self.temp_pdf_path();
         self.sync_sheet_if_needed();
         let context = self.pdf_export_context();
@@ -3163,7 +3192,32 @@ impl MathcrabApp {
             .collect()
     }
 
+    /// Show the results of a calculation that went on in the background.
+    fn follow_calculation(&mut self, ctx: &egui::Context) {
+        if self.evaluator.poll() {
+            self.rebuild_sheet(false);
+        } else if !self.evaluator.is_running()
+            && self.evaluator.has_pending()
+            && self.document.worksheet.calculation.auto_recalculate
+        {
+            // The worksheet was put aside while it was being calculated.
+            self.rebuild_sheet(true);
+        }
+        if self.evaluator.is_running() {
+            ctx.request_repaint_after(CALCULATION_POLL);
+        }
+    }
+
+    /// Wait for the calculation in the background, for example to export its
+    /// results.
+    fn finish_calculation(&mut self) {
+        if self.evaluator.finish() {
+            self.rebuild_sheet(false);
+        }
+    }
+
     fn rebuild_sheet(&mut self, evaluate: bool) {
+        self.evaluator.set_patience(self.patience);
         let opts = self.effective_format_options();
         let margins = self.effective_margins();
         let base_dir = controls::worksheet_base_dir(self.document.path.as_deref());
@@ -6673,6 +6727,7 @@ impl MathcrabApp {
                 });
             });
         }
+        self.follow_calculation(&ctx);
         self.process_global_events(&ctx);
         self.process_editor_events(&ctx);
         self.sync_sheet_if_needed();

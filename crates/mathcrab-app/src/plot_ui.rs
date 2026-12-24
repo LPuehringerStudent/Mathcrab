@@ -655,6 +655,14 @@ pub fn walk_plot_scopes(
                     let _ = env.exec(&statement);
                 }
             }
+            RegionKind::SolveBlock(_) => {
+                if let Some(solution) = evaluations
+                    .get(&region.id)
+                    .and_then(|evaluation| evaluation.solution.as_ref())
+                {
+                    crate::solve_block_ui::bind_solution(&mut env, solution);
+                }
+            }
             RegionKind::Plot(plot) => at_plot(region.id, plot, &env),
             _ => {}
         }

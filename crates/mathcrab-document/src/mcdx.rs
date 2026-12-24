@@ -2443,7 +2443,7 @@ fn parse_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         "for" | "while" | "tryCatch" | "return" | "break" | "continue" | "localDefine" => {
             parse_single_program_step_expr(node, depth)
         }
-        "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "polyroots" => {
+        "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "Pdesolve" | "polyroots" => {
             parse_solver_expr(node, depth)
         }
         other => unsupported_element_err(other),
@@ -2846,7 +2846,9 @@ fn parse_solver_call(
 fn normalize_solver_name(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
-        "find" | "minimize" | "maximize" | "minerr" | "odesolve" | "polyroots" => lower,
+        "find" | "minimize" | "maximize" | "minerr" | "odesolve" | "pdesolve" | "polyroots" => {
+            lower
+        }
         _ => name.to_string(),
     }
 }
@@ -2855,7 +2857,7 @@ fn normalize_call_name(name: &str) -> String {
     let trimmed = name.trim();
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
-        "odesolve" | "polyroots" => lower,
+        "odesolve" | "pdesolve" | "polyroots" => lower,
         _ => trimmed.to_string(),
     }
 }
@@ -2904,7 +2906,7 @@ fn parse_apply(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         "id" => parse_id_apply(operator_node, &operands, depth),
         "functionDerivative" => parse_function_derivative_apply(operator_node, operator),
         "apply" => parse_nested_apply(operator_node, operator, &operands, depth),
-        "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "polyroots" => {
+        "Find" | "Minimize" | "Maximize" | "Minerr" | "Odesolve" | "Pdesolve" | "polyroots" => {
             parse_solver_call(operator_node, &operands, depth)
         }
         other => unsupported_element_err(other),
@@ -6576,7 +6578,7 @@ fn parse_solveblock_content<R: Read + Seek>(
                     RegionKind::Math(Statement::Evaluate(Expr::Call { name, .. }))
                         if matches!(
                             name.to_ascii_lowercase().as_str(),
-                            "find" | "minimize" | "maximize" | "minerr" | "odesolve"
+                            "find" | "minimize" | "maximize" | "minerr" | "odesolve" | "pdesolve"
                         ) =>
                     {
                         SolveBlockRole::Solver
