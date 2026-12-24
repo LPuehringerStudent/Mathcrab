@@ -2581,6 +2581,48 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         "Running medians for each window width in w, repeated until nothing changes by more than TOL.",
     ),
     FunctionDoc::new(
+        "LeastSquaresFit",
+        Fitting,
+        "LeastSquaresFit(vx, vy, F, guess, conf, [Stdy], [LBUB], [Acc])",
+        "Fits the function F(x, b) to data: a row with the value and the ends of its confidence interval for each parameter. Bounds have two columns.",
+    ),
+    FunctionDoc::new(
+        "confidence",
+        Fitting,
+        "confidence(vx, vy, F, b, conf)",
+        "Half the width of the confidence interval of each parameter b of F(x, b), beside the t quantile.",
+    ),
+    FunctionDoc::new(
+        "rationalfit",
+        Fitting,
+        "rationalfit(vx, vy, conf, m, n, [Stdy], [LBUB], [Acc])",
+        "Fits a rational function with orders m and n: a row with the coefficient and the ends of its confidence interval for each term, numerator first.",
+    ),
+    FunctionDoc::new(
+        "rationalfitnp",
+        Fitting,
+        "rationalfitnp(vx, vy, conf, m, n, [Stdy], [LBUB], [Acc])",
+        "Like rationalfit, without poles between the data points.",
+    ),
+    FunctionDoc::new(
+        "Spline2",
+        Fitting,
+        "Spline2(vx, vy, n, [vw], [u], [level])",
+        "Least-squares spline of degree n that finds the number and places of its knots, for Binterp. vw holds standard deviations of vy, u your own knots.",
+    ),
+    FunctionDoc::new(
+        "Binterp",
+        Fitting,
+        "Binterp(x, b)",
+        "Value and first three derivatives at x of a spline from Spline2.",
+    ),
+    FunctionDoc::new(
+        "DWS",
+        Fitting,
+        "DWS(b)",
+        "Durbin-Watson statistic of a spline from Spline2; around 2 for a good fit.",
+    ),
+    FunctionDoc::new(
         "supsmooth",
         Fitting,
         "supsmooth(vx, vy)",

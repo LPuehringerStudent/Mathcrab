@@ -2112,7 +2112,9 @@ impl Environment {
             "vector_product" | "vectorproduct" | "sigmaproduct" | "∏" | "op_sigmaproduct" => {
                 builtin_sigma_sum_product(name, args, true)
             }
-            "genfit" | "genfit2" | "linfit" => self.eval_callable_builtin(name, args, ctx),
+            "genfit" | "genfit2" | "linfit" | "leastsquaresfit" | "confidence" => {
+                self.eval_callable_builtin(name, args, ctx)
+            }
             "deriv" | "pderiv" | "derivative" => self.eval_deriv_builtin(name, args, ctx),
             "integral" | "integrate" => {
                 self.eval_integral_builtin(name, args, IntegralAlgorithm::Auto, ctx)
@@ -2175,7 +2177,7 @@ impl Environment {
         match name {
             "genfit" | "genfit2" => crate::stdlib::fitting::genfit_builtin(args, &call),
             "linfit" => crate::stdlib::fitting::linfit_builtin(args, &call),
-            _ => Err(ValueError::UnknownFunction(name.to_string())),
+            _ => crate::stdlib::least_squares::dispatch_callable(name, args, &call),
         }
     }
 

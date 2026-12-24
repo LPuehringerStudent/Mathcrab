@@ -421,3 +421,286 @@ fn wrong_arguments_are_errors() {
         assert!(text(line).starts_with("error"), "{line}: {}", text(line));
     }
 }
+
+const LINE: &str = "[0;1;2;3;4;5], [1.1;2.9;5.2;6.8;9.1;10.7]";
+const WAVE: &str = "[0;1;2;3;4;5;6;7;8;9], [0;0.8;0.9;0.1;-0.8;-1;-0.3;0.7;1;0.4]";
+
+/// Numbers in the result of a call with `f(x, b) := b0 + b1·x` and
+/// `g(x, a, b) := a·e^(b·x)` defined.
+fn fitted(line: &str) -> Vec<f64> {
+    let mut env = Environment::new();
+    let mut last = None;
+    for line in ["f(x, b) := b[0] + b[1]*x", "g(x, a, b) := a*exp(b*x)", line] {
+        let statement = parse_statement(line).unwrap_or_else(|error| panic!("{line}: {error}"));
+        last = Some(
+            env.exec(&statement)
+                .unwrap_or_else(|error| panic!("{line}: {error}")),
+        );
+    }
+    numbers(&last.expect("a result"))
+}
+
+fn assert_near(found: &[f64], expected: &[f64], allowed: f64, line: &str) {
+    assert_eq!(found.len(), expected.len(), "{line}: {found:?}");
+    for (x, y) in found.iter().zip(expected) {
+        assert!(
+            (x - y).abs() <= allowed * y.abs().max(1e-3),
+            "{line}: {x} instead of {y}"
+        );
+    }
+}
+
+#[test]
+fn fits_have_confidence_limits() {
+    let line = format!("confidence({LINE}, f, [1.1; 1.9], 0.95)");
+    let expected = [
+        0.5220687197498539,
+        2.776445105197791,
+        0.17243362300514944,
+        0.0,
+    ];
+    assert_near(&fitted(&line), &expected, 1e-6, &line);
+
+    // The exact solution of the linear problem; Mathcad stops at 1.0953.
+    let line = format!("LeastSquaresFit({LINE}, f, [1; 1], 0.95)");
+    let expected = [
+        1.0952380952,
+        0.7099595821,
+        1.4805166084,
+        1.9485714286,
+        1.8213181238,
+        2.0758247333,
+    ];
+    assert_near(&fitted(&line), &expected, 1e-8, &line);
+
+    // Mathcad's results, which are good to about four digits.
+    let curve = "[0;1;2;3;4;5], [10;6;3.7;2.2;1.3;0.8], g, [5; -1], 0.95";
+    let line = format!("LeastSquaresFit({curve})");
+    let expected = [
+        9.993493048932034,
+        9.899550875520081,
+        10.087435222343988,
+        -0.504220608139297,
+        -0.5130537177315703,
+        -0.4953874985470238,
+    ];
+    assert_near(&fitted(&line), &expected, 1e-4, &line);
+    let line = format!("LeastSquaresFit({curve}, [0, 20; -0.4, 0])");
+    let expected = [
+        9.282399165050531,
+        7.642429886996981,
+        10.922368443104082,
+        -0.4,
+        -0.5328877661427388,
+        -0.26711223385726124,
+    ];
+    assert_near(&fitted(&line), &expected, 1e-5, &line);
+}
+
+#[test]
+fn rational_fits() {
+    let line = format!("rationalfit({LINE}, 0.95, 1, 1)");
+    let found = fitted(&line);
+    let values: Vec<f64> = found.iter().step_by(3).copied().collect();
+    let expected = [1.036961711951984, 2.0468641949885895, 0.00909977751804601];
+    assert_near(&values, &expected, 1e-5, &line);
+    // The interval is the one of the t distribution with 3 degrees of freedom.
+    assert_near(&[found[2] - found[0]], &[0.6164777], 1e-5, &line);
+
+    // Thurber's data on electron mobility, with the values NIST certifies.
+    let x = "[-3.067;-2.981;-2.921;-2.912;-2.84;-2.797;-2.702;-2.699;-2.633;-2.481;-2.363;\
+             -2.322;-1.501;-1.46;-1.274;-1.212;-1.1;-1.046;-0.915;-0.714;-0.566;-0.545;-0.4;\
+             -0.309;-0.109;-0.103;0.01;0.119;0.377;0.79;0.963;1.006;1.115;1.572;1.841;2.047;2.2]";
+    let y = "[80.574;84.248;87.264;87.195;89.076;89.608;89.868;90.101;92.405;95.854;100.696;\
+             101.06;401.672;390.724;567.534;635.316;733.054;759.087;894.206;990.785;1090.109;\
+             1080.914;1122.643;1178.351;1260.531;1273.514;1288.339;1327.543;1353.863;1414.509;\
+             1425.208;1421.384;1442.962;1464.35;1468.705;1447.894;1457.628]";
+    let line = format!("rationalfit({x}, {y}, 0.95, 3, 3)");
+    let found = fitted(&line);
+    let values: Vec<f64> = found.iter().step_by(3).copied().collect();
+    let certified = [
+        1288.1396800,
+        1491.0792535,
+        583.23836877,
+        75.416644291,
+        0.96629502864,
+        0.39797285797,
+        0.049727297349,
+    ];
+    assert_near(&values, &certified, 1e-6, "Thurber");
+    // t(0.975, 30 degrees of freedom) times the certified deviation.
+    assert_near(
+        &[found[2] - found[0]],
+        &[2.0422724563 * 4.6647963344],
+        1e-5,
+        "Thurber",
+    );
+}
+
+#[test]
+fn rational_fits_without_poles() {
+    let x = "[1;2;3;4;5;6;7;8;9;10;11;12;13;14;15]";
+    let y = "[1.07;0.44;0.35;0.3;0.16;0.2;0.12;0.15;0.07;0.12;0.1;0.04;0.09;0.05;0.08]";
+    let roots_inside = |name: &str| {
+        let point = run(0, &format!("{name}({x}, {y}, 0.95, 3, 5)")).expect("a fit");
+        let Value::Matrix(matrix) = point else {
+            panic!("no matrix");
+        };
+        let b: Vec<f64> = (4..9)
+            .map(|row| numbers(&matrix.data[3 * row])[0])
+            .collect();
+        let bottom = |x: f64| 1.0 + b.iter().rev().fold(0.0, |sum, b| (sum + b) * x);
+        (0..=14000).any(|k| bottom(1.0 + f64::from(k) / 1000.0) <= 0.0)
+    };
+    assert!(!roots_inside("rationalfitnp"));
+}
+
+#[test]
+fn splines_that_find_their_knots() {
+    check(&[
+        (
+            0,
+            &format!("Spline2({WAVE}, 3)"),
+            &[
+                4.0,
+                2.0,
+                0.0,
+                4.5,
+                9.0,
+                -0.08105378159606705,
+                2.8783882939741563,
+                -4.558766946417044,
+                2.3616633522492143,
+                0.4112539107116252,
+                0.14394005789058387,
+                0.0,
+                2.441306193930716,
+                0.9997645365407039,
+                0.0592896332253254,
+            ],
+        ),
+        (
+            0,
+            &format!("Spline2({WAVE}, 2)"),
+            &[
+                3.0,
+                3.0,
+                0.0,
+                3.0300946787564933,
+                6.271255958421328,
+                9.0,
+                -0.023848410549925272,
+                1.9526186797684753,
+                -2.0214137944404897,
+                1.7263704968708193,
+                0.41170087537817324,
+                0.04271297781196388,
+                0.0,
+                2.5466668124322154,
+                0.9999087109654359,
+                0.09220564927716565,
+            ],
+        ),
+        (
+            0,
+            &format!("Spline2({WAVE}, 1, 0.5)"),
+            &[
+                2.0,
+                5.0,
+                0.0,
+                1.8,
+                3.6,
+                5.4,
+                7.2,
+                9.0,
+                0.0471606282571565,
+                1.211270952952791,
+                -0.6210679213275621,
+                -1.0891761377604274,
+                1.0813751613696245,
+                0.482190688377397,
+                0.16431329131436662,
+                0.0,
+                3.5236337839512952,
+                1.0,
+                0.7348945674703073,
+            ],
+        ),
+        (
+            0,
+            &format!("Spline2({WAVE}, 3, [1;1;1;1;2;1;1;1;1;1], [0;3;6;9])"),
+            &[
+                4.0,
+                3.0,
+                0.0,
+                3.0,
+                6.0,
+                9.0,
+                -0.04050038342621959,
+                1.7863045599500493,
+                -0.23678326387119816,
+                -1.637490250195458,
+                2.283652703580193,
+                0.35385718411977957,
+                0.21139043114239783,
+                0.0,
+                2.4951294941555457,
+                0.9999996741650463,
+                0.006573833905973186,
+            ],
+        ),
+        (
+            0,
+            &format!("Binterp(1.5, Spline2({WAVE}, 3, [0;3;6;9]))"),
+            &[
+                0.9722300052257881,
+                -0.277831928471026,
+                -0.8976691197303426,
+                0.7596722458270261,
+            ],
+        ),
+        (
+            0,
+            &format!("Binterp([0; 12], Spline2({WAVE}, 3, [0;3;6;9]))"),
+            &[
+                -0.0482155000420102,
+                -22.1552834286975,
+                1.9233030276798921,
+                -14.75816215888939,
+                -2.0371774884708818,
+                -5.961460897794199,
+                0.7596722458270261,
+                -1.1244348160208497,
+            ],
+        ),
+        (
+            0,
+            &format!("DWS(Spline2({WAVE}, 1))"),
+            &[2.5814304767218803],
+        ),
+    ]);
+    // Points on a parabola need one interval, whatever rounding leaves.
+    let line = "Spline2([0;1;2;3;4;5;6;7], [0;1;4;9;16;25;36;49], 2)";
+    assert_eq!(numbers(&run(0, line).expect("a spline"))[1], 1.0);
+}
+
+#[test]
+fn wrong_fits_are_errors() {
+    for line in [
+        "rationalfit([0;1;2], [1;2;3], 0.95, 1, 1)",
+        "rationalfit([0;1;2;3], [1;2;3;4], 1, 1, 0)",
+        "rationalfit([0;1;2;3], [1;2;3;4], 0.95, -1, 0)",
+        "rationalfit([0;1;2;3], [1;2;3;4], 0.95, 1, 0, 0.001, [0,1;0,1])",
+        "rationalfit([0;1;2;3], [1;2;3;4], 0.95, 1, 0, [0,1])",
+        "LeastSquaresFit([0;1;2;3], [1;2;3;4], 5, [1;1], 0.95)",
+        "LeastSquaresFit([0;1;2;3], [1;2;3;4], sin, [1;1], 0.95)",
+        "Spline2([0;1;2;3], [0;1;4;9], 3)",
+        "Spline2([0;1;2;3;4;5], [0;1;4;9;2;3], 4)",
+        "Spline2([0;1;2;3;4;5], [0;1;4;9;2;3], 1, 2)",
+        "Spline2([0;0;0;0;0;0], [0;1;4;9;2;3], 1)",
+        "Binterp(1, [4;1;0;1])",
+        "DWS([1;2;3])",
+    ] {
+        assert!(text(line).starts_with("error"), "{line}: {}", text(line));
+    }
+}
