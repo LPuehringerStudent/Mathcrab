@@ -508,14 +508,25 @@ pub struct PlacedHeaderFooterParagraph {
     pub wrap_width: f32,
     /// Paragraph height in points.
     pub height: f32,
+    /// Whether the text has a box of its own, which is as wide as
+    /// `wrap_width` even where the text is shorter.
+    pub boxed: bool,
     /// Laid-out content.
     pub content: HeaderFooterCellContent,
 }
 
 impl PlacedHeaderFooterParagraph {
-    /// Rectangle the drawn content occupies.
+    /// Rectangle the drawn content or its box occupies.
     pub fn rect(&self) -> Rect {
         match &self.content {
+            HeaderFooterCellContent::Text(layout) if self.boxed => boxed_text_rect(
+                layout,
+                Point {
+                    x: self.x,
+                    y: self.y,
+                },
+                self.wrap_width,
+            ),
             HeaderFooterCellContent::Text(layout) => text_cell_rect(
                 layout,
                 Point {
@@ -545,6 +556,15 @@ pub fn text_cell_rect(layout: &RichTextLayout, origin: Point) -> Rect {
         (right - left).max(1.0),
         layout.height.max(HEADER_FOOTER_FONT_SIZE_PT),
     )
+}
+
+/// Rectangle of a text box that is `width` wide. It grows where a word is
+/// wider, so the content never sticks out.
+pub fn boxed_text_rect(layout: &RichTextLayout, origin: Point, width: f32) -> Rect {
+    let text = text_cell_rect(layout, origin);
+    let left = text.x.min(origin.x);
+    let right = text.right().max(origin.x + width);
+    Rect::new(left, text.y, right - left, text.height)
 }
 
 /// Lay out the text of an item placed at `position` in a band.
@@ -626,6 +646,7 @@ fn layout_placed_paragraph(
             x: origin.x,
             y: origin.y,
             wrap_width: width,
+            boxed: false,
             height,
             content: HeaderFooterCellContent::Inline(vec![Rect::new(
                 origin.x, origin.y, width, height,
@@ -653,6 +674,7 @@ fn layout_placed_paragraph(
         x: origin.x,
         y: origin.y,
         wrap_width,
+        boxed: item.size.is_some(),
         height: layout.height.max(HEADER_FOOTER_FONT_SIZE_PT),
         content: HeaderFooterCellContent::Text(layout),
     }
@@ -685,6 +707,8 @@ pub struct HeaderFooterEntry {
     pub origin: Point,
     /// Width text wraps in.
     pub wrap_width: f32,
+    /// Whether the text has a box of its own.
+    pub boxed: bool,
     /// Whether the item flows instead of having a position.
     pub flowing: bool,
     /// Whether the entry shares its paragraph with an image.
@@ -719,6 +743,7 @@ pub fn header_footer_entries(
                     y: cell.y,
                 },
                 wrap_width: cell.wrap_width,
+                boxed: cell.boxed,
                 flowing,
                 in_image_row: false,
                 lines: layout.lines.len(),
@@ -734,6 +759,7 @@ pub fn header_footer_entries(
                             y: rect.y,
                         },
                         wrap_width: rect.width,
+                        boxed: false,
                         flowing,
                         in_image_row: flowing,
                         lines: 1,
@@ -880,6 +906,7 @@ pub fn layout_header_footer_band(
             x: content_left,
             y: 0.0,
             wrap_width,
+            boxed: false,
             height,
             content,
         });

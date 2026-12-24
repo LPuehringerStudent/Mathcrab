@@ -11,17 +11,16 @@ use mathcrab_document::{
 
 use super::*;
 use crate::header_footer_editor::{
-    HEADER_FOOTER_GRID_ORIGIN, HEADER_FOOTER_GRID_PT, HeaderFooterFieldMeasurer,
-    HeaderFooterItemEdit, HeaderFooterItemEditor, MIN_HEADER_FOOTER_IMAGE_PT, box_of_entry,
-    default_insertion_point, expand_fields, freeze_entries, keep_in_band, slot_items,
-    slot_items_mut, snap_to_band_grid,
+    BandGrid, HeaderFooterFieldMeasurer, HeaderFooterItemEdit, HeaderFooterItemEditor,
+    MIN_HEADER_FOOTER_IMAGE_PT, box_of_entry, expand_fields, freeze_entries, keep_in_band,
+    slot_items, slot_items_mut,
 };
 use crate::page_presentation::{
     HEADER_FOOTER_FONT_SIZE_PT, HeaderFooterCellContent, HeaderFooterContext, HeaderFooterEntry,
     HeaderFooterEntryKind, HeaderFooterMathMeasurer, HeaderFooterMathStyles,
-    PlacedHeaderFooterParagraph, ResolvedHeaderFooterParagraph, header_footer_entries,
-    layout_header_footer_band, layout_placed_text, resolve_header_footer_items,
-    resolved_math_styles, text_cell_rect,
+    PlacedHeaderFooterParagraph, ResolvedHeaderFooterParagraph, boxed_text_rect,
+    header_footer_entries, layout_header_footer_band, layout_placed_text,
+    resolve_header_footer_items, resolved_math_styles, text_cell_rect,
 };
 use crate::rich_text_editor::effective_font_size;
 use crate::view_model::{RegionChromeCandidate, RegionChromeState, region_chrome_target};
@@ -188,6 +187,20 @@ impl MathcrabApp {
         })
     }
 
+    /// Alignment grid of the bands of the page being edited.
+    fn band_grid(&self) -> BandGrid {
+        let page = self
+            .header_footer_editor
+            .as_ref()
+            .map_or(0, |mode| mode.page);
+        self.band_grid_of(page)
+    }
+
+    fn band_grid_of(&self, page: usize) -> BandGrid {
+        let pages = &self.document.worksheet.pages;
+        BandGrid::new(pages.get(page).copied().unwrap_or_default())
+    }
+
     fn active_band_layout(&self) -> Option<BandLayout> {
         let mode = self.header_footer_editor.as_ref()?;
         self.band_layout(mode.page, mode.band, &self.header_footer_context(mode.page))
@@ -264,13 +277,18 @@ impl MathcrabApp {
         if self.header_footer_editor.is_none() {
             self.ribbon_state.select_tab(RibbonTab::HeaderFooter);
         }
-        self.header_footer_editor = Some(HeaderFooterEditor::new(band, first_page, page));
+        self.header_footer_editor = Some(HeaderFooterEditor::new(
+            band,
+            first_page,
+            page,
+            self.band_grid_of(page),
+        ));
         self.art.header_footer_images.forget_files();
         self.sync_sheet_if_needed();
         if let Some(point) = at {
             self.click_header_footer(point, 1, None);
         } else if let Some(layout) = self.active_band_layout() {
-            let start = default_insertion_point();
+            let start = self.band_grid().insertion_point();
             let start_doc = Point {
                 x: layout.band.x + start.x,
                 y: layout.band.y + start.y,
@@ -286,7 +304,7 @@ impl MathcrabApp {
                 })
                 .max_by(|a, b| a.rect.right().total_cmp(&b.rect.right()))
             {
-                let next = Self::position_after(blocking, &layout.band);
+                let next = Self::position_after(blocking, &layout.band, self.band_grid());
                 if let Some(mode) = &mut self.header_footer_editor {
                     mode.crosshair = Some(next);
                 }
@@ -484,6 +502,7 @@ impl MathcrabApp {
 
     /// Rebuild the item being typed in after undo or redo changed the slot.
     pub(super) fn reload_header_footer_edit(&mut self) {
+        let grid = self.band_grid();
         let Some(mode) = &mut self.header_footer_editor else {
             return;
         };
@@ -498,7 +517,7 @@ impl MathcrabApp {
         }
         let Some(edit) = mode.edit.take() else {
             if mode.selected.is_none() && mode.crosshair.is_none() {
-                mode.crosshair = Some(default_insertion_point());
+                mode.crosshair = Some(grid.insertion_point());
             }
             return;
         };
@@ -524,7 +543,7 @@ impl MathcrabApp {
             });
         } else {
             mode.selected = None;
-            mode.crosshair = edit.position.or(Some(default_insertion_point()));
+            mode.crosshair = edit.position.or(Some(grid.insertion_point()));
         }
     }
 
@@ -538,18 +557,16 @@ impl MathcrabApp {
             return at;
         }
         let Some((entry, band)) = self.selected_entry() else {
-            return default_insertion_point();
+            return self.band_grid().insertion_point();
         };
-        Self::position_after(&entry, &band)
+        Self::position_after(&entry, &band, self.band_grid())
     }
 
     /// First grid column to the right of an entry, on the same line.
-    fn position_after(entry: &HeaderFooterEntry, band: &DocRect) -> Position {
-        let right = entry.rect.right() - band.x;
-        let columns = ((right - HEADER_FOOTER_GRID_ORIGIN.x) / HEADER_FOOTER_GRID_PT + 0.3).ceil();
-        let x = HEADER_FOOTER_GRID_ORIGIN.x + columns * HEADER_FOOTER_GRID_PT;
+    fn position_after(entry: &HeaderFooterEntry, band: &DocRect, grid: BandGrid) -> Position {
+        let x = grid.column_after(entry.rect.right() - band.x);
         Position {
-            x: x.min(band.width - HEADER_FOOTER_GRID_PT),
+            x: x.min(band.width - grid.step),
             y: entry.rect.y - band.y,
         }
     }
@@ -579,7 +596,7 @@ impl MathcrabApp {
         // The next insertion goes behind this one rather than on top of it.
         let next = self
             .selected_entry()
-            .map(|(entry, band)| Self::position_after(&entry, &band));
+            .map(|(entry, band)| Self::position_after(&entry, &band, self.band_grid()));
         if let Some(mode) = &mut self.header_footer_editor {
             mode.crosshair = next;
         }
@@ -854,7 +871,10 @@ impl MathcrabApp {
             item.size = size;
         }
         mode.selected = Some(index);
-        let width = size.map_or(entry.rect.width, |size| size.width);
+        let width = match size {
+            Some(size) if !entry.boxed => size.width,
+            _ => entry.rect.width,
+        };
         Some((
             index,
             DocRect::new(position.x, position.y, width, entry.rect.height),
@@ -877,25 +897,22 @@ impl MathcrabApp {
 
     /// Move the selected item, or the crosshair when nothing is selected.
     fn nudge_header_footer(&mut self, dx: f32, dy: f32, fine: bool) {
+        let grid = self.band_grid();
         let Some(band) = self.header_footer_band_rect() else {
             return;
         };
         let Some(mode) = &mut self.header_footer_editor else {
             return;
         };
-        let step = if fine {
-            FINE_NUDGE_PT
-        } else {
-            HEADER_FOOTER_GRID_PT
-        };
+        let step = if fine { FINE_NUDGE_PT } else { grid.step };
         if mode.selected.is_none() {
-            let at = mode.crosshair.unwrap_or_else(default_insertion_point);
+            let at = mode.crosshair.unwrap_or_else(|| grid.insertion_point());
             mode.crosshair = Some(keep_in_band(
                 Position {
                     x: at.x + dx * step,
                     y: at.y + dy * step,
                 },
-                (HEADER_FOOTER_GRID_PT, HEADER_FOOTER_GRID_PT),
+                (grid.step, grid.step),
                 (band.width, band.height),
             ));
             return;
@@ -915,6 +932,57 @@ impl MathcrabApp {
             self.set_item_position(index, position);
         }
         self.finish_structural("move header/footer item", before);
+    }
+
+    /// Make the selected text or image wider or narrower.
+    fn widen_header_footer(&mut self, steps: f32, fine: bool) {
+        let grid = self.band_grid();
+        self.flush_editor_journal();
+        let before = self.capture_snapshot();
+        if let Some((index, start)) = self.place_selected_entry() {
+            let dx = steps * if fine { FINE_NUDGE_PT } else { grid.step };
+            self.resize_header_footer_item(index, &start, dx, 0.0, (!fine).then_some(grid));
+        }
+        self.finish_structural("resize header/footer item", before);
+    }
+
+    /// Drag the corner of an item that started at `start` by (`dx`, `dy`).
+    /// Text stays as wide as it was where it would no longer fit the band.
+    fn resize_header_footer_item(
+        &mut self,
+        index: usize,
+        start: &DocRect,
+        dx: f32,
+        dy: f32,
+        grid: Option<BandGrid>,
+    ) {
+        let Some(band) = self.header_footer_band_rect() else {
+            return;
+        };
+        let height = |app: &Self| {
+            app.header_footer_item_rects()
+                .into_iter()
+                .find(|(item, _)| *item == index)
+                .map_or(0.0, |(_, rect)| rect.height)
+        };
+        let before = height(self);
+        let Some(mode) = &self.header_footer_editor else {
+            return;
+        };
+        let (slot, first_page) = (mode.band, mode.first_page);
+        let set = &mut self.document.worksheet.header_footer;
+        let Some(item) = slot_items_mut(set, slot, first_page).get_mut(index) else {
+            return;
+        };
+        let old = item.clone();
+        resize_item(item, start, dx, dy, &band, grid);
+        let after = height(self);
+        if after > before && after > band.height + 0.1 {
+            let set = &mut self.document.worksheet.header_footer;
+            if let Some(item) = slot_items_mut(set, slot, first_page).get_mut(index) {
+                *item = old;
+            }
+        }
     }
 
     // ----- Formatting --------------------------------------------------
@@ -1467,6 +1535,8 @@ impl MathcrabApp {
         }
         let fine = modifiers.alt;
         match key {
+            Key::ArrowLeft if modifiers.shift => self.widen_header_footer(-1.0, fine),
+            Key::ArrowRight if modifiers.shift => self.widen_header_footer(1.0, fine),
             Key::ArrowLeft => self.nudge_header_footer(-1.0, 0.0, fine),
             Key::ArrowRight => self.nudge_header_footer(1.0, 0.0, fine),
             Key::ArrowUp => self.nudge_header_footer(0.0, -1.0, fine),
@@ -1526,7 +1596,8 @@ impl MathcrabApp {
         let item = item as usize;
         let is_math = Self::entry_of_item(layout, Some(item))
             .is_some_and(|entry| entry.kind == HeaderFooterEntryKind::Math);
-        // Math has its own size, so its corner moves it.
+        // An equation is as big as its content, as in Mathcad, so its corner
+        // moves it.
         let hit = if hit == RegionChromeHit::Resize && is_math {
             RegionChromeHit::Move
         } else {
@@ -1678,13 +1749,14 @@ impl MathcrabApp {
                 }
             }
             None => {
-                let at = snap_to_band_grid(Position {
+                let grid = self.band_grid();
+                let at = grid.snap(Position {
                     x: point.x - layout.band.x,
                     y: point.y - layout.band.y,
                 });
                 let at = keep_in_band(
                     at,
-                    (HEADER_FOOTER_GRID_PT, HEADER_FOOTER_GRID_PT),
+                    (grid.step, grid.step),
                     (layout.band.width, layout.band.height),
                 );
                 if let Some(mode) = &mut self.header_footer_editor {
@@ -1833,6 +1905,7 @@ impl MathcrabApp {
     }
 
     fn update_header_footer_gesture(&mut self, point: Point, free: bool, ui: &egui::Ui) {
+        let grid = self.band_grid();
         let Some(gesture) = &self.header_footer_gesture else {
             return;
         };
@@ -1866,11 +1939,7 @@ impl MathcrabApp {
                     x: start.x + dx,
                     y: start.y + dy,
                 };
-                let target = if free {
-                    target
-                } else {
-                    snap_to_band_grid(target)
-                };
+                let target = if free { target } else { grid.snap(target) };
                 let target = keep_in_band(
                     target,
                     (start.width, start.height),
@@ -1879,17 +1948,7 @@ impl MathcrabApp {
                 self.set_item_position(item, target);
             }
             GestureKind::Resize => {
-                let Some(mode) = &self.header_footer_editor else {
-                    return;
-                };
-                let items = slot_items_mut(
-                    &mut self.document.worksheet.header_footer,
-                    mode.band,
-                    mode.first_page,
-                );
-                if let Some(item) = items.get_mut(item) {
-                    resize_item(item, &start, dx, dy, &band);
-                }
+                self.resize_header_footer_item(item, &start, dx, dy, (!free).then_some(grid));
             }
         }
         if let Some(gesture) = &mut self.header_footer_gesture {
@@ -1934,7 +1993,12 @@ impl MathcrabApp {
         if let Some(gesture) = &self.header_footer_gesture {
             return Some(match gesture.kind {
                 GestureKind::Move => egui::CursorIcon::Grabbing,
-                GestureKind::Resize => egui::CursorIcon::ResizeNwSe,
+                GestureKind::Resize => {
+                    let image = self
+                        .selected_entry()
+                        .is_some_and(|(entry, _)| entry.kind == HeaderFooterEntryKind::Image);
+                    resize_cursor(image)
+                }
                 GestureKind::Select(_) => egui::CursorIcon::Text,
             });
         }
@@ -1944,7 +2008,11 @@ impl MathcrabApp {
         }
         Some(match self.header_footer_target(&layout, point) {
             None => egui::CursorIcon::Crosshair,
-            Some((_, RegionChromeHit::Resize)) => egui::CursorIcon::ResizeNwSe,
+            Some((item, RegionChromeHit::Resize)) => {
+                let image = Self::entry_of_item(&layout, Some(item))
+                    .is_some_and(|entry| entry.kind == HeaderFooterEntryKind::Image);
+                resize_cursor(image)
+            }
             Some((_, RegionChromeHit::Move)) => egui::CursorIcon::Grab,
             Some((item, _)) => {
                 let image = Self::entry_of_item(&layout, Some(item))
@@ -1962,6 +2030,7 @@ impl MathcrabApp {
 
     /// Layout of the item being typed in, with caret stops.
     fn edit_layout(&self, ui: &egui::Ui) -> Option<EditLayout> {
+        let grid = self.band_grid();
         let mode = self.header_footer_editor.as_ref()?;
         let edit = mode.edit.as_ref()?;
         let context = self.header_footer_context(mode.page);
@@ -1996,7 +2065,7 @@ impl MathcrabApp {
         };
         let flowing = Self::entry_of_item(&view, edit.items.first().copied())
             .filter(|_| edit.position.is_none());
-        let (origin, layout) = if let Some(entry) = flowing {
+        let (origin, wrap_width, layout) = if let Some(entry) = flowing {
             let layout = layout_rich_text(
                 rich.document(),
                 entry.wrap_width,
@@ -2004,23 +2073,25 @@ impl MathcrabApp {
                 &measurer,
                 &options,
             );
-            (entry.origin, layout)
+            (entry.origin, entry.wrap_width, layout)
         } else {
             let position = edit
                 .position
                 .or(mode.crosshair)
-                .unwrap_or_else(default_insertion_point);
-            let (origin, _, layout) = layout_placed_text(
+                .unwrap_or_else(|| grid.insertion_point());
+            layout_placed_text(
                 rich.document(),
                 position,
                 edit.size,
                 &view.band,
                 &measurer,
                 &options,
-            );
-            (origin, layout)
+            )
         };
-        let rect = text_cell_rect(&layout, origin);
+        let rect = match edit.size {
+            Some(_) => boxed_text_rect(&layout, origin, wrap_width),
+            None => text_cell_rect(&layout, origin),
+        };
         Some(EditLayout {
             origin,
             layout,
@@ -2049,7 +2120,14 @@ impl MathcrabApp {
         let screen = doc_rect_to_screen(&self.model.view, layout.band, canvas_min);
         let clipped = painter.with_clip_rect(screen.intersect(painter.clip_rect()));
         if active.is_some() {
-            paint_band_grid(&clipped, &self.model.view, layout.band, canvas_min, palette);
+            paint_band_grid(
+                &clipped,
+                &self.model.view,
+                layout.band,
+                self.band_grid_of(page),
+                canvas_min,
+                palette,
+            );
         }
         let hidden: &[usize] = active
             .and_then(|mode| mode.edit.as_ref())
@@ -2349,8 +2427,26 @@ impl MathcrabApp {
     }
 }
 
+/// The height of text follows its width, so only its width is dragged.
+fn resize_cursor(image: bool) -> egui::CursorIcon {
+    if image {
+        egui::CursorIcon::ResizeNwSe
+    } else {
+        egui::CursorIcon::ResizeHorizontal
+    }
+}
+
 /// Change the size of an image or the width of a text box by its corner.
-fn resize_item(item: &mut HeaderFooterItem, start: &DocRect, dx: f32, dy: f32, band: &DocRect) {
+///
+/// The right edge of text snaps to `grid`; its height follows the text.
+fn resize_item(
+    item: &mut HeaderFooterItem,
+    start: &DocRect,
+    dx: f32,
+    dy: f32,
+    band: &DocRect,
+    grid: Option<BandGrid>,
+) {
     match &mut item.content {
         HeaderFooterContent::Image(image) => {
             let room_x = (band.width - start.x).max(MIN_HEADER_FOOTER_IMAGE_PT);
@@ -2369,8 +2465,10 @@ fn resize_item(item: &mut HeaderFooterItem, start: &DocRect, dx: f32, dy: f32, b
         }
         HeaderFooterContent::Math(_) => {}
         _ => {
+            let right = start.right() + dx;
+            let right = grid.map_or(right, |grid| grid.snap_x(right));
             item.size = Some(DocSize {
-                width: (start.width + dx)
+                width: (right - start.x)
                     .clamp(MIN_TEXT_BOX_PT, (band.width - start.x).max(MIN_TEXT_BOX_PT)),
                 height: start.height,
             });
@@ -2441,31 +2539,36 @@ fn math_key_action(
     }
 }
 
-/// Dots of the alignment grid, with a stronger dot every five cells.
+/// Dots of the alignment grid, with a stronger dot every few cells.
 fn paint_band_grid(
     painter: &egui::Painter,
     view: &ViewState,
     band: DocRect,
+    grid: BandGrid,
     canvas_min: Pos2,
     palette: Palette,
 ) {
-    let step = HEADER_FOOTER_GRID_PT;
+    let BandGrid {
+        origin,
+        step,
+        major,
+    } = grid;
     // Dots closer than this merge into a gray wash.
-    let every = if step * view.zoom() < 5.0 { 5 } else { 1 };
-    let columns = ((band.width - HEADER_FOOTER_GRID_ORIGIN.x) / step) as usize;
-    let rows = ((band.height - HEADER_FOOTER_GRID_ORIGIN.y) / step) as usize;
+    let every = if step * view.zoom() < 5.0 { major } else { 1 };
+    let columns = ((band.width - origin.x) / step) as usize;
+    let rows = ((band.height - origin.y) / step) as usize;
     let color = palette.selection_border.gamma_multiply(0.45);
     for row in (0..=rows).step_by(every) {
         for column in (0..=columns).step_by(every) {
             let at = doc_point_to_screen(
                 view,
                 Point {
-                    x: band.x + HEADER_FOOTER_GRID_ORIGIN.x + column as f32 * step,
-                    y: band.y + HEADER_FOOTER_GRID_ORIGIN.y + row as f32 * step,
+                    x: band.x + origin.x + column as f32 * step,
+                    y: band.y + origin.y + row as f32 * step,
                 },
                 canvas_min,
             );
-            let major = row.is_multiple_of(5) && column.is_multiple_of(5);
+            let major = row.is_multiple_of(major) && column.is_multiple_of(major);
             painter.circle_filled(at, if major { 1.2 } else { 0.7 }, color);
         }
     }
