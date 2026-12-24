@@ -1,6 +1,6 @@
 //! Tokenizer for Mathcrab linear source.
 
-use mathcrab_core::{CompareOp, dotted_constant_name};
+use mathcrab_core::{CompareOp, NameLabel, dotted_constant_name};
 
 use crate::ParseError;
 
@@ -198,6 +198,10 @@ fn skip_name(src: &str, mut end: usize) -> usize {
             Some(next) if is_ident_continue(next) => end += next.len_utf8(),
             // Infinity is a name character only as a subscript (`R_∞`).
             Some('∞') if bytes[..end].ends_with(b"_") => end += '∞'.len_utf8(),
+            // `J0.sc` is one name, `a..b` a range.
+            Some('.') if char_at(src, end + 1).is_some_and(char::is_alphabetic) => end += 1,
+            // A label ends the name it belongs to.
+            Some(next) if NameLabel::from_mark(next).is_some() => return end + next.len_utf8(),
             _ => return end,
         }
     }
@@ -207,6 +211,9 @@ fn skip_name(src: &str, mut end: usize) -> usize {
 /// built-in constant (`N.A`). Any other dot after a name is left alone.
 #[inline]
 fn name_at(src: &str, start: usize, end: usize) -> (&str, usize) {
+    if let Some(name) = dotted_constant_name(&src[start..end]) {
+        return (name, end);
+    }
     if src.as_bytes().get(end) == Some(&b'.')
         && let Some(subscript) = char_at(src, end + 1)
     {

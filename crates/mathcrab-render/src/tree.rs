@@ -8,6 +8,8 @@
 use std::fmt;
 use std::ops::{Deref, Range};
 
+use mathcrab_core::NameLabel;
+
 use crate::geometry::{Baseline, Height, Metrics, Width};
 
 /// A laid-out math box.
@@ -203,6 +205,16 @@ impl TextStyle {
         }
     }
 
+    /// Style of a name with an explicit label, following Prime's defaults.
+    pub const fn for_label(label: NameLabel, italic_identifiers: bool) -> Self {
+        match label {
+            NameLabel::Variable => Self::for_role(TextRole::Variable, italic_identifiers),
+            NameLabel::Unit | NameLabel::Constant => Self::BOLD_ITALIC,
+            NameLabel::Function => Self::NORMAL,
+            NameLabel::System | NameLabel::Keyword => Self::BOLD,
+        }
+    }
+
     /// Infer the semantic [`TextRole`] of a text run from its content and
     /// style flags.
     pub fn infer_role(text: &str, style: Self) -> TextRole {
@@ -363,6 +375,8 @@ pub struct Text {
     pub font_size: f32,
     /// Style flags for the run.
     pub style: TextStyle,
+    /// Label the name was given explicitly, for painters that color by it.
+    pub label: Option<NameLabel>,
     /// Render the run de-emphasized (60% opacity), as used by Mathcad
     /// Prime's matrix row/column index headings (`VisualMatrixNode`).
     pub muted: bool,

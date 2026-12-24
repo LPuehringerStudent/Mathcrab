@@ -11,6 +11,8 @@ categories.workspace = true
 authors.workspace = true
 
 [dependencies]
+# Numeric values of the special functions, for `float` and to check results.
+mathcrab-core.workspace = true
 mathcrab-units.workspace = true
 
 [lints]

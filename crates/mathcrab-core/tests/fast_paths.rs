@@ -92,7 +92,14 @@ fn failed_element_assignment_keeps_the_array() {
             on_error: vec![],
         },
         ProgramStep::Try {
-            body: vec![assign(element("a", num(3.0)), vector(&[1.0]))],
+            body: vec![assign(
+                element("a", num(3.0)),
+                Expr::Range {
+                    start: Box::new(num(0.0)),
+                    next: None,
+                    end: Box::new(num(2.0)),
+                },
+            )],
             on_error: vec![],
         },
         ProgramStep::Expr(ident("a")),

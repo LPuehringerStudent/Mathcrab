@@ -102,11 +102,21 @@ fn fragment(expr: &SymbolicExpr, order: TermOrder) -> Fragment {
             _ => power_fragment(base, exponent, order),
         },
         SymbolicExpr::Call { function, args } => {
-            let args: Vec<String> = args
+            let mut args: Vec<String> = args
                 .iter()
                 .map(|arg| fragment(arg, order).signed())
                 .collect();
-            Fragment::atom(format!("{}({})", function.name(), args.join(", ")))
+            let name = function.name();
+            let name = match name.as_str() {
+                "log10" => "log",
+                // The worksheet function starts with the abscissa.
+                "atan2" => {
+                    args.reverse();
+                    "atan2"
+                }
+                name => name,
+            };
+            Fragment::atom(format!("{name}({})", args.join(", ")))
         }
         SymbolicExpr::Symbol(_) | SymbolicExpr::Constant(_) | SymbolicExpr::Quantity { .. } => {
             Fragment {
@@ -238,12 +248,28 @@ fn flat_factors(expr: &SymbolicExpr) -> Vec<&SymbolicExpr> {
     }
 }
 
+/// Whether a factor is a name given by `decomp`, or its reciprocal.
+fn is_named_number(factor: &SymbolicExpr) -> bool {
+    match factor {
+        SymbolicExpr::Symbol(symbol) => {
+            let mut chars = symbol.as_str().chars();
+            chars.next() == Some('_') && chars.next_back().is_some_and(|c| c.is_ascii_digit())
+        }
+        SymbolicExpr::Pow { base, exponent } => {
+            matches!(exponent.as_ref(), SymbolicExpr::Exact(_)) && is_named_number(base)
+        }
+        _ => false,
+    }
+}
+
 /// Exponent of every symbol in a monomial; empty for anything else.
 fn monomial_powers(term: &SymbolicExpr) -> BTreeMap<String, i128> {
     let factors = flat_factors(term);
     let mut powers = BTreeMap::new();
     for factor in factors {
         match factor {
+            // `_C1*x^2` is ordered like `3*x^2`.
+            _ if is_named_number(factor) => {}
             SymbolicExpr::Symbol(symbol) => {
                 *powers.entry(symbol.as_str().to_string()).or_insert(0) += 1;
             }

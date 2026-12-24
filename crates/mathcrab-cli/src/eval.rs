@@ -204,12 +204,12 @@ impl Session {
         };
         let value = value.map_err(|error| error.to_string())?;
         let options = FormatOptions::default();
-        let shown = match numeric.unit_symbol() {
+        let shown = match numeric.unit_text() {
             Some(unit) => {
-                format_value_in_unit(&value, unit, &options).map_err(|error| error.to_string())?
+                format_value_in_unit(&value, &unit, &options).map_err(|error| error.to_string())?
             }
             None if numeric.unit.is_some() => {
-                return Err("the result unit must be a single unit symbol".to_string());
+                return Err("the result unit must be made of units".to_string());
             }
             None => format_value(&value, &options),
         };

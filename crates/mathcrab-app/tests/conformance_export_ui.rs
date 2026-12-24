@@ -225,10 +225,12 @@ fn math_region_with_style(
             height: 28.0,
         },
         kind: RegionDisplayKind::Math {
+            look: mathcrab_app::math_look::MathLook::default(),
             source,
             layout: MathLayout {
                 head: None,
                 body: LayoutBox::Text(Text {
+                    label: None,
                     metrics: Metrics::new(Width(40.0), Height(14.0), Baseline(11.0)),
                     text: body_text.into(),
                     font_size: 12.0,
@@ -1106,7 +1108,7 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
             if let Some(outcome) = outcome
                 && !*result_embedded
             {
-                let lines = math_lines_for(layout, false, false, Some(outcome));
+                let lines = math_lines_for(layout, MATH_FONT_SIZE, false, false, Some(outcome));
                 let origin = lines.result_origin.expect("result origin");
                 let baseline = lines.result_baseline.expect("result baseline");
                 match outcome.placement() {
@@ -1357,7 +1359,7 @@ fn wp41_pdf_export_renders_headers_footers_areas_images_tables_and_solve_blocks(
         "BeamHeader",
         "Beam PDF",
         "BeamFooter",
-        "Collapsible Area",
+        "Area",
         "load",
         "span",
         "Guess Values",
@@ -1450,6 +1452,93 @@ fn pdf_xref_trailer_and_page_tree_are_consistent_for_mixed_page_sizes() {
         .map(|page| page.content.joined_text())
         .collect();
     assert_eq!(texts, ["page alpha", "page beta", "page gamma"]);
+}
+
+/// Hints such as `type math…` belong to the screen. No export and no saved
+/// file may contain them, or the old content of a block that was emptied.
+#[test]
+fn empty_blocks_leave_nothing_in_any_export_or_saved_file() {
+    let dir = temp_dir("empty-blocks");
+    let mut worksheet = Worksheet::new("Hints");
+    let at = |y| Position { x: 90.0, y };
+    worksheet.add(at(90.0), RegionKind::Text("Kept".into()));
+    let emptied = worksheet.add(
+        at(130.0),
+        RegionKind::Math(mathcrab_parser::parse_statement("oldname := 4711").unwrap()),
+    );
+    worksheet.add(at(170.0), RegionKind::Text(String::new()));
+    worksheet.add(
+        at(210.0),
+        RegionKind::RichText(mathcrab_document::RichTextDocument::default()),
+    );
+    worksheet.add(
+        at(250.0),
+        RegionKind::Plot(mathcrab_document::PlotRegion::new(
+            mathcrab_plot::Plot::default(),
+        )),
+    );
+    let sheet = dir.join("sheet.mcrab");
+    fs::write(&sheet, to_mcrab_string(&worksheet).unwrap()).unwrap();
+    let mut app = app_in(&dir, Some(sheet.clone()));
+
+    let live = app.document().worksheet.clone();
+    assert!(app.editor_mut().open_region(&live, emptied));
+    app.editor_mut().select_all();
+    app.editor_mut().backspace();
+    assert_eq!(app.editor().region_source(emptied), Some(""));
+
+    let check = |text: &str, what: &str| {
+        assert!(text.contains("Kept"), "{what}: {text}");
+        for hint in ["type", "math…", "…", "oldname", "4711", "y(x)", "▯"] {
+            assert!(!text.contains(hint), "{what} shows {hint:?}: {text}");
+        }
+    };
+    let pdf_text = |app: &mut MathcrabApp| {
+        let bytes = app.export_pdf_bytes(PageSelection::AllPages).unwrap();
+        parse_pdf(bytes).pages()[0].content.joined_text()
+    };
+    check(&pdf_text(&mut app), "PDF while editing");
+    app.editor_mut().close_region();
+    check(&pdf_text(&mut app), "PDF after leaving");
+
+    let (html, rtf) = (dir.join("sheet.html"), dir.join("sheet.rtf"));
+    assert!(app.export_html_to_path(&html));
+    assert!(app.export_rtf_to_path(&rtf));
+    for path in [&html, &rtf] {
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.contains("Kept"));
+        assert!(
+            !text.contains("oldname") && !text.contains("math…"),
+            "{text}"
+        );
+    }
+
+    assert!(app.save_to_path(&sheet));
+    // The block on screen stays, only the file leaves it out.
+    assert_eq!(app.editor().region_source(emptied), Some(""));
+    let mut reopened = app_in(&dir, Some(sheet.clone()));
+    assert!(reopened.document().worksheet.region(emptied).is_none());
+    check(&pdf_text(&mut reopened), "PDF after reopening");
+}
+
+#[test]
+fn pdf_leaves_out_the_hidden_parts_of_a_symbolic_result() {
+    let text = |source: &str| {
+        let mut worksheet = Worksheet::new("Hidden parts");
+        let statement = mathcrab_parser::parse_statement(source).unwrap();
+        let pos = Position { x: 90.0, y: 90.0 };
+        worksheet.add(pos, RegionKind::Math(statement));
+        let pdf = export_worksheet_pdf(&worksheet, PageSelection::AllPages).unwrap();
+        parse_pdf(pdf).pages()[0].content.joined_text()
+    };
+    let shown = text("width + 1 -> expand");
+    assert!(
+        shown.contains("expand") && shown.contains("width"),
+        "{shown}"
+    );
+    let hidden = text("width + 1 -> expand hide_lhs hide_keywords");
+    assert!(!hidden.contains("expand"), "{hidden}");
+    assert!(hidden.matches("width").count() < shown.matches("width").count());
 }
 
 #[test]
@@ -2715,7 +2804,7 @@ fn toolbar_buttons_expose_roles_descriptions_and_enabled_state() {
     // File menu buttons.
     harness.get_by_label("File").click();
     harness.run();
-    for label in ["Open…", "New", "Save", "Save As…", "Export PDF…"] {
+    for label in ["Open…", "New", "Save", "Save as…", "Export PDF…"] {
         let node = harness.get_by_label(label);
         assert_eq!(
             node.accesskit_node().role(),
@@ -2729,10 +2818,10 @@ fn toolbar_buttons_expose_roles_descriptions_and_enabled_state() {
         );
     }
     // Document tab buttons.
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     for label in [
-        "Add page",
+        "New page",
         "Remove page",
         "Prev page",
         "Next page",
@@ -2759,7 +2848,7 @@ fn toolbar_buttons_expose_roles_descriptions_and_enabled_state() {
             "{label} starts disabled"
         );
     }
-    harness.get_by_label("Add page").click();
+    harness.get_by_label("New page").click();
     harness.run();
     assert_eq!(harness.state().page_count(), 2);
     for label in ["Undo", "Remove page", "Prev page"] {
@@ -2793,7 +2882,7 @@ fn toolbar_theme_button_cycles_system_light_dark_and_persists_each_step() {
     harness.run();
     assert_eq!(harness.ctx.theme(), egui::Theme::Dark);
 
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     for (label, next, theme) in [
         ("Theme: system", ThemePreference::Light, egui::Theme::Light),
@@ -2818,23 +2907,19 @@ fn toolbar_theme_button_cycles_system_light_dark_and_persists_each_step() {
 }
 
 #[test]
-fn page_setup_dialog_cancel_reset_and_slider_clamping() {
+fn page_setup_window_cancels_resets_and_refuses_impossible_margins() {
     let dir = temp_dir("page-setup-dialog");
     let prefs_path = dir.join("preferences.conf");
     let mut harness = build_harness(app_in(&dir, None));
 
     // Cancel discards a changed draft.
-    harness.get_by_label("Document").click();
+    harness.get_by_label("Page").click();
     harness.run();
     harness.get_by_label("Page setup…").click();
     harness.run();
     harness.get_by_label("A4").click();
     harness.run();
-    assert!(
-        harness
-            .query_by_label_contains("Preview: A4 portrait")
-            .is_some()
-    );
+    assert!(harness.query_by_label_contains("A4 portrait").is_some());
     harness.get_by_label("Cancel").click();
     harness.run();
     assert!(!harness.state().page_setup_dialog_open());
@@ -2843,32 +2928,33 @@ fn page_setup_dialog_cancel_reset_and_slider_clamping() {
         PageSetup::default()
     );
 
-    // Reset defaults restores Letter/Portrait/36 pt in the draft.
+    // Reset restores Letter, portrait and normal margins in the draft.
     harness.get_by_label("Page setup…").click();
     harness.run();
     harness.get_by_label("A4").click();
     harness.run();
     harness.get_by_label("Landscape").click();
     harness.run();
-    harness.get_by_label("Reset defaults").click();
+    harness.get_by_label("Reset").click();
     harness.run();
-    assert!(
-        harness
-            .query_by_label_contains("Preview: Letter portrait")
-            .is_some()
-    );
+    assert!(harness.query_by_label_contains("Letter portrait").is_some());
 
-    // Margin sliders cannot exceed the sanitized maximum, and the applied
-    // setup keeps a usable content area.
-    let slider = harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Left margin (pt)");
-    slider.set_value_accesskit(10_000.0);
-    harness.run();
+    // A margin that is too large is refused and the last good one stays.
+    for value in ["1.5", "90"] {
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::TextInput, "Left margin")
+            .click();
+        harness.run();
+        harness.event(egui::Event::Text(value.to_owned()));
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+    }
     harness.get_by_label("Apply").click();
     harness.run();
+    assert!(!harness.state().page_setup_dialog_open());
     let applied = harness.state().preferences().page_setup;
-    assert_eq!(applied, applied.sanitized(), "applied setup is sanitized");
-    assert!(applied.margins.left <= 144.0, "{applied:?}");
-    assert!(applied.margins.left > 36.0, "slider moved: {applied:?}");
+    assert_eq!(applied.margins.left, 108.0, "{applied:?}");
     assert_eq!(load_preferences(&prefs_path).page_setup, applied);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2932,11 +3018,10 @@ fn shortcuts_and_about_dialogs_close_with_buttons_and_escape() {
     harness.run();
     assert!(harness.state().shortcuts_dialog_open());
     for shortcut in [
-        "Ctrl/Cmd+S save",
-        "Ctrl/Cmd+Alt+E export all pages",
-        "PDF menu: current page, print/open",
-        "Ctrl/Cmd+Shift+P page setup",
-        "Ctrl/Cmd+Z undo",
+        "Save: Ctrl+S",
+        "Export PDF: Ctrl+Alt+E",
+        "Page setup: Ctrl+Shift+P",
+        "Undo: Ctrl+Z",
     ] {
         assert!(
             harness.query_by_label_contains(shortcut).is_some(),

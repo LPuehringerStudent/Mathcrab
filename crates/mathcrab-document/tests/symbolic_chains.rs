@@ -83,7 +83,8 @@ fn a_chained_evaluation_keeps_its_unit() {
     assert_eq!(
         statement
             .chained_numeric()
-            .and_then(NumericEval::unit_symbol),
+            .and_then(NumericEval::unit_text)
+            .as_deref(),
         Some("km")
     );
     // The equals sign of a keyword argument is not a numeric evaluation.

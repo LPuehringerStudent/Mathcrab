@@ -1,5 +1,6 @@
 //! Error types for plot configuration, evaluation, and layout.
 
+use crate::model::TraceStyle;
 use std::fmt;
 
 use mathcrab_core::Dimension;
@@ -56,6 +57,13 @@ pub enum PlotError {
         x_len: usize,
         /// Length of the y series.
         y_len: usize,
+    },
+    /// The data of a trace has too few values for its type.
+    TooFewValues {
+        /// Index of the offending trace.
+        trace: usize,
+        /// Type of the trace.
+        style: TraceStyle,
     },
     /// A trace expression produced a non-scalar value.
     NonScalar {
@@ -167,17 +175,26 @@ impl fmt::Display for PlotError {
                 "failed to parse plot expression {expression:?}: {message}"
             ),
             Self::Evaluation { context, message } => {
-                write!(f, "failed to evaluate {context}: {message}")
+                write!(f, "{context}: {message}")
             }
             Self::MissingExpression { trace, expected } => {
-                write!(f, "trace {trace} is missing {expected}")
+                write!(
+                    f,
+                    "trace {number} is missing {expected}",
+                    number = trace.saturating_add(1)
+                )
             }
             Self::InvalidDomain { trace, min, max } => {
-                write!(f, "trace {trace} has invalid domain [{min}, {max}]")
+                write!(
+                    f,
+                    "trace {number} has invalid domain [{min}, {max}]",
+                    number = trace.saturating_add(1)
+                )
             }
             Self::MissingDomain { trace } => write!(
                 f,
-                "trace {trace} needs an explicit domain or explicit primary axis bounds"
+                "trace {number} needs an explicit domain or explicit primary axis bounds",
+                number = trace.saturating_add(1)
             ),
             Self::ShapeMismatch {
                 trace,
@@ -185,13 +202,39 @@ impl fmt::Display for PlotError {
                 y_len,
             } => write!(
                 f,
-                "trace {trace} x and y series differ in length ({x_len} vs {y_len})"
+                "trace {number} x and y series differ in length ({x_len} vs {y_len})",
+                number = trace.saturating_add(1)
             ),
+            Self::TooFewValues { trace, style } => {
+                let number = trace.saturating_add(1);
+                match style {
+                    TraceStyle::Box => write!(
+                        f,
+                        "trace {number}: a box needs at least five values in each row: first quartile, median, third quartile, lower and upper end of the whiskers"
+                    ),
+                    TraceStyle::Effects => write!(
+                        f,
+                        "trace {number}: effects need two values for each x, as a matrix with two columns"
+                    ),
+                    _ => write!(
+                        f,
+                        "trace {number}: error bars need two values for each x, as a matrix with two columns"
+                    ),
+                }
+            }
             Self::NonScalar { trace, context } => {
-                write!(f, "trace {trace} produced a non-scalar value in {context}")
+                write!(
+                    f,
+                    "trace {number} produced a non-scalar value in {context}",
+                    number = trace.saturating_add(1)
+                )
             }
             Self::NonReal { trace, context } => {
-                write!(f, "trace {trace} produced a complex value in {context}")
+                write!(
+                    f,
+                    "trace {number} produced a complex value in {context}",
+                    number = trace.saturating_add(1)
+                )
             }
             Self::DimensionMismatch {
                 trace,
@@ -208,7 +251,8 @@ impl fmt::Display for PlotError {
                 } else {
                     write!(
                         f,
-                        "trace {trace} {axis} axis {axis_index} expects dimension {expected}, found {found}"
+                        "trace {number} {axis} axis {axis_index} expects dimension {expected}, found {found}",
+                        number = trace.saturating_add(1)
                     )
                 }
             }
@@ -228,7 +272,11 @@ impl fmt::Display for PlotError {
                 )
             }
             Self::NoValidSamples { trace } => {
-                write!(f, "trace {trace} produced no valid samples")
+                write!(
+                    f,
+                    "trace {number} produced no valid samples",
+                    number = trace.saturating_add(1)
+                )
             }
             Self::AxisOutOfBounds {
                 trace,
@@ -237,7 +285,8 @@ impl fmt::Display for PlotError {
                 count,
             } => write!(
                 f,
-                "trace {trace} references {axis} axis {index}, but only {count} exist"
+                "trace {number} references {axis} axis {index}, but only {count} exist",
+                number = trace.saturating_add(1)
             ),
             Self::LimitExceeded {
                 what,

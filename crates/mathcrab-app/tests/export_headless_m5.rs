@@ -156,8 +156,6 @@ fn export_shortcut_and_current_page_selection_work_headless() {
     );
 
     // Switching to page 2 and exporting the current page produces a 1-page PDF.
-    harness.get_by_label("Document").click();
-    harness.run();
     harness.get_by_label("Next page").click();
     harness.run();
     assert_eq!(harness.state().current_page(), 1);

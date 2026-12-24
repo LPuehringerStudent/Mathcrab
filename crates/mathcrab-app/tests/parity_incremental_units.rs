@@ -59,6 +59,8 @@ fn child_region(worksheet: &mut Worksheet, pos: Position, kind: RegionKind) -> R
         optimize: false,
         display_unit: None,
         result_format: None,
+        math_format: mathcrab_document::MathFormat::default(),
+        tag: None,
     }
 }
 
@@ -93,6 +95,7 @@ fn fixture() -> EngineFixture {
         RegionKind::Control(ControlRegion {
             variable: "gain".into(),
             label: "Gain".into(),
+            hide_name: false,
             kind: ControlKind::Slider {
                 min: 1.0,
                 max: 10.0,

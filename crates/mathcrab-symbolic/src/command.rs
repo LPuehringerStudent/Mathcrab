@@ -113,8 +113,14 @@ pub enum CombineKind {
     Ln,
     /// Combine exponential products/powers.
     Exp,
-    /// Combine trigonometric products into sums.
+    /// Combine base-10 logarithms.
+    Log,
+    /// Combine products of sines and cosines into sums.
     Trig,
+    /// Combine products of hyperbolic sines and cosines into sums.
+    Hyperbolic,
+    /// Combine sums of inverse tangents.
+    Atan,
     /// Apply all combine rules.
     #[default]
     All,
@@ -126,7 +132,10 @@ impl CombineKind {
         match self {
             Self::Ln => Some("ln"),
             Self::Exp => Some("exp"),
-            Self::Trig => Some("trig"),
+            Self::Log => Some("log"),
+            Self::Trig => Some("sincos"),
+            Self::Hyperbolic => Some("sinhcosh"),
+            Self::Atan => Some("atan"),
             Self::All => None,
         }
     }
@@ -136,7 +145,10 @@ impl CombineKind {
         match name {
             "ln" => Some(Self::Ln),
             "exp" => Some(Self::Exp),
-            "trig" => Some(Self::Trig),
+            "log" => Some(Self::Log),
+            "sincos" | "trig" => Some(Self::Trig),
+            "sinhcosh" => Some(Self::Hyperbolic),
+            "atan" => Some(Self::Atan),
             "all" => Some(Self::All),
             _ => None,
         }

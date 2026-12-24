@@ -5,11 +5,11 @@ use mathcrab_parser::parse_statement;
 use mathcrab_plot::{
     AxisOverrideExpressions, AxisScale, AxisSpec, AxisStyle, BackgroundSpec, Color, GridSpec,
     LegendPosition, LegendSpec, LineStyle, MarkerOrientation, MarkerSpec, Plot, PlotDrawOp,
-    PlotError, PlotKind, PlotLayoutOptions, PlotLimits, SamplingConfig, SymbolKind, TextAnchor,
-    TraceDomain, TraceSpec, TraceStyle, auto_range, clip_polyline, clip_segment, evaluate_plot,
-    evaluate_plot_default, evaluate_plot_with_env, format_tick, format_tick_with_step, layout_plot,
-    log10_ticks, measure_text, nice_linear_step, nice_linear_ticks, render_plot,
-    render_plot_default, resolve_axis_expressions,
+    PlotError, PlotKind, PlotLayoutOptions, PlotLimits, PlotScene, SamplingConfig, SymbolKind,
+    TextAnchor, TickFormat, TraceDomain, TraceSpec, TraceStyle, auto_range, clip_polyline,
+    clip_segment, evaluate_plot, evaluate_plot_default, evaluate_plot_with_env, format_tick,
+    format_tick_with_step, layout_plot, log10_ticks, measure_text, nice_linear_step,
+    nice_linear_ticks, render_plot, render_plot_default, resolve_axis_expressions,
 };
 use mathcrab_plot::{Point, Rect};
 
@@ -65,16 +65,7 @@ fn linear_xy_function_auto_range_and_ticks() {
     assert_eq!(evaluated.x_axes[0].min, -2.0);
     assert_eq!(evaluated.x_axes[0].max, 2.0);
     let y_axis = &evaluated.y_axes[0];
-    assert!(
-        y_axis.min < 0.0,
-        "y min {} should be below data",
-        y_axis.min
-    );
-    assert!(
-        y_axis.max > 4.0,
-        "y max {} should be above data",
-        y_axis.max
-    );
+    assert_eq!((y_axis.min, y_axis.max), (0.0, 4.0), "limits are ticks");
     assert!(y_axis.ticks.len() >= 2);
     let first = trace.segments[0][0];
     let last = *trace.segments[0].last().unwrap();
@@ -85,10 +76,8 @@ fn linear_xy_function_auto_range_and_ticks() {
 
     let scene = layout_plot(&evaluated, &PlotLayoutOptions::default()).unwrap();
     assert!(!scene.ops.is_empty());
-    assert!(matches!(
-        scene.ops.first(),
-        Some(PlotDrawOp::Rect { fill: Some(_), .. })
-    ));
+    let filled = |op: &PlotDrawOp| matches!(op, PlotDrawOp::Rect { fill: Some(_), .. });
+    assert!(!scene.ops.iter().any(filled), "the page shows through");
     assert!(scene.ops.iter().any(|op| matches!(
         op,
         PlotDrawOp::Text { text, .. } if text == "x squared"
@@ -254,6 +243,16 @@ fn dimension_mismatch_and_unit_errors_fail_closed() {
             unit: "not_a_unit".to_string()
         }
     );
+}
+
+#[test]
+fn missing_values_leave_a_gap() {
+    let mut plot = Plot::xy();
+    plot.add_trace(TraceSpec::xy("[1; 2; 3; 4; 5]", "[1; 2; NaN; 4; 5]"));
+    let evaluated = evaluate_plot_default(&plot).unwrap();
+    let segments = &evaluated.traces[0].segments;
+    assert_eq!(segments.len(), 2);
+    assert!(segments.iter().all(|segment| segment.len() == 2));
 }
 
 #[test]
@@ -499,11 +498,7 @@ fn trace_styles_emit_expected_draw_ops() {
     );
 
     let mut points = base();
-    points.add_trace(
-        TraceSpec::xy("[0, 1, 2]", "[0, 1, 4]")
-            .with_style(TraceStyle::Points)
-            .with_symbol(SymbolKind::Diamond),
-    );
+    points.add_trace(TraceSpec::xy("[0, 1, 2]", "[0, 1, 4]").scatter(SymbolKind::Diamond));
     let scene = render_plot_default(&points).unwrap();
     let point_ops: Vec<&PlotDrawOp> = scene
         .ops
@@ -520,11 +515,7 @@ fn trace_styles_emit_expected_draw_ops() {
     )));
 
     let mut both = base();
-    both.add_trace(
-        TraceSpec::xy("[0, 1, 2]", "[0, 1, 4]")
-            .with_style(TraceStyle::LinesAndPoints)
-            .with_symbol(SymbolKind::Square),
-    );
+    both.add_trace(TraceSpec::xy("[0, 1, 2]", "[0, 1, 4]").with_symbol(SymbolKind::Square));
     let scene = render_plot_default(&both).unwrap();
     assert!(
         scene
@@ -559,7 +550,7 @@ fn trace_styles_emit_expected_draw_ops() {
     )));
 
     let mut bars = base();
-    bars.add_trace(TraceSpec::xy("[0, 1, 2]", "[1, 2, 4]").with_style(TraceStyle::Bar));
+    bars.add_trace(TraceSpec::xy("[0, 1, 2]", "[1, 2, 4]").with_style(TraceStyle::Column));
     let scene = render_plot_default(&bars).unwrap();
     let bar_ops: Vec<&PlotDrawOp> = scene
         .ops
@@ -590,7 +581,7 @@ fn clipping_keeps_trace_geometry_inside_plot_area() {
     plot.add_trace(TraceSpec::xy("[-2, -1, 0, 1, 2]", "[-2, 1, 0, -1, 2]"));
     plot.add_trace(
         TraceSpec::xy("[-2, -1, 0, 1, 2]", "[-2, 1, 0, -1, 2]")
-            .with_style(TraceStyle::Points)
+            .scatter(SymbolKind::Circle)
             .with_color(Color::RED),
     );
     plot.add_trace(
@@ -998,7 +989,7 @@ fn tick_generators_and_text_metrics_are_deterministic() {
     assert_eq!(format_tick(0.30000000000000004), "0.3");
     assert_eq!(format_tick(-0.0), "0");
     assert_eq!(format_tick(1000.0), "1000");
-    assert_eq!(format_tick(1_000_000.0), "1e6");
+    assert_eq!(format_tick(1_000_000.0), "10⁶");
 
     let metrics = measure_text("12.5", 10.0);
     assert!(metrics.width > 0.0);
@@ -1033,7 +1024,7 @@ fn grid_background_legend_and_axis_styles() {
     let mut plot = Plot::xy()
         .with_title("styled")
         .with_background(BackgroundSpec {
-            color: Color::rgb(250, 250, 245),
+            color: Some(Color::rgb(250, 250, 245)),
         })
         .with_gridlines(GridSpec {
             x: true,
@@ -1274,7 +1265,6 @@ fn secondary_x_axis_tick_step_and_symbol_variants() {
             .with_y_axis(AxisSpec::new().with_range(0.0, 4.0));
         p.add_trace(
             TraceSpec::xy("[0, 1, 2]", "[0, 1, 4]")
-                .with_style(TraceStyle::LinesAndPoints)
                 .with_symbol(symbol)
                 .with_line_style(line_styles[index % line_styles.len()]),
         );
@@ -1509,4 +1499,479 @@ fn log_axis_skips_non_positive_samples_and_degree_function_round_trip() {
     let last = *points.last().unwrap();
     assert!(approx(last.x, 360.0, 1e-9));
     assert!(approx(last.y, 360.0, 1e-9));
+}
+
+/// An XY plot of `y` over `x` with axes through zero, as new plots have them.
+fn through_zero(y: &str, from: f64, to: f64) -> Plot {
+    let mut plot = Plot::xy()
+        .with_x_axis(
+            AxisSpec::new()
+                .with_range(from, to)
+                .with_style(AxisStyle::Crossed),
+        )
+        .with_y_axis(AxisSpec::new().with_style(AxisStyle::Crossed));
+    plot.add_trace(TraceSpec::function(y));
+    plot
+}
+
+fn arrowheads(scene: &PlotScene) -> usize {
+    let is_head =
+        |op: &&PlotDrawOp| matches!(op, PlotDrawOp::Polygon { points, .. } if points.len() == 3);
+    scene.ops.iter().filter(is_head).count()
+}
+
+/// The bold axis lines of a scene.
+fn axis_lines(scene: &PlotScene) -> Vec<(Point, Point)> {
+    let bold = |op: &PlotDrawOp| match op {
+        PlotDrawOp::Line { from, to, stroke } if stroke.thickness > 1.5 => Some((*from, *to)),
+        _ => None,
+    };
+    scene.ops.iter().filter_map(bold).collect()
+}
+
+#[test]
+fn default_axes_are_two_bold_lines_with_an_arrowhead_each() {
+    let scene = render_plot_default(&through_zero("sin(x)", -10.0, 10.0)).unwrap();
+    let area = scene.plot_area;
+    let lines = axis_lines(&scene);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(arrowheads(&scene), 2);
+    let framed = |op: &PlotDrawOp| {
+        matches!(
+            op,
+            PlotDrawOp::Rect {
+                stroke: Some(_),
+                ..
+            }
+        )
+    };
+    assert!(!scene.ops.iter().any(framed), "no box");
+    let middle = Point::new(area.x + area.width * 0.5, area.y + area.height * 0.5);
+    assert!((lines[0].0.y - middle.y).abs() < 1e-6, "x axis at y = 0");
+    assert!((lines[1].0.x - middle.x).abs() < 1e-6, "y axis at x = 0");
+    // The arrows point to larger values.
+    for op in &scene.ops {
+        if let PlotDrawOp::Polygon { points, .. } = op {
+            let tip = points[0];
+            assert!(tip.x > area.right() || tip.y < area.top(), "{tip:?}");
+        }
+    }
+}
+
+#[test]
+fn axis_sits_at_the_edge_when_zero_is_out_of_range() {
+    let scene = render_plot_default(&through_zero("x + 100", 5.0, 10.0)).unwrap();
+    let area = scene.plot_area;
+    let lines = axis_lines(&scene);
+    assert_eq!(lines[0].0.y, area.bottom());
+    assert_eq!(lines[1].0.x, area.left());
+    assert_eq!(arrowheads(&scene), 2);
+}
+
+#[test]
+fn poles_do_not_ruin_the_automatic_range() {
+    for (y, largest) in [
+        ("sin(x)/x^2", 5.0),
+        ("tan(x)", 5.0),
+        ("1/x", 5.0),
+        ("1/(x-sqrt(2))", 5.0),
+        ("1/x^2", 10.0),
+    ] {
+        let plot = evaluate_plot_default(&through_zero(y, -10.0, 10.0)).unwrap();
+        let axis = &plot.y_axes[0];
+        assert!(axis.max <= largest && axis.min >= -largest, "{y}: {axis:?}");
+        assert!(axis.max >= 1.0, "{y}: {axis:?}");
+    }
+    let plot = evaluate_plot_default(&through_zero("1/x", 0.0, 10.0)).unwrap();
+    assert!((2.0..20.0).contains(&plot.y_axes[0].max));
+}
+
+#[test]
+fn ordinary_curves_keep_their_whole_range() {
+    for (y, low, high) in [
+        ("sin(x)", -1.0, 1.0),
+        ("x^2", 0.0, 100.0),
+        ("e^x", 0.0, 22026.0),
+        ("exp(-100*x^2)", 0.0, 1.0),
+        ("floor(x)", -10.0, 10.0),
+    ] {
+        let plot = evaluate_plot_default(&through_zero(y, -10.0, 10.0)).unwrap();
+        let axis = &plot.y_axes[0];
+        assert!(
+            axis.min <= low + 1e-3 && axis.max >= high * 0.999,
+            "{y}: {axis:?}"
+        );
+    }
+    let plot = evaluate_plot_default(&through_zero("sin(x)", -10.0, 10.0)).unwrap();
+    assert_eq!((plot.y_axes[0].min, plot.y_axes[0].max), (-1.0, 1.0));
+}
+
+#[test]
+fn curves_are_not_joined_across_a_jump() {
+    let pieces = |y: &str, from, to| {
+        let plot = evaluate_plot_default(&through_zero(y, from, to)).unwrap();
+        plot.traces[0].segments.len()
+    };
+    // tan has poles at ±π/2, ±3π/2 and ±5π/2 between -10 and 10.
+    assert_eq!(pieces("tan(x)", -10.0, 10.0), 6 + 1);
+    assert_eq!(pieces("1/x", -10.0, 10.0), 2);
+    assert_eq!(pieces("floor(x)", -9.5, 9.5), 20);
+    // Steep is not a jump.
+    assert_eq!(pieces("atan(5000*x)", -10.0, 10.0), 1);
+    assert_eq!(pieces("sqrt(abs(x))", -10.0, 10.0), 1);
+}
+
+fn matrix_plot(x: &str, y: &str, style: TraceStyle) -> Plot {
+    let mut plot = Plot::xy();
+    plot.add_trace(TraceSpec::xy(x, y).with_style(style));
+    plot
+}
+
+fn lines(scene: &PlotScene, color: Color) -> Vec<(Point, Point)> {
+    scene
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            PlotDrawOp::Line { from, to, stroke } if stroke.color == color => Some((*from, *to)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn bars(scene: &PlotScene) -> Vec<Rect> {
+    scene
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            PlotDrawOp::Bar { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .collect()
+}
+
+fn texts(scene: &PlotScene) -> Vec<String> {
+    scene
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            PlotDrawOp::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn columns_stand_on_zero_and_bars_start_at_it() {
+    let columns =
+        render_plot_default(&matrix_plot("[1, 2, 3]", "[2, -1, 4]", TraceStyle::Column)).unwrap();
+    let rects = bars(&columns);
+    assert_eq!(rects.len(), 3);
+    assert!(approx(rects[0].bottom(), rects[1].top(), 1e-6));
+    assert!(rects[2].height > rects[0].height);
+
+    let horizontal =
+        render_plot_default(&matrix_plot("[2, -1, 4]", "[1, 2, 3]", TraceStyle::Bar)).unwrap();
+    let rects = bars(&horizontal);
+    assert_eq!(rects.len(), 3);
+    assert!(approx(rects[0].left(), rects[1].right(), 1e-6));
+    assert!(rects[2].width > rects[0].width);
+    assert!(
+        rects[2].bottom() < rects[0].top(),
+        "larger y values are higher up"
+    );
+}
+
+#[test]
+fn columns_of_several_traces_stand_side_by_side() {
+    let mut plot = matrix_plot("[1, 2, 3]", "[2, 3, 4]", TraceStyle::Column);
+    plot.add_trace(TraceSpec::xy("[1, 2, 3]", "[1, 2, 3]").with_style(TraceStyle::Column));
+    let rects = bars(&render_plot_default(&plot).unwrap());
+    assert_eq!(rects.len(), 6);
+    for (left, right) in rects[..3].iter().zip(&rects[3..]) {
+        assert!(left.right() <= right.left() + 1e-9);
+        assert!(right.left() - left.right() < left.width);
+    }
+    assert!(rects[3].right() < rects[1].left());
+}
+
+#[test]
+fn error_bars_join_both_values_of_a_row() {
+    let plot = matrix_plot("[1, 2, 3]", "[1, 2; 2, 4; 3, 5]", TraceStyle::Error);
+    let color = plot.traces[0].color;
+    let scene = render_plot_default(&plot).unwrap();
+    let drawn = lines(&scene, color);
+    // One line and two caps for each row.
+    assert_eq!(drawn.len(), 9);
+    let upright = drawn.iter().filter(|(a, b)| approx(a.x, b.x, 1e-9));
+    assert_eq!(upright.count(), 3);
+
+    let wrong = matrix_plot("[1, 2, 3]", "[1, 2, 3]", TraceStyle::Error);
+    let error = render_plot_default(&wrong).unwrap_err();
+    assert!(matches!(error, PlotError::TooFewValues { .. }), "{error}");
+}
+
+#[test]
+fn error_bars_line_up_with_the_columns_of_the_same_measurement() {
+    let mut plot = Plot::xy();
+    for (mean, spread) in [("[2, 3]", "[1, 3; 2, 4]"), ("[4, 5]", "[3, 5; 4, 6]")] {
+        plot.add_trace(TraceSpec::xy("[1, 2]", mean).with_style(TraceStyle::Column));
+        plot.add_trace(
+            TraceSpec::xy("[1, 2]", spread)
+                .with_style(TraceStyle::Error)
+                .with_color(Color::RED),
+        );
+    }
+    let scene = render_plot_default(&plot).unwrap();
+    let columns = bars(&scene);
+    let mut upright: Vec<f64> = lines(&scene, Color::RED)
+        .iter()
+        .filter(|(a, b)| approx(a.x, b.x, 1e-9))
+        .map(|(a, _)| a.x)
+        .collect();
+    let mut middles: Vec<f64> = columns.iter().map(|r| r.left() + r.width * 0.5).collect();
+    upright.sort_by(f64::total_cmp);
+    middles.sort_by(f64::total_cmp);
+    assert_eq!(upright.len(), 4);
+    for (error, column) in upright.iter().zip(&middles) {
+        assert!(
+            (error - column).abs() < columns[0].width * 0.1,
+            "{error} {column}"
+        );
+    }
+}
+
+#[test]
+fn a_box_shows_quartiles_whiskers_and_outliers() {
+    let plot = matrix_plot(
+        "[1, 2]",
+        "[3, 4, 6, 1, 8, 11, 11; 2, 5, 7, 1, 9, 12, 13]",
+        TraceStyle::Box,
+    );
+    let scene = render_plot_default(&plot).unwrap();
+    let outliers: Vec<Point> = scene
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            PlotDrawOp::Point { center, symbol, .. } => {
+                assert_eq!(*symbol, SymbolKind::HollowCircle);
+                Some(*center)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outliers.len(), 4);
+    assert!(approx(outliers[0].y, outliers[1].y, 1e-9));
+    assert!(
+        outliers[0].x < outliers[1].x,
+        "equal outliers are side by side"
+    );
+    assert!(approx(outliers[2].x, outliers[3].x, 1e-9));
+    let filled = scene.ops.iter().filter(|op| {
+        matches!(op, PlotDrawOp::Rect { fill: Some(fill), stroke: Some(_), .. } if fill.a < 255)
+    });
+    assert_eq!(filled.count(), 2);
+    // Two whiskers with an end each, and the median, for every box.
+    assert_eq!(lines(&scene, plot.traces[0].color).len(), 10);
+}
+
+#[test]
+fn effects_and_waterfalls_draw_a_line_for_each_row_or_column() {
+    let effects = evaluate_plot_default(&matrix_plot(
+        "[1, 2, 3]",
+        "[1, 2; 5, 4; 3, 3]",
+        TraceStyle::Effects,
+    ))
+    .unwrap();
+    let segments = &effects.traces[0].segments;
+    assert_eq!(segments.len(), 3);
+    assert!(approx(segments[1][0].x, 1.75, 1e-9) && approx(segments[1][1].x, 2.25, 1e-9));
+    assert!(approx(segments[1][0].y, 5.0, 1e-9) && approx(segments[1][1].y, 4.0, 1e-9));
+
+    for style in [TraceStyle::Waterfall, TraceStyle::Lines] {
+        let sets =
+            evaluate_plot_default(&matrix_plot("[1, 2, 3]", "[1, 2; 5, 4; 3, 3]", style)).unwrap();
+        let segments = &sets.traces[0].segments;
+        assert_eq!(segments.len(), 2, "{style:?}");
+        assert_eq!(
+            segments[1].iter().map(|p| p.y).collect::<Vec<_>>(),
+            [2.0, 4.0, 3.0]
+        );
+    }
+}
+
+#[test]
+fn texts_name_the_places_on_an_axis() {
+    let plot = matrix_plot(
+        r#"["Steel", "Copper", "Oak"]"#,
+        "[210, 120, 11]",
+        TraceStyle::Column,
+    );
+    let scene = render_plot_default(&plot).unwrap();
+    let written = texts(&scene);
+    for name in ["Steel", "Copper", "Oak"] {
+        assert!(written.iter().any(|text| text == name), "{written:?}");
+    }
+    let crowded = PlotLayoutOptions {
+        width: 160.0,
+        ..PlotLayoutOptions::default()
+    };
+    let long = matrix_plot(
+        r#"["Structural steel", "Cold drawn copper", "European oak"]"#,
+        "[210, 120, 11]",
+        TraceStyle::Column,
+    );
+    let written = texts(&layout_plot(&evaluate_plot_default(&long).unwrap(), &crowded).unwrap());
+    assert!(
+        written.iter().any(|text| text.ends_with('…')),
+        "{written:?}"
+    );
+}
+
+#[test]
+fn a_trace_can_hide_its_line_and_a_single_point_stays_visible() {
+    let mut plot = Plot::xy();
+    plot.add_trace(TraceSpec::xy("[0, 1, 2]", "[0, 1, 4]").scatter(SymbolKind::HollowStar));
+    let scene = render_plot_default(&plot).unwrap();
+    assert!(
+        !scene
+            .ops
+            .iter()
+            .any(|op| matches!(op, PlotDrawOp::Polyline { .. }))
+    );
+
+    let single = render_plot_default(&matrix_plot("[1]", "[2]", TraceStyle::Lines)).unwrap();
+    assert!(single.ops.iter().any(|op| matches!(
+        op,
+        PlotDrawOp::Point {
+            symbol: SymbolKind::Cross,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn a_function_uses_the_chosen_number_of_points() {
+    let mut plot = Plot::xy().with_x_axis(AxisSpec::new().with_range(0.0, 10.0));
+    plot.add_trace(TraceSpec::function("sin(x)").with_points(12));
+    let evaluated = evaluate_plot_default(&plot).unwrap();
+    assert_eq!(evaluated.traces[0].point_count, 12);
+}
+
+#[test]
+fn ticks_and_their_values_can_be_hidden_and_formatted() {
+    let plain = matrix_plot("[0, 1, 2]", "[0, 1000, 4000]", TraceStyle::Lines);
+    let count = |plot: &Plot| {
+        let scene = render_plot_default(plot).unwrap();
+        (
+            lines(&scene, Color::BLACK).len(),
+            texts(&scene),
+            scene.plot_area,
+        )
+    };
+    let (marks, values, area) = count(&plain);
+
+    let mut hidden = plain.clone();
+    hidden.y_axes[0].show_tick_values = false;
+    let (_, fewer, wider) = count(&hidden);
+    assert!(fewer.len() < values.len());
+    assert!(
+        wider.width > area.width,
+        "the plot uses the room of the values"
+    );
+    hidden.y_axes[0].show_ticks = false;
+    assert!(count(&hidden).0 < marks);
+
+    let mut written = plain.clone();
+    written.y_axes[0].tick_format = TickFormat::Scientific;
+    written.y_axes[0].tick_decimals = Some(2);
+    let (_, values, _) = count(&written);
+    assert!(values.iter().any(|text| text == "2.00·10³"), "{values:?}");
+}
+
+/// Points of a trace, one list for each line.
+fn lines_of(statements: &[&str], trace: TraceSpec) -> Result<Vec<Vec<(f64, f64)>>, String> {
+    let mut env = Environment::new();
+    for statement in statements {
+        env.exec(&parse_statement(statement).unwrap()).unwrap();
+    }
+    let mut plot = Plot::xy();
+    plot.add_trace(trace);
+    let evaluated = evaluate_plot_with_env(&plot, &env, &PlotLimits::default())
+        .map_err(|error| error.to_string())?;
+    let points = |segment: &Vec<mathcrab_plot::PlotPoint>| {
+        let round = |value: f64| (value * 1e9).round() / 1e9;
+        segment.iter().map(|p| (round(p.x), round(p.y))).collect()
+    };
+    Ok(evaluated.traces[0].segments.iter().map(points).collect())
+}
+
+#[test]
+fn each_value_of_a_range_variable_gives_a_point() {
+    let data = ["k := 0..3", "v := [5; 6; 8; 1]", "w := [1; 2; 3]"];
+    for (trace, expected) in [
+        (
+            TraceSpec::xy("k", "v[k]"),
+            vec![(0.0, 5.0), (1.0, 6.0), (2.0, 8.0), (3.0, 1.0)],
+        ),
+        (
+            TraceSpec::xy("k/2", "k^2"),
+            vec![(0.0, 0.0), (0.5, 1.0), (1.0, 4.0), (1.5, 9.0)],
+        ),
+        (
+            TraceSpec::xy("v[k]", "-k"),
+            vec![(5.0, 0.0), (6.0, -1.0), (8.0, -2.0), (1.0, -3.0)],
+        ),
+        // Without x, over the range variable or the indices of a vector.
+        (
+            TraceSpec::function("v[k]"),
+            vec![(0.0, 5.0), (1.0, 6.0), (2.0, 8.0), (3.0, 1.0)],
+        ),
+        (
+            TraceSpec::function("w"),
+            vec![(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)],
+        ),
+    ] {
+        let found = lines_of(&data, trace).unwrap();
+        assert_eq!(found, [expected]);
+    }
+}
+
+#[test]
+fn a_second_range_variable_gives_more_lines() {
+    let found = lines_of(
+        &["x := 0, 0.5 .. 1", "n := 1..2"],
+        TraceSpec::xy("x", "n*x"),
+    );
+    assert_eq!(
+        found.unwrap(),
+        [
+            [(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)],
+            [(0.0, 0.0), (0.5, 1.0), (1.0, 2.0)],
+        ]
+    );
+    let found = lines_of(&["x := -1..1"], TraceSpec::xy("x", "1/x"));
+    assert_eq!(found.unwrap(), [[(-1.0, -1.0)], [(1.0, 1.0)]]);
+}
+
+#[test]
+fn a_plot_names_the_variable_that_is_undefined() {
+    for trace in [
+        TraceSpec::xy("w", "other"),
+        TraceSpec::xy("k", "other"),
+        TraceSpec::xy("other", "w"),
+        TraceSpec::xy("k", "other*k"),
+    ] {
+        let error = lines_of(&["k := 0..2", "w := [1; 2; 3]"], trace).unwrap_err();
+        assert!(error.contains("other"), "{error}");
+    }
+}
+
+#[test]
+fn polar_traces_run_over_range_variables() {
+    let mut env = Environment::new();
+    env.exec(&parse_statement("a := 0..5").unwrap()).unwrap();
+    let mut plot = Plot::polar();
+    plot.add_trace(TraceSpec::polar_xy("1 + a", "a"));
+    let evaluated = evaluate_plot_with_env(&plot, &env, &PlotLimits::default()).unwrap();
+    assert_eq!(evaluated.traces[0].segments[0].len(), 6);
 }

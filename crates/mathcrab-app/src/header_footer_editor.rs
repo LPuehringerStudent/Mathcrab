@@ -19,22 +19,69 @@ use std::borrow::Cow;
 use mathcrab_core::{Expr, Statement};
 use mathcrab_document::{
     HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRichText,
-    HeaderFooterRun, HeaderFooterRunContent, HeaderFooterSet, InlineNode, Paragraph,
-    ParagraphStyle, Position, RichTextDocument, Size, TextAlignment, TextRunStyle,
+    HeaderFooterRun, HeaderFooterRunContent, HeaderFooterSet, InlineNode, Page, Paragraph,
+    ParagraphStyle, Position, RichTextDocument, Size, TextAlignment, TextRunStyle, is_us_paper,
 };
 
+use crate::page_grid::standard_cell_pt;
 use crate::page_presentation::{
-    FINE_GRID_SPACING_PT, HEADER_FOOTER_FIELDS, HeaderFooterBand, HeaderFooterContext,
-    HeaderFooterEntry, HeaderFooterEntryKind, HeaderFooterMathStyles,
+    HEADER_FOOTER_FIELDS, HeaderFooterBand, HeaderFooterContext, HeaderFooterEntry,
+    HeaderFooterEntryKind, HeaderFooterMathStyles,
 };
 use crate::render_bridge::Rect;
 use crate::rich_text_editor::{EmbeddedMathMetrics, RichTextEditor, RichTextMeasurer, RunFont};
 
-/// Spacing of the alignment grid shown in a band, in points.
-pub const HEADER_FOOTER_GRID_PT: f32 = FINE_GRID_SPACING_PT;
+/// The alignment grid shown in a band, in band-local points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BandGrid {
+    /// First grid point (Mathcad's header/footer margins).
+    pub origin: Position,
+    /// Distance between grid points: half a square of the page.
+    pub step: f32,
+    /// Steps between two stronger grid points.
+    pub major: usize,
+}
 
-/// Band-local origin of the alignment grid (Mathcad's header/footer margins).
-pub const HEADER_FOOTER_GRID_ORIGIN: Position = Position { x: 18.0, y: 9.0 };
+impl BandGrid {
+    /// Grid of the bands of `page`.
+    pub fn new(page: Page) -> Self {
+        Self {
+            origin: Position { x: 18.0, y: 9.0 },
+            step: standard_cell_pt(page) / 2.0,
+            major: if is_us_paper(page) { 5 } else { 4 },
+        }
+    }
+
+    /// Mathcad's default insertion point of a header or footer.
+    pub fn insertion_point(self) -> Position {
+        Position {
+            x: self.origin.x,
+            y: self.origin.y + self.step,
+        }
+    }
+
+    /// Nearest grid point.
+    pub fn snap(self, position: Position) -> Position {
+        Position {
+            x: self.snap_x(position.x),
+            y: self.origin.y + self.steps(position.y - self.origin.y).round() * self.step,
+        }
+    }
+
+    /// Nearest grid column.
+    pub fn snap_x(self, x: f32) -> f32 {
+        self.origin.x + self.steps(x - self.origin.x).round() * self.step
+    }
+
+    /// First grid column well to the right of `x`.
+    pub fn column_after(self, x: f32) -> f32 {
+        self.origin.x + (self.steps(x - self.origin.x) + 0.3).ceil() * self.step
+    }
+
+    fn steps(self, length: f32) -> f32 {
+        length / self.step
+    }
+}
 
 /// Smallest width or height an image can be resized to, in points.
 pub const MIN_HEADER_FOOTER_IMAGE_PT: f32 = 6.0;
@@ -544,12 +591,12 @@ pub struct HeaderFooterEditor {
 
 impl HeaderFooterEditor {
     /// Start editing a band with the insertion point at its default place.
-    pub fn new(band: HeaderFooterBand, first_page: bool, page: usize) -> Self {
+    pub fn new(band: HeaderFooterBand, first_page: bool, page: usize, grid: BandGrid) -> Self {
         Self {
             band,
             first_page,
             page,
-            crosshair: Some(default_insertion_point()),
+            crosshair: Some(grid.insertion_point()),
             selected: None,
             edit: None,
             notice: None,
@@ -561,8 +608,8 @@ impl HeaderFooterEditor {
         match (self.first_page, self.band) {
             (false, HeaderFooterBand::Header) => "Header",
             (false, HeaderFooterBand::Footer) => "Footer",
-            (true, HeaderFooterBand::Header) => "First Page Header",
-            (true, HeaderFooterBand::Footer) => "First Page Footer",
+            (true, HeaderFooterBand::Header) => "First page header",
+            (true, HeaderFooterBand::Footer) => "First page footer",
         }
     }
 
@@ -614,14 +661,6 @@ impl HeaderFooterEditor {
             set.different_first_page = true;
         }
         changed
-    }
-}
-
-/// Mathcad's default insertion point of a header or footer.
-pub fn default_insertion_point() -> Position {
-    Position {
-        x: HEADER_FOOTER_GRID_ORIGIN.x,
-        y: HEADER_FOOTER_GRID_ORIGIN.y + HEADER_FOOTER_GRID_PT,
     }
 }
 
@@ -717,9 +756,10 @@ pub fn freeze_entries(
 }
 
 /// Position and box that keep an entry looking the same once it is placed.
-/// Wrapped text keeps its width; a single line only needs its corner.
+/// A box and wrapped text keep their width; a single line only needs its
+/// corner.
 pub fn box_of_entry(entry: &HeaderFooterEntry, band: &Rect) -> (Position, Option<Size>) {
-    let wrapped = entry.kind == HeaderFooterEntryKind::Text && entry.lines > 1;
+    let wrapped = entry.kind == HeaderFooterEntryKind::Text && (entry.boxed || entry.lines > 1);
     let left = if wrapped {
         entry.origin.x
     } else {
@@ -735,17 +775,6 @@ pub fn box_of_entry(entry: &HeaderFooterEntry, band: &Rect) -> (Position, Option
             height: entry.rect.height,
         }),
     )
-}
-
-/// Nearest grid point of a band.
-pub fn snap_to_band_grid(position: Position) -> Position {
-    let snap = |value: f32, origin: f32| {
-        origin + ((value - origin) / HEADER_FOOTER_GRID_PT).round() * HEADER_FOOTER_GRID_PT
-    };
-    Position {
-        x: snap(position.x, HEADER_FOOTER_GRID_ORIGIN.x),
-        y: snap(position.y, HEADER_FOOTER_GRID_ORIGIN.y),
-    }
 }
 
 /// Keep a `size` box at `position` inside a band.
@@ -776,8 +805,12 @@ mod tests {
         )
     }
 
+    fn grid() -> BandGrid {
+        BandGrid::new(Page::default())
+    }
+
     fn typing(set: &mut HeaderFooterSet, first_page: bool) -> HeaderFooterEditor {
-        let mut mode = HeaderFooterEditor::new(HeaderFooterBand::Header, first_page, 0);
+        let mut mode = HeaderFooterEditor::new(HeaderFooterBand::Header, first_page, 0, grid());
         mode.edit = Some(HeaderFooterItemEdit {
             items: Vec::new(),
             position: Some(Position { x: 90.0, y: 30.0 }),
@@ -888,7 +921,7 @@ mod tests {
             ],
             ..HeaderFooterSet::default()
         };
-        let mut mode = HeaderFooterEditor::new(HeaderFooterBand::Header, false, 0);
+        let mut mode = HeaderFooterEditor::new(HeaderFooterBand::Header, false, 0, grid());
         mode.edit = Some(HeaderFooterItemEdit {
             items: vec![0, 2],
             position: None,
@@ -944,13 +977,13 @@ mod tests {
         mode.sync_edit(&mut set);
         assert!(set.different_first_page);
         assert_eq!(set.first_page_header.len(), 1);
-        assert_eq!(mode.label(), "First Page Header");
+        assert_eq!(mode.label(), "First page header");
     }
 
     #[test]
     fn grid_snapping_starts_at_the_band_margin() {
         assert_eq!(
-            snap_to_band_grid(Position { x: 26.0, y: 8.0 }),
+            grid().snap(Position { x: 26.0, y: 8.0 }),
             Position { x: 25.2, y: 9.0 }
         );
         assert_eq!(

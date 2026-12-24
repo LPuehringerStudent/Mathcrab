@@ -7,7 +7,7 @@ use mathcrab_core::{
     Value, format_value,
 };
 use mathcrab_document::mcdx::{McdxError, read_mcdx_bytes};
-use mathcrab_document::{Position, RegionKind, Size};
+use mathcrab_document::{InlineNode, LinkTarget, Position, RegionKind, Size};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -470,4 +470,36 @@ fn unknown_units_and_malformed_supported_shapes_are_reported() {
             expr: Expr::Number(1.0),
         })
     );
+}
+
+#[test]
+fn tags_and_the_links_to_them_come_along() {
+    let ws = parse_regions(
+        r##"
+        <region top="96" left="72" tag="Max load"><math><ml:real>1</ml:real></math></region>
+        <region top="200" left="72"><text><FlowDocument><Paragraph>
+          <Hyperlink NavigateUri="#Max load"><Run>see</Run></Hyperlink>
+          <Hyperlink NavigateUri="other file.mcdx#Max load"><Run>more</Run></Hyperlink>
+        </Paragraph></FlowDocument></text></region>
+        "##,
+    );
+    let block = ws.block_with_tag("Max load").expect("tagged block");
+    assert!(matches!(block.kind, RegionKind::Math(_)));
+    let RegionKind::RichText(document) = &ws.regions()[1].kind else {
+        panic!("rich text");
+    };
+    let links: Vec<LinkTarget> = document.paragraphs[0]
+        .inlines
+        .iter()
+        .filter_map(|inline| match inline {
+            InlineNode::Hyperlink { url, .. } => Some(LinkTarget::parse(url)),
+            _ => None,
+        })
+        .collect();
+    let tag = "Max load".to_string();
+    let file = LinkTarget::File {
+        path: "other file.mcdx".to_string(),
+        tag: Some(tag.clone()),
+    };
+    assert_eq!(links, [LinkTarget::Tag(tag), file]);
 }

@@ -25,16 +25,24 @@ pub enum FunctionBrowserGroup {
     MatrixVector,
     /// Descriptive statistics.
     Statistics,
+    /// Outliers, missing values, ranks, extrema, and principal components.
+    DataAnalysis,
     /// Probability distributions and sampling.
     Probability,
     /// Curve fitting, interpolation, regression, and smoothing.
     CurveFitting,
+    /// Design matrices, screening of factors, and Monte Carlo simulation.
+    DesignOfExperiments,
     /// Root finding and solve-block terminators.
     Solving,
     /// ODE/PDE differential-equation solvers.
     DifferentialEquations,
     /// Fourier transforms, signal windows, and spectral analysis.
     FourierSignal,
+    /// Design and use of digital filters.
+    DigitalFilters,
+    /// Filters, edges, shapes, histograms and colors of images.
+    ImageProcessing,
     /// Financial functions.
     Finance,
     /// String functions.
@@ -55,11 +63,15 @@ impl FunctionBrowserGroup {
         Self::Calculus,
         Self::MatrixVector,
         Self::Statistics,
+        Self::DataAnalysis,
         Self::Probability,
         Self::CurveFitting,
+        Self::DesignOfExperiments,
         Self::Solving,
         Self::DifferentialEquations,
         Self::FourierSignal,
+        Self::DigitalFilters,
+        Self::ImageProcessing,
         Self::Finance,
         Self::String,
         Self::FileAccess,
@@ -75,11 +87,15 @@ impl FunctionBrowserGroup {
             Self::Calculus => "Calculus",
             Self::MatrixVector => "Matrix/Vector",
             Self::Statistics => "Statistics",
+            Self::DataAnalysis => "Data Analysis",
             Self::Probability => "Probability",
             Self::CurveFitting => "Curve Fitting",
+            Self::DesignOfExperiments => "Design of Experiments",
             Self::Solving => "Solving",
             Self::DifferentialEquations => "Differential Equations",
             Self::FourierSignal => "Fourier/Signal",
+            Self::DigitalFilters => "Digital Filters",
+            Self::ImageProcessing => "Image Processing",
             Self::Finance => "Finance",
             Self::String => "String",
             Self::FileAccess => "File Access",
@@ -105,11 +121,15 @@ impl FunctionBrowserGroup {
                 FunctionCategory::Lookup,
             ],
             Self::Statistics => &[FunctionCategory::Statistics],
+            Self::DataAnalysis => &[FunctionCategory::DataAnalysis],
             Self::Probability => &[FunctionCategory::Probability],
             Self::CurveFitting => &[FunctionCategory::Fitting],
+            Self::DesignOfExperiments => &[FunctionCategory::DesignOfExperiments],
             Self::Solving => &[FunctionCategory::Solving],
             Self::DifferentialEquations => &[FunctionCategory::DifferentialEquations],
             Self::FourierSignal => &[FunctionCategory::Signal],
+            Self::DigitalFilters => &[FunctionCategory::Filters],
+            Self::ImageProcessing => &[FunctionCategory::ImageProcessing],
             Self::Finance => &[FunctionCategory::Finance],
             Self::String => &[FunctionCategory::String],
             Self::FileAccess => &[FunctionCategory::FileAccess],
@@ -230,7 +250,7 @@ impl FunctionBrowser {
 /// The query is split on ASCII whitespace; every term must appear
 /// (case-insensitively) in the function name, signature, summary, or category
 /// label. Results preserve registry order and are optionally restricted to one
-/// browser group.
+/// browser group. Alternative spellings of operators are left out.
 pub fn search_functions(
     query: &str,
     group: Option<FunctionBrowserGroup>,
@@ -241,6 +261,7 @@ pub fn search_functions(
         .collect();
     all_function_docs()
         .iter()
+        .filter(|doc| !doc.is_operator_alias())
         .filter(|doc| group.is_none_or(|group| group.contains_category(doc.category)))
         .filter(|doc| {
             if terms.is_empty() {
@@ -363,6 +384,7 @@ mod tests {
             "Calculus",
             "Matrix/Vector",
             "Statistics",
+            "Data Analysis",
             "Probability",
             "Curve Fitting",
             "Solving",

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use mathcrab_units::{
     Dimension, Quantity, UnitError, UnitScale, canonical_si_unit_for_dimension, is_affine_symbol,
-    lookup_unit_scale,
+    lookup_unit_text,
 };
 
 use crate::ast::Expr;
@@ -93,7 +93,7 @@ impl QuantityValue {
             ));
         }
         if let Some(symbol) = &display {
-            let (scale, unit_dim) = lookup_unit_scale(symbol)
+            let (scale, unit_dim) = lookup_unit_text(symbol)
                 .ok_or_else(|| ValueError::Unit(UnitError::UnknownUnit(symbol.clone())))?;
             if unit_dim != dim {
                 return Err(ValueError::DimensionMismatch);
@@ -165,19 +165,20 @@ fn validate_number(number: Number) -> Result<Number, ValueError> {
     }
 }
 
-/// Two-dimensional row-major matrix of scalar values.
+/// Two-dimensional row-major matrix. Its elements are scalars, missing values
+/// or other arrays.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Matrix {
     /// Number of rows; non-zero.
     pub rows: usize,
     /// Number of columns; non-zero.
     pub cols: usize,
-    /// Row-major scalar elements, length `rows * cols`.
+    /// Row-major elements, length `rows * cols`.
     pub data: Vec<Value>,
 }
 
 impl Matrix {
-    /// Validate shape and scalar element kinds.
+    /// Validate the shape and the kinds of the elements.
     pub fn new(rows: usize, cols: usize, data: Vec<Value>) -> Result<Self, ValueError> {
         if rows == 0 || cols == 0 {
             return Err(ValueError::InvalidArgument(
@@ -192,12 +193,33 @@ impl Matrix {
                 cols
             )));
         }
-        if data.iter().any(|v| !is_scalar_element(v)) {
+        if !data.iter().all(is_array_element) {
             return Err(ValueError::InvalidArgument(
-                "matrix elements must be numbers, quantities, booleans or strings".into(),
+                "matrix elements must be numbers, quantities, booleans, strings or arrays".into(),
             ));
         }
         Ok(Self { rows, cols, data })
+    }
+}
+
+fn ident(expr: &Expr) -> Option<&String> {
+    match expr {
+        Expr::Ident(name) => Some(name),
+        _ => None,
+    }
+}
+
+/// Whether an array can hold `value`: a scalar, the missing value `NaN`, a
+/// function or another array.
+pub(crate) fn is_array_element(value: &Value) -> bool {
+    match value {
+        Value::Undefined | Value::Function(_) => true,
+        Value::Vector(items) => items.iter().all(is_array_element),
+        Value::Matrix(matrix) => {
+            matrix.data.len() == matrix.rows * matrix.cols
+                && matrix.data.iter().all(is_array_element)
+        }
+        scalar => is_scalar_element(scalar),
     }
 }
 
@@ -252,7 +274,7 @@ impl RangeValue {
             ));
         }
         if let Some(symbol) = &display {
-            let (scale, unit_dim) = lookup_unit_scale(symbol)
+            let (scale, unit_dim) = lookup_unit_text(symbol)
                 .ok_or_else(|| ValueError::Unit(UnitError::UnknownUnit(symbol.clone())))?;
             if unit_dim != dim {
                 return Err(ValueError::DimensionMismatch);
@@ -537,9 +559,9 @@ impl Value {
 
     /// Construct a validated vector of scalar elements.
     pub fn vector(data: Vec<Value>) -> Result<Self, ValueError> {
-        if data.iter().any(|v| !is_scalar_element(v)) {
+        if !data.iter().all(is_array_element) {
             return Err(ValueError::InvalidArgument(
-                "vector elements must be numbers, quantities, booleans or strings".into(),
+                "vector elements must be numbers, quantities, booleans, strings or arrays".into(),
             ));
         }
         Ok(Self::Vector(data))
@@ -709,13 +731,20 @@ pub fn format_value(value: &Value, opts: &FormatOptions) -> String {
         Value::Range(range) => format_range(range, opts),
         Value::Function(function) => {
             let params = function.params.join(", ");
-            match &function.name {
-                Some(name) => format!("{name}({params})"),
-                None => format!("function({params})"),
-            }
+            // A built-in function as a value only calls itself.
+            let name = match (&function.name, &*function.body) {
+                (Some(name), _) => name,
+                (None, Expr::Call { name, args })
+                    if args.iter().map(ident).eq(function.params.iter().map(Some)) =>
+                {
+                    return name.clone();
+                }
+                _ => "function",
+            };
+            format!("{name}({params})")
         }
         Value::Error(err) => format!("error: {err}"),
-        Value::Undefined => "undefined".to_string(),
+        Value::Undefined => "NaN".to_string(),
     }
 }
 
@@ -731,7 +760,13 @@ pub fn format_value_in_unit(
     unit_symbol: &str,
     opts: &FormatOptions,
 ) -> Result<String, ValueError> {
-    let (scale, unit_dim) = lookup_unit_scale(unit_symbol)
+    if let Some(split) = crate::stdlib::split_mixed_unit(value, unit_symbol) {
+        return split.map(|value| match value {
+            Value::String(text) => text,
+            value => format_value(&value, opts),
+        });
+    }
+    let (scale, unit_dim) = lookup_unit_text(unit_symbol)
         .ok_or_else(|| ValueError::Unit(UnitError::UnknownUnit(unit_symbol.to_string())))?;
     let mut fmt_opts = *opts;
     fmt_opts.use_display_unit = true;
@@ -832,7 +867,8 @@ fn maybe_unicode_exponents(unit: &str, opts: &FormatOptions) -> String {
     }
 }
 
-fn format_unicode_exponents(input: &str) -> String {
+/// Write exponents such as `s^-2` in `input` as `s⁻²`.
+pub fn format_unicode_exponents(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -896,7 +932,7 @@ fn format_quantity(quantity: &QuantityValue, opts: &FormatOptions) -> String {
 
     if opts.use_display_unit {
         if let Some(symbol) = &quantity.display {
-            if let Some((scale, _)) = lookup_unit_scale(symbol) {
+            if let Some((scale, _)) = lookup_unit_text(symbol) {
                 if let Some(converted) = convert_number_to_scale(number, scale) {
                     number = converted;
                     if opts.show_units {
@@ -961,7 +997,7 @@ fn format_range(range: &RangeValue, opts: &FormatOptions) -> String {
 
     if opts.use_display_unit
         && let Some(symbol) = &range.display
-        && let Some((scale, _)) = lookup_unit_scale(symbol)
+        && let Some((scale, _)) = lookup_unit_text(symbol)
         && let Some(converted_start) = convert_number_to_scale(Number::Real(start), scale)
         && let Some(converted_next) = convert_number_to_scale(Number::Real(next_raw), scale)
         && let Some(converted_end) = convert_number_to_scale(Number::Real(end), scale)

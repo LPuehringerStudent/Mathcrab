@@ -25,7 +25,8 @@
   detects an affine display unit on a temperature dimension. `as_quantity()`
   returns legacy `Quantity` only for real, non-affine quantities.
 - `Matrix { rows, cols, data }`: `rows`/`cols` non-zero, `data.len() ==
-  rows * cols`, row-major scalar Values; nested arrays rejected. `Vector` is a
+  rows * cols`, row-major Values: scalars,
+  arrays or `Undefined` (a missing value, `NaN`). `Vector` is a
   1-D `Vec<Value>`.
 - `RangeValue { start, step, end, dim, display }`: finite canonical values, same
   dimension, non-zero step that progresses toward `end`; default ranges choose
@@ -38,7 +39,8 @@
 - `FunctionValue`: `name: Option<String>`, params, `Arc<Expr>` body,
   `Arc<HashMap<String, Value>>` captured lexical snapshot; structural equality.
 - `Value::Error(Box<ValueError>)` and `Value::Undefined` are inert document
-  sentinels. Ordinary evaluation returns `Err(ValueError)` instead. Sentinel
+  sentinels. `Undefined` is the value of the constants `NaN` and `undefined`; an
+  array may hold it, and user functions and `IsNaN` receive it as an argument. Ordinary evaluation returns `Err(ValueError)` instead. Sentinel
   propagation in operators/arrays/functions: `Error` wins over `Undefined`;
   both propagate before type/dimension checks.
 - Constants: `MAX_CALL_DEPTH = 256`, `MAX_RANGE_LEN = 1_000_000`.
@@ -172,7 +174,7 @@
 - Strings are quoted and escaped, vectors `[a, b]`, matrices `[a, b; c, d]`,
   ranges `start, step .. end` with unit display if present, functions
   `name(params)`/`function(params)`, errors `error: ...`, undefined
-  `undefined`. Raw control characters in displayed text are sanitized for
+  `NaN`. Raw control characters in displayed text are sanitized for
   deterministic/safe output (see testkit harness).
 
 ## Required test coverage

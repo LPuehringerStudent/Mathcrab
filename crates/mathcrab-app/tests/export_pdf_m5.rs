@@ -304,10 +304,12 @@ fn bold_and_italic_runs_embed_the_bundled_font_faces() {
                 height: 28.0,
             },
             kind: RegionDisplayKind::Math {
+                look: mathcrab_app::math_look::MathLook::default(),
                 source: "Bold".into(),
                 layout: MathLayout {
                     head: None,
                     body: LayoutBox::Text(Text {
+                        label: None,
                         metrics,
                         text: "Bold heading".into(),
                         font_size: 12.0,
@@ -339,10 +341,12 @@ fn bold_and_italic_runs_embed_the_bundled_font_faces() {
                 height: 28.0,
             },
             kind: RegionDisplayKind::Math {
+                look: mathcrab_app::math_look::MathLook::default(),
                 source: "x".into(),
                 layout: MathLayout {
                     head: Some("f := ".into()),
                     body: LayoutBox::Text(Text {
+                        label: None,
                         metrics,
                         text: "x".into(),
                         font_size: 12.0,
@@ -461,8 +465,7 @@ fn missing_glyphs_and_blank_regions_export_without_panicking() {
 #[test]
 fn worksheet_input_controls_export_as_labelled_pdf_cards() {
     use mathcrab_app::controls::{
-        checkbox_control, combobox_control, default_beam_profile_rows, default_material_options,
-        radiobutton_control, slider_control, textbox_control,
+        DEFAULT_CHOICES, checkbox_control, choice_control, slider_control, textbox_control,
     };
 
     let mut ws = Worksheet::new("Control export");
@@ -484,10 +487,12 @@ fn worksheet_input_controls_export_as_labelled_pdf_cards() {
     );
     ws.add(
         Position { x: 48.0, y: 116.0 },
-        RegionKind::Control(combobox_control(
+        RegionKind::Control(choice_control(
             "profile",
             "Beam profile",
-            default_beam_profile_rows(),
+            mathcrab_document::ChoiceStyle::List,
+            None,
+            &DEFAULT_CHOICES,
             2,
         )),
     );
@@ -497,10 +502,12 @@ fn worksheet_input_controls_export_as_labelled_pdf_cards() {
     );
     ws.add(
         Position { x: 48.0, y: 196.0 },
-        RegionKind::Control(radiobutton_control(
+        RegionKind::Control(choice_control(
             "material",
             "Material",
-            default_material_options(),
+            mathcrab_document::ChoiceStyle::Radio,
+            None,
+            &DEFAULT_CHOICES,
             1,
         )),
     );

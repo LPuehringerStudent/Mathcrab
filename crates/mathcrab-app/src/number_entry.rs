@@ -2,12 +2,14 @@
 //! one click on the stepper does.
 
 /// How the stepper of a number field changes its value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NumberStep {
     /// To the next or previous whole number.
     One,
     /// To the next or previous power of ten.
     Decade,
+    /// By a fixed amount; any number in range is accepted.
+    By(f64),
 }
 
 /// Accepted values of a number field.
@@ -43,11 +45,20 @@ impl NumberRule {
         }
     }
 
+    /// Rule for any number from `min` to `max` with steps of `step`.
+    pub const fn length(min: f64, max: f64, step: f64) -> Self {
+        Self {
+            min,
+            max,
+            step: NumberStep::By(step),
+        }
+    }
+
     /// Read typed text, or explain in one sentence what is accepted.
     pub fn read(&self, text: &str) -> Result<f64, String> {
         parse_number(text)
             .filter(|value| (self.min..=self.max).contains(value))
-            .filter(|value| self.step == NumberStep::Decade || value.fract() == 0.0)
+            .filter(|value| self.step != NumberStep::One || value.fract() == 0.0)
             .ok_or_else(|| self.expectation())
     }
 
@@ -55,6 +66,7 @@ impl NumberRule {
         let (kind, example) = match self.step {
             NumberStep::One => ("whole number", ""),
             NumberStep::Decade => ("number", ", for example 1e-5"),
+            NumberStep::By(_) => ("number", ""),
         };
         format!(
             "Enter a {kind} from {} to {}{example}",
@@ -68,6 +80,16 @@ impl NumberRule {
         let next = match self.step {
             NumberStep::One => value + if up { 1.0 } else { -1.0 },
             NumberStep::Decade => step_decade(value, up),
+            NumberStep::By(step) => {
+                // To the next multiple, without binary rounding noise.
+                let steps = value / step;
+                let steps = if up {
+                    (steps + 1.0e-6).floor() + 1.0
+                } else {
+                    (steps - 1.0e-6).ceil() - 1.0
+                };
+                (steps * step * 1.0e6).round() / 1.0e6
+            }
         };
         next.clamp(self.min, self.max)
     }

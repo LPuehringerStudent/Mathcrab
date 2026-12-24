@@ -3,13 +3,14 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::assume::{AssumptionSet, Condition};
+use crate::assume::{AssumptionSet, Condition, Parity, Sign};
 use crate::canonical::{normalize_budgeted_cancel, normalize_root};
 use crate::command::Simplification;
 use crate::error::{CancelFlag, LimitKind, SymbolicBudget, SymbolicError, checkpoint};
 use crate::exact::ExactRational;
 use crate::expr::{BuiltinFunction, Constant, SymbolicExpr, SymbolicFunction, validate_limits};
 use crate::poly::{Poly, RationalFunction};
+use crate::util::flat_factors;
 
 /// Result of one rule application.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,24 +235,55 @@ fn rewrite_node(
     Ok(changed)
 }
 
-const fn rules(max: &'static (RadicalRule, ExpLogRule)) -> [&'static dyn RewriteRule; 7] {
+const fn rules(max: &'static (RadicalRule, ExpLogRule)) -> [&'static dyn RewriteRule; 11] {
     [
         &RationalCancelRule,
         &ZeroPowerRule,
         &max.0,
         &max.1,
+        &IntegerRule,
+        &SignRule,
+        &NumberPowerRule,
         &TrigSpecialRule,
         &TrigParityRule,
         &PythagoreanRule,
+        &FractionPartRule,
     ]
 }
 
 fn builtin_rules(max_mode: bool) -> &'static [&'static dyn RewriteRule] {
-    static STANDARD: [&dyn RewriteRule; 7] =
+    static STANDARD: [&dyn RewriteRule; 11] =
         rules(&(RadicalRule { max: false }, ExpLogRule { max: false }));
-    static MAX: [&dyn RewriteRule; 7] =
+    static MAX: [&dyn RewriteRule; 11] =
         rules(&(RadicalRule { max: true }, ExpLogRule { max: true }));
     if max_mode { &MAX } else { &STANDARD }
+}
+
+/// `numer(x)` and `denom(x)`.
+#[derive(Debug)]
+struct FractionPartRule;
+
+impl RewriteRule for FractionPartRule {
+    fn id(&self) -> &'static str {
+        "fraction-part"
+    }
+
+    fn apply(
+        &self,
+        expr: &SymbolicExpr,
+        context: &mut RuleContext<'_>,
+    ) -> Result<Option<RewriteResult>, SymbolicError> {
+        let Some((name @ ("numer" | "denom"), [argument])) = crate::special::named_call(expr)
+        else {
+            return Ok(None);
+        };
+        let limits = (context.budget, context.cancel);
+        let part = crate::special::fraction_part(name, argument, limits)?;
+        Ok(part.map(|expr| RewriteResult {
+            expr,
+            conditions: Vec::new(),
+        }))
+    }
 }
 
 fn negate_raw(expr: SymbolicExpr, budget: &SymbolicBudget) -> Result<SymbolicExpr, SymbolicError> {
@@ -261,7 +293,7 @@ fn negate_raw(expr: SymbolicExpr, budget: &SymbolicBudget) -> Result<SymbolicExp
     Ok(SymbolicExpr::Mul(factors))
 }
 
-fn split_negative_argument(
+pub(crate) fn split_negative_argument(
     expr: &SymbolicExpr,
     budget: &SymbolicBudget,
 ) -> Result<Option<SymbolicExpr>, SymbolicError> {
@@ -551,6 +583,27 @@ impl RewriteRule for RadicalRule {
                             base: Box::new(args[0].clone()),
                             exponent: Box::new(SymbolicExpr::Exact(half_rational)),
                         },
+                        conditions: Vec::new(),
+                    }));
+                }
+                // sqrt(13)^3 = 13*sqrt(13)
+                if let SymbolicExpr::Exact(value) = exponent.as_ref()
+                    && let SymbolicExpr::Call {
+                        function: SymbolicFunction::Builtin(BuiltinFunction::Sqrt),
+                        args,
+                    } = base.as_ref()
+                    && let [SymbolicExpr::Exact(inside)] = args.as_slice()
+                    && inside.is_positive()
+                    && let Some(power) = value.as_integer()
+                    && power > 2
+                    && let Ok(half) = i32::try_from(power / 2)
+                {
+                    let outside = inside.pow_i32(half, context.budget)?;
+                    return Ok(Some(RewriteResult {
+                        expr: SymbolicExpr::Mul(vec![
+                            SymbolicExpr::Exact(outside),
+                            (**base).clone(),
+                        ]),
                         conditions: Vec::new(),
                     }));
                 }
@@ -1101,6 +1154,218 @@ impl RewriteRule for TrigSpecialRule {
         };
         Ok(value.map(|expr| RewriteResult {
             expr,
+            conditions: Vec::new(),
+        }))
+    }
+}
+
+/// `sin(π*n) = 0`, `cos(π*n) = (-1)^n` and `(-1)^(2*n) = 1` for integers `n`.
+#[derive(Debug)]
+struct IntegerRule;
+
+/// `term / π`, when that is provably an integer.
+fn half_turns(term: &SymbolicExpr, context: &RuleContext<'_>) -> Option<SymbolicExpr> {
+    let mut rest: Vec<_> = flat_factors(term).into_iter().cloned().collect();
+    let pi = SymbolicExpr::Constant(Constant::Pi);
+    let at = rest.iter().position(|factor| *factor == pi)?;
+    rest.remove(at);
+    // Numbers belong to `TrigSpecialRule`.
+    if rest.iter().all(SymbolicExpr::is_number) {
+        return None;
+    }
+    let turns = if rest.len() == 1 {
+        rest.remove(0)
+    } else {
+        SymbolicExpr::Mul(rest)
+    };
+    context.assumptions.is_integer(&turns).then_some(turns)
+}
+
+/// `(-1)^turns`.
+fn alternating(
+    turns: &SymbolicExpr,
+    context: &RuleContext<'_>,
+) -> Result<SymbolicExpr, SymbolicError> {
+    let minus_one = SymbolicExpr::Exact(ExactRational::new_with_budget(-1, 1, context.budget)?);
+    Ok(match context.assumptions.parity_of(turns) {
+        Some(Parity::Even) => SymbolicExpr::Exact(ExactRational::one()),
+        Some(Parity::Odd) => minus_one,
+        None => SymbolicExpr::Pow {
+            base: Box::new(minus_one),
+            exponent: Box::new(turns.clone()),
+        },
+    })
+}
+
+impl RewriteRule for IntegerRule {
+    fn id(&self) -> &'static str {
+        "integer"
+    }
+
+    fn apply(
+        &self,
+        expr: &SymbolicExpr,
+        context: &mut RuleContext<'_>,
+    ) -> Result<Option<RewriteResult>, SymbolicError> {
+        let changed = |expr| {
+            Ok(Some(RewriteResult {
+                expr,
+                conditions: Vec::new(),
+            }))
+        };
+        let (builtin, args) = match expr {
+            SymbolicExpr::Pow { base, exponent } => {
+                let is_minus_one = matches!(base.as_ref(), SymbolicExpr::Exact(value) if value.as_integer() == Some(-1));
+                if is_minus_one && context.assumptions.parity_of(exponent).is_some() {
+                    return changed(alternating(exponent, context)?);
+                }
+                return Ok(None);
+            }
+            SymbolicExpr::Call {
+                function: SymbolicFunction::Builtin(builtin),
+                args,
+            } => (*builtin, args),
+            _ => return Ok(None),
+        };
+        let shifts_sign = match builtin {
+            BuiltinFunction::Sin | BuiltinFunction::Cos => true,
+            BuiltinFunction::Tan | BuiltinFunction::Cot => false,
+            _ => return Ok(None),
+        };
+        let [argument] = args.as_slice() else {
+            return Ok(None);
+        };
+        let terms = match argument {
+            SymbolicExpr::Add(terms) => terms.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        let mut sign = Vec::new();
+        let mut rest = Vec::new();
+        for term in terms {
+            match half_turns(term, context) {
+                Some(turns) if shifts_sign => sign.push(alternating(&turns, context)?),
+                Some(_) => {}
+                None => rest.push(term.clone()),
+            }
+        }
+        if rest.len() == terms.len() {
+            return Ok(None);
+        }
+        let rest = match rest.len() {
+            0 if builtin == BuiltinFunction::Cot => return Ok(None),
+            0 => SymbolicExpr::Exact(ExactRational::zero()),
+            1 => rest.remove(0),
+            _ => SymbolicExpr::Add(rest),
+        };
+        sign.push(SymbolicExpr::Call {
+            function: SymbolicFunction::Builtin(builtin),
+            args: vec![rest],
+        });
+        changed(SymbolicExpr::Mul(sign))
+    }
+}
+
+/// `|x|`, `sign(x)` and `Φ(x)` where the sign of `x` is known, and
+/// `sign(-x) = -sign(x)`.
+#[derive(Debug)]
+struct SignRule;
+
+impl RewriteRule for SignRule {
+    fn id(&self) -> &'static str {
+        "sign"
+    }
+
+    fn apply(
+        &self,
+        expr: &SymbolicExpr,
+        context: &mut RuleContext<'_>,
+    ) -> Result<Option<RewriteResult>, SymbolicError> {
+        let SymbolicExpr::Call {
+            function: SymbolicFunction::Builtin(builtin),
+            args,
+        } = expr
+        else {
+            return Ok(None);
+        };
+        let [argument] = args.as_slice() else {
+            return Ok(None);
+        };
+        if argument.is_number() {
+            return Ok(None);
+        }
+        let number = |value: i128| {
+            ExactRational::new_with_budget(value, 1, context.budget).map(SymbolicExpr::Exact)
+        };
+        let call = |argument| SymbolicExpr::Call {
+            function: SymbolicFunction::Builtin(*builtin),
+            args: vec![argument],
+        };
+        let sign = context.assumptions.sign_of(argument);
+        let value = match (builtin, sign) {
+            (BuiltinFunction::Abs, Sign::Positive | Sign::NonNegative) => argument.clone(),
+            (BuiltinFunction::Abs, Sign::Negative | Sign::NonPositive) => {
+                negate_raw(argument.clone(), context.budget)?
+            }
+            (BuiltinFunction::Sign | BuiltinFunction::Heaviside, Sign::Positive) => number(1)?,
+            (BuiltinFunction::Sign, Sign::Negative) => number(-1)?,
+            (BuiltinFunction::Heaviside, Sign::Negative) => number(0)?,
+            (BuiltinFunction::Abs | BuiltinFunction::Sign, _) => {
+                let Some(positive) = split_negative_argument(argument, context.budget)? else {
+                    return Ok(None);
+                };
+                if *builtin == BuiltinFunction::Abs {
+                    call(positive)
+                } else {
+                    negate_raw(call(positive), context.budget)?
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(RewriteResult {
+            expr: value,
+            conditions: Vec::new(),
+        }))
+    }
+}
+
+/// `(2*x)^3 = 8*x^3`: a number does not stay inside an integer power.
+#[derive(Debug)]
+struct NumberPowerRule;
+
+impl RewriteRule for NumberPowerRule {
+    fn id(&self) -> &'static str {
+        "number-power"
+    }
+
+    fn apply(
+        &self,
+        expr: &SymbolicExpr,
+        _context: &mut RuleContext<'_>,
+    ) -> Result<Option<RewriteResult>, SymbolicError> {
+        let SymbolicExpr::Pow { base, exponent } = expr else {
+            return Ok(None);
+        };
+        let (SymbolicExpr::Mul(factors), SymbolicExpr::Exact(power)) =
+            (base.as_ref(), exponent.as_ref())
+        else {
+            return Ok(None);
+        };
+        let [number @ SymbolicExpr::Exact(_), rest @ ..] = factors.as_slice() else {
+            return Ok(None);
+        };
+        if !power.is_integer() || rest.is_empty() {
+            return Ok(None);
+        }
+        let raised = |base: SymbolicExpr| SymbolicExpr::Pow {
+            base: Box::new(base),
+            exponent: exponent.clone(),
+        };
+        let rest = match rest {
+            [single] => single.clone(),
+            several => SymbolicExpr::Mul(several.to_vec()),
+        };
+        Ok(Some(RewriteResult {
+            expr: SymbolicExpr::Mul(vec![raised(number.clone()), raised(rest)]),
             conditions: Vec::new(),
         }))
     }

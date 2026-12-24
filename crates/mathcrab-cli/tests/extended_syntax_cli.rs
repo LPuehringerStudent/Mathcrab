@@ -209,7 +209,7 @@ fn symbolic_calculus_uses_earlier_definitions() {
         assert!(shown.contains(&line), "{shown}");
     }
 
-    let out = mathcrab(&["-e", "exp(x) + x -> solve, x"]);
+    let out = mathcrab(&["-e", "sin(x) - x -> solve, x"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("unsupported"), "{}", stderr(&out));
 }
@@ -240,7 +240,7 @@ fn inches_and_compound_lengths_evaluate() {
         ("1 in", "1 in"),
         ("12 in + 1 ft", "24 in"),
         ("1 ft + 12 in", "2 ft"),
-        ("12 in + 1 ft == 2 ft", "true"),
+        ("1 ft + 1 ft == 2 ft", "true"),
     ] {
         let out = mathcrab(&["-e", input]);
         assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));

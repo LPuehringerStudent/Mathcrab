@@ -1,4 +1,4 @@
-//! WP-33 document-region tests: headers/footers, areas, page breaks, images,
+//! WP-33 document-region tests: headers/footers, areas, images,
 //! input tables, solve blocks, includes, and page presentation flags.
 
 use std::fs;
@@ -84,6 +84,8 @@ fn text_region(id: u64, y: f32, text: &str) -> Region {
         optimize: false,
         display_unit: None,
         result_format: None,
+        math_format: mathcrab_document::MathFormat::default(),
+        tag: None,
     }
 }
 
@@ -97,6 +99,8 @@ fn math_region(id: u64, y: f32, statement: Statement) -> Region {
         optimize: false,
         display_unit: None,
         result_format: None,
+        math_format: mathcrab_document::MathFormat::default(),
+        tag: None,
     }
 }
 
@@ -148,6 +152,8 @@ fn full_region_worksheet() -> Worksheet {
         grid_size: GridSize::Fine,
         show_page_frame: true,
         show_hf_grid: true,
+        show_major_grid: false,
+        background: Some([0xfd, 0xf8, 0xec]),
     };
 
     let first_child = worksheet.allocate_region_id().unwrap();
@@ -164,8 +170,6 @@ fn full_region_worksheet() -> Worksheet {
         ],
     };
     worksheet.add(Position { x: 0.0, y: 20.0 }, RegionKind::Area(area));
-
-    worksheet.add(Position { x: 0.0, y: 300.0 }, RegionKind::PageBreak);
 
     worksheet.add(
         Position { x: 40.0, y: 50.0 },
@@ -256,6 +260,7 @@ fn full_region_worksheet() -> Worksheet {
         Position { x: 10.0, y: 600.0 },
         RegionKind::Include(IncludeWorksheet {
             path: "lib/defs.mcrab".into(),
+            copy: None,
         }),
     );
 
@@ -294,7 +299,6 @@ fn all_new_regions_and_flags_round_trip_canonically() {
         "\"field\": \"file_path\"",
         "\"field\": \"saved_date\"",
         "\"kind\": \"area\"",
-        "\"kind\": \"page_break\"",
         "\"kind\": \"image\"",
         "\"kind\": \"table\"",
         "\"kind\": \"solve_block\"",
@@ -509,7 +513,7 @@ fn page_presentation_parsing_and_strict_errors() {
             view_mode: PageViewMode::Draft,
             grid_size: GridSize::Fine,
             show_page_frame: true,
-            show_hf_grid: false,
+            ..PagePresentation::default()
         }
     );
     assert_eq!(PageViewMode::parse("page"), Some(PageViewMode::Page));
@@ -816,7 +820,7 @@ fn area_validation_children_order_and_depth_limits() {
 }
 
 #[test]
-fn table_solve_block_include_and_page_break_validation() {
+fn table_solve_block_and_include_validation() {
     let mut doc = minimal_doc();
     doc["regions"] = json!([{
         "id": 0,
@@ -824,9 +828,8 @@ fn table_solve_block_include_and_page_break_validation() {
         "position": {"x": 0.0, "y": 50.0},
         "kind": "page_break"
     }]);
-    let loaded = parse_doc(&doc).unwrap();
-    assert_eq!(loaded.regions()[0].kind, RegionKind::PageBreak);
-    assert_eq!(loaded.regions()[0].pos.y, 50.0);
+    // Older files with page break markers open without them.
+    assert!(parse_doc(&doc).unwrap().regions().is_empty());
 
     for (columns, rows, expected_path) in [
         (json!([]), json!([]), "regions[0].columns"),
@@ -956,10 +959,6 @@ fn table_solve_block_include_and_page_break_validation() {
     // Unknown fields on each new kind fail closed.
     for (region, expected_path) in [
         (
-            json!({"id":0,"page":0,"position":{"x":0.0,"y":0.0},"kind":"page_break","extra":1}),
-            "regions[0].extra",
-        ),
-        (
             json!({"id":0,"page":0,"position":{"x":0.0,"y":0.0},"kind":"area",
                    "collapsed":false,"height":1.0,"children":[],"extra":1}),
             "regions[0].extra",
@@ -1014,6 +1013,7 @@ fn include_resolution_imports_in_order_and_detects_cycles() {
         Position { x: 0.0, y: 0.0 },
         RegionKind::Include(IncludeWorksheet {
             path: "leaf.mcrab".into(),
+            copy: None,
         }),
     );
     let mid_path = dir.path.join("mid.mcrab");
@@ -1024,6 +1024,7 @@ fn include_resolution_imports_in_order_and_detects_cycles() {
         Position { x: 0.0, y: 0.0 },
         RegionKind::Include(IncludeWorksheet {
             path: "mid.mcrab".into(),
+            copy: None,
         }),
     );
     root.add(
@@ -1034,6 +1035,7 @@ fn include_resolution_imports_in_order_and_detects_cycles() {
         Position { x: 0.0, y: 100.0 },
         RegionKind::Include(IncludeWorksheet {
             path: "mid.mcrab".into(),
+            copy: None,
         }),
     );
     root.region_mut(root.regions()[2].id).unwrap().disable_calc = true;
@@ -1065,6 +1067,7 @@ fn include_resolution_imports_in_order_and_detects_cycles() {
         Position::default(),
         RegionKind::Include(IncludeWorksheet {
             path: "self.mcrab".into(),
+            copy: None,
         }),
     );
     let self_path = dir.path.join("self.mcrab");
@@ -1087,6 +1090,7 @@ fn include_resolution_imports_in_order_and_detects_cycles() {
         Position::default(),
         RegionKind::Include(IncludeWorksheet {
             path: "b.mcrab".into(),
+            copy: None,
         }),
     );
     let mut b = Worksheet::new("b");
@@ -1094,6 +1098,7 @@ fn include_resolution_imports_in_order_and_detects_cycles() {
         Position::default(),
         RegionKind::Include(IncludeWorksheet {
             path: "a.mcrab".into(),
+            copy: None,
         }),
     );
     write_mcrab_path(&a_path, &a).unwrap();
@@ -1115,6 +1120,7 @@ fn include_resolution_imports_in_order_and_detects_cycles() {
         Position::default(),
         RegionKind::Include(IncludeWorksheet {
             path: "nope.mcrab".into(),
+            copy: None,
         }),
     );
     let error = resolve_includes(&missing, &dir.path).unwrap_err();
@@ -1182,6 +1188,7 @@ fn included_worksheet_with_new_regions_resolves() {
         Position::default(),
         RegionKind::Include(IncludeWorksheet {
             path: "leaf.mcrab".into(),
+            copy: None,
         }),
     );
     let resolved = resolve_includes(&root, &dir.path).unwrap();

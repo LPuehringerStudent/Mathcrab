@@ -509,6 +509,7 @@ fn eval_outcome_predicates_and_staged_evaluation_states() {
                 parse_invalid: false,
                 stale_dependency: true,
                 result: Some(Err(EvalError::DivisionByZero)),
+                solution: None,
                 source_revision: 1,
                 uses: Vec::new(),
                 defines: Vec::new(),
@@ -522,6 +523,7 @@ fn eval_outcome_predicates_and_staged_evaluation_states() {
                 parse_invalid: false,
                 stale_dependency: false,
                 result: Some(Ok(Value::Number(Number::Real(3.0)))),
+                solution: None,
                 source_revision: 1,
                 uses: Vec::new(),
                 defines: Vec::new(),
@@ -535,6 +537,7 @@ fn eval_outcome_predicates_and_staged_evaluation_states() {
                 parse_invalid: false,
                 stale_dependency: false,
                 result: Some(Ok(Value::Error(Box::new(EvalError::DivisionByZero)))),
+                solution: None,
                 source_revision: 1,
                 uses: Vec::new(),
                 defines: vec!["d".into()],
@@ -548,6 +551,7 @@ fn eval_outcome_predicates_and_staged_evaluation_states() {
                 parse_invalid: false,
                 stale_dependency: false,
                 result: Some(Ok(Value::Undefined)),
+                solution: None,
                 source_revision: 1,
                 uses: Vec::new(),
                 defines: Vec::new(),
@@ -614,13 +618,13 @@ fn eval_outcome_predicates_and_staged_evaluation_states() {
         other => panic!("expected error on Value::Error definition, got {other:?}"),
     }
 
-    // Value::Undefined formats as "undefined".
+    // A missing value is shown as `NaN`.
     match &displays[4].kind {
         RegionDisplayKind::Math {
             outcome: Some(outcome),
             ..
         } => {
-            assert_eq!(outcome, &EvalOutcome::Value("undefined".into()));
+            assert_eq!(outcome, &EvalOutcome::Value("NaN".into()));
         }
         other => panic!("expected undefined outcome, got {other:?}"),
     }
@@ -666,7 +670,15 @@ fn domain_page_layouts_math_lines_and_region_geometry_boundaries() {
     assert_eq!(stacked[2].height, 0.0);
 
     // Zero baseline falls back to MATH_FONT_SIZE * 0.8 and extends total_height for descenders.
-    let zero_base = math_line_layout(20.0, 4.0, 0.0, false, false, Some(ResultPlacement::Inline));
+    let zero_base = math_line_layout(
+        20.0,
+        4.0,
+        0.0,
+        MATH_FONT_SIZE,
+        false,
+        false,
+        Some(ResultPlacement::Inline),
+    );
     let expected_baseline = MATH_FONT_SIZE * 0.8;
     assert_eq!(zero_base.result_baseline, Some(expected_baseline));
     assert_eq!(
@@ -686,6 +698,7 @@ fn domain_page_layouts_math_lines_and_region_geometry_boundaries() {
         f32::NAN,
         f32::NEG_INFINITY,
         f32::INFINITY,
+        MATH_FONT_SIZE,
         true,
         true,
         Some(ResultPlacement::Below),
@@ -725,6 +738,7 @@ fn domain_page_layouts_math_lines_and_region_geometry_boundaries() {
             parse_invalid: false,
             stale_dependency: false,
             result: None,
+            solution: None,
             source_revision: 1,
             uses: Vec::new(),
             defines: Vec::new(),
@@ -1329,6 +1343,7 @@ fn region_evaluation_outcome_signature_covers_value_shapes_and_ignores_captures(
         parse_invalid: false,
         stale_dependency: false,
         result: Some(Ok(Value::Function(Arc::new(fn_a)))),
+        solution: None,
         source_revision: 1,
         uses: Vec::new(),
         defines: vec!["f".into()],

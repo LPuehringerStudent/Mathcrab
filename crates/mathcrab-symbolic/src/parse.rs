@@ -1,5 +1,7 @@
 //! Canonical parser for expressions, commands and symbolic keywords.
 
+use mathcrab_units::UNIT_MARK;
+
 use crate::assume::parse_assumption_predicates;
 use crate::canonical::normalize_budgeted_cancel;
 use crate::command::{CombineKind, LimitDirection, SymbolicCommand};
@@ -113,12 +115,19 @@ fn lex(
             let mut text = String::new();
             while pos < bytes.len() {
                 let current = input[pos..].chars().next().unwrap_or('\0');
-                if current.is_alphanumeric()
+                let dotted = current == '.'
+                    && (input[pos + 1..].chars().next()).is_some_and(char::is_alphabetic);
+                if dotted
+                    || current.is_alphanumeric()
                     || matches!(current, '_' | '\'' | '′' | '¤')
                     || (current == '∞' && text.ends_with('_'))
                 {
                     text.push(current);
                     pos += current.len_utf8();
+                } else if current == UNIT_MARK {
+                    text.push(current);
+                    pos += current.len_utf8();
+                    break;
                 } else {
                     break;
                 }
@@ -702,13 +711,16 @@ impl<'a> Parser<'a> {
                     self.advance();
                     let token = self.peek();
                     let TokenKind::Ident(modifier) = token.kind.clone() else {
-                        return self.error(&token, "expected combine modifier ln, exp or trig");
+                        return self.error(
+                            &token,
+                            "expected combine modifier atan, exp, ln, log, sincos or sinhcosh",
+                        );
                     };
                     self.advance();
                     CombineKind::from_name(&modifier).ok_or_else(|| {
                         SymbolicError::parse(
                             token.pos + 1,
-                            "expected combine modifier ln, exp or trig",
+                            "expected combine modifier atan, exp, ln, log, sincos or sinhcosh",
                         )
                     })?
                 } else {

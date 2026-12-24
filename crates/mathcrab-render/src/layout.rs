@@ -11,7 +11,8 @@ use std::sync::OnceLock;
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IterationBounds,
-    LimitDirection, LogicalOp, ProgramStep, Statement, SymbolicKeyword,
+    LimitDirection, LogicalOp, NameLabel, NumericEval, ProgramStep, Statement, SymbolicKeyword,
+    literal_subscript,
 };
 
 use crate::geometry::{Baseline, Height, Metrics, Width};
@@ -212,7 +213,11 @@ impl<'a> LayoutOptions<'a> {
     }
 
     fn is_unit_ident(&self, name: &str) -> bool {
-        self.is_unit.is_some_and(|pred| pred(name))
+        // A label settles the question; the worksheet decides otherwise.
+        match NameLabel::of(name) {
+            Some(label) => label == NameLabel::Unit,
+            None => self.is_unit.is_some_and(|pred| pred(name)),
+        }
     }
 }
 
@@ -309,6 +314,18 @@ pub fn layout_statement_with_options(
 ) -> LayoutBox {
     let style = style.normalized();
     let op_gap = Width(style.em(style.operator_gap));
+    let push_numeric_tail = |items: &mut Vec<LayoutBox>, numeric: &NumericEval| {
+        items.push(text_box(
+            "=",
+            style.font_size,
+            TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
+            shaper,
+            None,
+        ));
+        if let Some(unit) = &numeric.unit {
+            items.push(layout_expr(unit, &style, shaper, &options, 0));
+        }
+    };
     match stmt {
         Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
             // A defined name is never a unit, even when it shadows one.
@@ -320,6 +337,18 @@ pub fn layout_statement_with_options(
             };
             let assign = text_box(
                 assign_glyph,
+                style.font_size,
+                TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
+                shaper,
+                None,
+            );
+            let rhs = layout_expr(expr, &style, shaper, &options, 0);
+            row_box(vec![lhs, assign, rhs], op_gap)
+        }
+        Statement::DefineElements { target, expr } => {
+            let lhs = layout_expr(target, &style, shaper, &options, 0);
+            let assign = text_box(
+                ":=",
                 style.font_size,
                 TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
                 shaper,
@@ -416,22 +445,21 @@ pub fn layout_statement_with_options(
                 *last = arrow;
             }
             if let Some(numeric) = numeric {
-                items.push(text_box(
-                    "=",
-                    style.font_size,
-                    TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
-                    shaper,
-                    None,
-                ));
-                if let Some(unit) = &numeric.unit {
-                    items.push(layout_expr(unit, &style, shaper, &options, 0));
-                }
+                push_numeric_tail(&mut items, numeric);
             }
             if items.len() == 1 {
                 items.remove(0)
             } else {
                 row_box(items, op_gap)
             }
+        }
+        Statement::ShownDefinition { base, numeric } => {
+            let mut items = match layout_statement_with_options(base, &style, shaper, options) {
+                LayoutBox::Row(row) => row.children,
+                other => vec![other],
+            };
+            push_numeric_tail(&mut items, numeric);
+            row_box(items, op_gap)
         }
         Statement::Evaluate(expr) => layout_expr(expr, &style, shaper, &options, 0),
     }
@@ -452,6 +480,7 @@ pub fn layout_placeholder(style: &LayoutStyle, slot_id: Option<usize>) -> Layout
         Baseline(style.em(0.75)),
     ));
     LayoutBox::Text(Text {
+        label: None,
         metrics,
         text: PLACEHOLDER_GLYPH.into(),
         font_size: style.font_size,
@@ -596,46 +625,44 @@ fn layout_identifier(
     if name == PLACEHOLDER_TOKEN {
         return layout_placeholder(style, None);
     }
-    let role = if options.is_unit_ident(name) {
-        TextRole::Unit
-    } else {
-        TextRole::Variable
+    let (name, label) = NameLabel::split(name);
+    let text_style = match label {
+        Some(label) => TextStyle::for_label(label, style.italic_identifiers),
+        None if options.is_unit_ident(name) => {
+            TextStyle::for_role(TextRole::Unit, style.italic_identifiers)
+        }
+        None => TextStyle::for_role(TextRole::Variable, style.italic_identifiers),
     };
-    if let Some((base, suffix)) = name.split_once('_')
-        && !base.is_empty()
-        && !suffix.is_empty()
-    {
-        let text_style = TextStyle::for_role(role, style.italic_identifiers);
-        let base_box = text_box(base, style.font_size, text_style, shaper, None);
-        let script_size = style.font_size * style.script_scale;
-        let script_box = text_box(suffix, script_size, text_style, shaper, None);
+    let part = |text: &str, font_size: f32| {
+        let mut run = text_run(text.into(), font_size, text_style, shaper, None);
+        run.label = label;
+        LayoutBox::Text(run)
+    };
+    if let Some((base, suffix)) = literal_subscript(name) {
         return subscript_box(
-            std::boxed::Box::new(base_box),
-            std::boxed::Box::new(script_box),
+            std::boxed::Box::new(part(base, style.font_size)),
+            std::boxed::Box::new(part(suffix, style.font_size * style.script_scale)),
             style,
         );
     }
-    text_box(
-        name,
-        style.font_size,
-        TextStyle::for_role(role, style.italic_identifiers),
-        shaper,
-        None,
-    )
+    part(name, style.font_size)
 }
 
 /// Lay out a function name: built-ins upright, user functions in italics like
 /// any other variable (Prime's `Function` and `Variable` labels).
 #[inline(never)]
 fn layout_function_name(name: &str, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
-    if is_builtin_function(name) {
-        return text_box(
-            name,
-            style.font_size,
-            TextStyle::for_role(TextRole::Function, style.italic_identifiers),
-            shaper,
-            None,
-        );
+    if NameLabel::of(name).is_none() && is_builtin_function(name) {
+        let text_style = TextStyle::for_role(TextRole::Function, style.italic_identifiers);
+        let part = |text: &str, font_size: f32| text_box(text, font_size, text_style, shaper, None);
+        return match name.split_once('.') {
+            Some((base, suffix)) => subscript_box(
+                std::boxed::Box::new(part(base, style.font_size)),
+                std::boxed::Box::new(part(suffix, style.font_size * style.script_scale)),
+                style,
+            ),
+            None => part(name, style.font_size),
+        };
     }
     layout_identifier(name, style, shaper, &LayoutOptions::default())
 }
@@ -643,16 +670,15 @@ fn layout_function_name(name: &str, style: &LayoutStyle, shaper: &dyn TextShaper
 /// True when `name` is spelled exactly like a function of the built-in library.
 pub fn is_builtin_function(name: &str) -> bool {
     static NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let scaled = mathcrab_core::scaled_name(name);
     NAMES
         .get_or_init(|| {
             mathcrab_core::all_function_docs()
                 .iter()
                 .map(|doc| doc.name)
-                // The Dirac impulse only exists in symbolic evaluation.
-                .chain(["Δ"])
                 .collect()
         })
-        .contains(name)
+        .contains(scaled.as_ref())
 }
 
 #[inline(never)]
@@ -1322,6 +1348,7 @@ fn delimiter_box(
         0.0
     };
     LayoutBox::Text(Text {
+        label: None,
         metrics: normalize_metrics(Metrics::new(
             base_metrics.width,
             Height(final_height),
@@ -2595,7 +2622,15 @@ fn text_run(
     source: Option<std::ops::Range<usize>>,
 ) -> Text {
     let font_size = non_negative(font_size);
+    // Labels say what a name means and are never drawn.
+    let (visible, label) = NameLabel::split(&text);
+    let text = if label.is_some() {
+        visible.into()
+    } else {
+        text
+    };
     Text {
+        label,
         metrics: normalize_metrics(shaper.measure(&text, font_size, style)),
         text,
         font_size,

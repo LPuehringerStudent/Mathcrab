@@ -240,7 +240,7 @@ fn definite_integrals_handle_improper_and_singular_ranges() {
     }
     // The end-point difference is finite, the integral is not.
     assert_unsupported("integrate(tan(x), x, 0, pi)");
-    assert_unsupported("integrate(1/(x-1)^2, x, 0, 3)");
+    assert_same("integrate(1/(x-1)^2, x, 0, 3)", "infinity");
     assert_unsupported("integrate(1/(x^2+x-1), x, 0, 1)");
 }
 

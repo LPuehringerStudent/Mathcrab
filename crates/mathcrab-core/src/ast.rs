@@ -1,5 +1,8 @@
 //! Abstract syntax tree for math regions.
 
+mod names;
+
+use crate::label::NameLabel;
 use crate::program::ProgramStep;
 
 /// Expression node in the Mathcrab AST.
@@ -309,6 +312,25 @@ impl Expr {
         Self::operator_call(operator_names::MATRIX_COL, vec![matrix, col])
     }
 
+    /// Name and indices of an expression that may stand left of `:=` to define
+    /// elements of an array: `v[i]`, `M[i, j]` or the column `j` of `M`.
+    pub fn element_target(&self) -> Option<(&str, ElementIndices<'_>)> {
+        match self {
+            Expr::Index { target, indices } => match (&**target, indices.as_slice()) {
+                (Expr::Ident(name), [index]) => Some((name, ElementIndices::One(index))),
+                (Expr::Ident(name), [row, col]) => Some((name, ElementIndices::Two(row, col))),
+                _ => None,
+            },
+            Expr::Call { name, args } if name == operator_names::MATRIX_COL => {
+                match args.as_slice() {
+                    [Expr::Ident(name), col] => Some((name, ElementIndices::Column(col))),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Build a logical xor expression `lhs ⊕ rhs`.
     pub fn xor(lhs: Expr, rhs: Expr) -> Expr {
         Self::operator_call(operator_names::XOR, vec![lhs, rhs])
@@ -366,8 +388,11 @@ pub enum LogicalOp {
 ///
 /// Identifiers start with a letter, `_`, or `°` and continue with
 /// alphanumeric characters, `_`, `°`, or a prime mark (`'` or `′`), so `f'` and
-/// `y''` are names of their own.
+/// `y''` are names of their own. Only built-in functions such as `J0.sc` have a
+/// dot in their name; see [`literal_subscript`]. A name may end with a
+/// [label](crate::label::NameLabel).
 pub fn is_valid_identifier(name: &str) -> bool {
+    let name = crate::label::NameLabel::base(name);
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -383,7 +408,14 @@ pub fn is_valid_identifier(name: &str) -> bool {
             || (ch == '∞' && previous == '_');
         previous = ch;
         valid
-    })
+    }) || name.contains('.') && crate::stdlib::function_doc(name).is_some()
+}
+
+/// The two parts of a name that is drawn with a literal subscript: `F_max` and
+/// `J0.sc` have the subscripts `max` and `sc`.
+pub fn literal_subscript(name: &str) -> Option<(&str, &str)> {
+    let (base, subscript) = name.split_once(['_', '.'])?;
+    (!base.is_empty() && !subscript.is_empty()).then_some((base, subscript))
 }
 
 /// True for language keywords and operator spellings that cannot be used as
@@ -392,6 +424,7 @@ pub fn is_valid_identifier(name: &str) -> bool {
 /// The parser rejects these at parse time; the evaluator also validates
 /// manually constructed AST nodes so malformed definitions never bind.
 pub fn is_reserved_name(name: &str) -> bool {
+    let name = crate::label::NameLabel::base(name);
     name.is_empty()
         || matches!(
             name,
@@ -440,6 +473,17 @@ pub struct SymbolicKeyword {
     pub arguments: Vec<Expr>,
 }
 
+/// Which elements of an array a definition gives values to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ElementIndices<'a> {
+    /// An element of a vector.
+    One(&'a Expr),
+    /// The row and the column of an element of a matrix.
+    Two(&'a Expr, &'a Expr),
+    /// All elements in a column of a matrix.
+    Column(&'a Expr),
+}
+
 /// A single math region: a variable definition (`x := ...`), a function
 /// definition (`f(x, y) := ...`), a global definition (`x ≡ ...`), a symbolic
 /// evaluation (`expr → keyword ...`), or an evaluation (`x =`).
@@ -457,6 +501,16 @@ pub enum Statement {
         /// Name being defined.
         name: String,
         /// Expression to evaluate eagerly.
+        expr: Expr,
+    },
+    /// Define elements of an array: `v[i] := expr`, `M[i, j] := expr`, or a
+    /// column `matcol(M, j) := expr`, for each value of the range variables
+    /// in the indices. Elements in between that have no value become 0.
+    DefineElements {
+        /// The elements: an [`Expr::Index`] of a name, or a
+        /// [column](Expr::matrix_column) of one.
+        target: Expr,
+        /// Expression evaluated once for each element.
         expr: Expr,
     },
     /// Define a user function with lexical capture at this worksheet point.
@@ -495,6 +549,14 @@ pub enum Statement {
         /// Numeric evaluation of the symbolic result, if chained.
         numeric: Option<NumericEval>,
     },
+    /// A definition that also shows its value: `a := expr = [unit]` or
+    /// `a ≡ expr = [unit]`. Build it with [`Statement::with_shown_value`].
+    ShownDefinition {
+        /// The definition.
+        base: Box<Statement>,
+        /// The numeric evaluation behind it.
+        numeric: NumericEval,
+    },
     /// Evaluate an expression without changing the environment.
     Evaluate(Expr),
 }
@@ -518,12 +580,69 @@ pub struct NumericEval {
 }
 
 impl NumericEval {
-    /// Unit symbol such as `km`; `None` without a unit or for a compound one.
-    pub fn unit_symbol(&self) -> Option<&str> {
-        match &self.unit {
-            Some(Expr::Ident(name)) => Some(name),
-            _ => None,
+    /// The unit as text, such as `km` or `kN·m/s^2`; `None` without a unit or
+    /// for an expression that is no product of units.
+    pub fn unit_text(&self) -> Option<String> {
+        unit_text(self.unit.as_ref()?)
+    }
+}
+
+/// Text of a unit expression such as `km` or `kN·m/s^2`. `None` for an
+/// expression other than products, quotients and whole powers of names.
+pub fn unit_text(unit: &Expr) -> Option<String> {
+    let grouped = |expr: &Expr| {
+        let text = unit_text(expr)?;
+        let is_simple = matches!(expr, Expr::Ident(_));
+        Some(if is_simple { text } else { format!("({text})") })
+    };
+    let is_product = |expr: &Expr| matches!(expr, Expr::Binary { op: BinOp::Mul, .. });
+    let is_power = |expr: &Expr| matches!(expr, Expr::Binary { op: BinOp::Pow, .. });
+    let factor = |expr: &Expr| {
+        if is_power(expr) {
+            unit_text(expr)
+        } else {
+            grouped(expr)
         }
+    };
+    match unit {
+        Expr::Ident(name) => Some(NameLabel::base(name).to_string()),
+        Expr::Binary { op, lhs, rhs } => match op {
+            BinOp::Mul => {
+                let lhs = if is_product(lhs) {
+                    unit_text(lhs)?
+                } else {
+                    factor(lhs)?
+                };
+                Some(format!("{lhs}·{}", factor(rhs)?))
+            }
+            BinOp::Div => {
+                let one = matches!(&**lhs, Expr::Number(one) if *one == 1.0);
+                let lhs = if one {
+                    "1".to_string()
+                } else if is_product(lhs) {
+                    unit_text(lhs)?
+                } else {
+                    factor(lhs)?
+                };
+                Some(format!("{lhs}/{}", factor(rhs)?))
+            }
+            BinOp::Pow => {
+                let exponent = whole_number(rhs)?;
+                Some(format!("{}^{exponent}", grouped(lhs)?))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn whole_number(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Number(value) => {
+            (value.fract() == 0.0 && value.abs() < 1000.0).then_some(*value as i64)
+        }
+        Expr::Neg(expr) => whole_number(expr).map(|value| -value),
+        _ => None,
     }
 }
 
@@ -548,6 +667,13 @@ impl Statement {
             (Statement::SymbolicChain { base, .. }, numeric) => {
                 base.with_symbolic(symbolic, numeric)
             }
+            (
+                Statement::ShownDefinition {
+                    base,
+                    numeric: shown,
+                },
+                numeric,
+            ) => base.with_symbolic(symbolic, numeric.or(Some(shown))),
             (Statement::Evaluate(expr) | Statement::SymbolicEval { expr, .. }, None) => {
                 Statement::SymbolicEval {
                     expr,
@@ -569,9 +695,25 @@ impl Statement {
         }
     }
 
-    /// The statement without a chained symbolic evaluation.
+    /// Show the value of a definition of a variable behind it. Other
+    /// statements stay as they are.
+    pub fn with_shown_value(self, numeric: NumericEval) -> Self {
+        match self {
+            Statement::Define { .. }
+            | Statement::GlobalDefine { .. }
+            | Statement::DefineElements { .. } => Statement::ShownDefinition {
+                base: Box::new(self),
+                numeric,
+            },
+            Statement::ShownDefinition { base, .. } => Statement::ShownDefinition { base, numeric },
+            other => other,
+        }
+    }
+
+    /// The statement without the evaluations chained behind it.
     pub fn base(&self) -> &Statement {
         match self {
+            Statement::ShownDefinition { base, .. } => base,
             Statement::SymbolicChain { base, .. } => base.base(),
             other => other,
         }
@@ -582,10 +724,13 @@ impl Statement {
         match self {
             Statement::Define { expr, .. }
             | Statement::GlobalDefine { expr, .. }
+            | Statement::DefineElements { expr, .. }
             | Statement::DefineFunction { body: expr, .. }
             | Statement::SymbolicEval { expr, .. }
             | Statement::Evaluate(expr) => expr,
-            Statement::SymbolicChain { base, .. } => base.expr(),
+            Statement::SymbolicChain { base, .. } | Statement::ShownDefinition { base, .. } => {
+                base.expr()
+            }
         }
     }
 
@@ -598,6 +743,10 @@ impl Statement {
             },
             Statement::GlobalDefine { name, .. } => Statement::GlobalDefine {
                 name: name.clone(),
+                expr,
+            },
+            Statement::DefineElements { target, .. } => Statement::DefineElements {
+                target: target.clone(),
                 expr,
             },
             Statement::DefineFunction { name, params, .. } => Statement::DefineFunction {
@@ -615,8 +764,34 @@ impl Statement {
             Statement::Define { name, .. }
             | Statement::GlobalDefine { name, .. }
             | Statement::DefineFunction { name, .. } => Some(name),
+            Statement::DefineElements { target, .. } => Some(target.element_target()?.0),
             _ => None,
         }
+    }
+
+    /// Names that `clear(x, y)` takes the definitions from.
+    pub fn cleared_names(&self) -> Vec<&str> {
+        self.names_given_to(&["clear"])
+    }
+
+    /// Names that `clear.sym(x, y)` makes unknown to symbolic evaluation only.
+    pub fn symbolically_cleared_names(&self) -> Vec<&str> {
+        self.names_given_to(&["clear.sym", "clear_sym"])
+    }
+
+    /// Arguments of a call that stands alone, if all of them are names.
+    fn names_given_to(&self, functions: &[&str]) -> Vec<&str> {
+        let Statement::Evaluate(Expr::Call { name, args }) = self else {
+            return Vec::new();
+        };
+        if !functions.contains(&NameLabel::base(name)) {
+            return Vec::new();
+        }
+        let names = args.iter().map(|arg| match arg {
+            Expr::Ident(name) => Some(name.as_str()),
+            _ => None,
+        });
+        names.collect::<Option<_>>().unwrap_or_default()
     }
 
     /// The symbolic evaluation of this statement, if it has one.
@@ -643,17 +818,31 @@ impl Statement {
         }
     }
 
-    /// The numeric evaluation chained behind a symbolic one, if any.
+    /// The numeric evaluation chained behind a definition or a symbolic
+    /// evaluation, if any.
     pub fn chained_numeric(&self) -> Option<&NumericEval> {
         match self {
             Statement::SymbolicChain { numeric, .. } => numeric.as_ref(),
+            Statement::ShownDefinition { numeric, .. } => Some(numeric),
             _ => None,
         }
     }
 
+    /// Whether evaluations are chained behind another statement, as in
+    /// `a := expr → expand` or `a := expr =`.
+    pub fn is_chain(&self) -> bool {
+        matches!(
+            self,
+            Statement::SymbolicChain { .. } | Statement::ShownDefinition { .. }
+        )
+    }
+
     /// Whether the statement displays a numeric value (`expr =`).
     pub fn shows_value(&self) -> bool {
-        matches!(self, Statement::Evaluate(_)) || self.chained_numeric().is_some()
+        (matches!(self, Statement::Evaluate(_))
+            && self.cleared_names().is_empty()
+            && self.symbolically_cleared_names().is_empty())
+            || self.chained_numeric().is_some()
     }
 }
 

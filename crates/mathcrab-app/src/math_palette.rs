@@ -331,7 +331,7 @@ pub const OPERATOR_TILES: &[MathTileSection] = &[
         ],
     },
     MathTileSection {
-        title: "Vectors and ranges",
+        title: "Names, vectors and ranges",
         tiles: &[
             tile(
                 "Index",
@@ -345,6 +345,13 @@ pub const OPERATOR_TILES: &[MathTileSection] = &[
                 "Sequence of values from a start to an end",
                 MathEditAction::InsertRange,
             ),
+            MathTile {
+                name: "Subscript",
+                shortcut: "Ctrl+-",
+                hint: "Continue a name as a subscript, or return to the line",
+                action: MathEditAction::ToggleSubscript,
+                setup: &[MathEditAction::InsertChar('x')],
+            },
             tile(
                 "Vector",
                 "",
@@ -355,12 +362,68 @@ pub const OPERATOR_TILES: &[MathTileSection] = &[
     },
 ];
 
+/// Operators of the Matrices menu. `|` is also the determinant of a matrix, and
+/// `[` picks one element; both are in [`OPERATOR_TILES`].
+pub const MATRIX_TILES: &[MathTileSection] = &[MathTileSection {
+    title: "Matrix and vector operators",
+    tiles: &[
+        tile(
+            "Column",
+            "Ctrl+Shift+C",
+            "One column of a matrix",
+            MathEditAction::InsertInfix(InfixKind::MatrixColumn),
+        ),
+        tile(
+            "Cross product",
+            "Ctrl+8",
+            "Cross product of two vectors with three elements",
+            MathEditAction::InsertInfix(InfixKind::Cross),
+        ),
+        tile(
+            "Determinant",
+            "",
+            "Determinant of a square matrix",
+            MathEditAction::InsertPostfix(PostfixKind::Determinant),
+        ),
+        tile(
+            "Inverse",
+            "",
+            "Inverse of a square matrix",
+            MathEditAction::InsertPostfix(PostfixKind::Inverse),
+        ),
+        tile(
+            "Row",
+            "Ctrl+Shift+R",
+            "One row of a matrix",
+            MathEditAction::InsertInfix(InfixKind::MatrixRow),
+        ),
+        tile(
+            "Transpose",
+            "Ctrl+Shift+T",
+            "Swap the rows and columns of a matrix",
+            MathEditAction::InsertPostfix(PostfixKind::Transpose),
+        ),
+        tile(
+            "Vector sum",
+            "",
+            "Sum of all elements of a vector",
+            MathEditAction::InsertPostfix(PostfixKind::VectorSum),
+        ),
+        tile(
+            "Vectorize",
+            "Ctrl+Shift+6",
+            "Apply an expression to each element separately",
+            MathEditAction::InsertPostfix(PostfixKind::Vectorize),
+        ),
+    ],
+}];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn menus() -> [&'static [MathTileSection]; 2] {
-        [CALCULUS_TILES, OPERATOR_TILES]
+    fn menus() -> [&'static [MathTileSection]; 3] {
+        [CALCULUS_TILES, MATRIX_TILES, OPERATOR_TILES]
     }
 
     fn tiles() -> impl Iterator<Item = &'static MathTile> {

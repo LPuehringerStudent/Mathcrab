@@ -114,8 +114,11 @@ fn edits_math_region_with_live_result_undo_redo_and_escape() {
     };
     assert!(parse_error.is_none());
     assert_eq!(outcome, &Some(EvalOutcome::Value("1".into())));
+    let mathcrab_render::LayoutBox::Row(row) = &layout.body else {
+        panic!("the result follows the fraction: {:?}", layout.body);
+    };
     assert!(
-        matches!(layout.body, mathcrab_render::LayoutBox::Fraction(_)),
+        matches!(row.children[0], mathcrab_render::LayoutBox::Fraction(_)),
         "structured fraction layout should update live"
     );
     let label = harness
@@ -213,7 +216,7 @@ fn pointer_clicks_map_through_fraction_layout_to_source_spans() {
     };
 
     let num_point = egui::pos2(
-        region_rect.min.x + region_rect.width() * 0.25,
+        region_rect.min.x + region_rect.width() * 0.15,
         region_rect.min.y + region_rect.height() * 0.25,
     );
     click_at(&mut harness, num_point);
@@ -230,7 +233,7 @@ fn pointer_clicks_map_through_fraction_layout_to_source_spans() {
     );
 
     let den_point = egui::pos2(
-        region_rect.min.x + region_rect.width() * 0.25,
+        region_rect.min.x + region_rect.width() * 0.15,
         region_rect.min.y + region_rect.height() * 0.78,
     );
     click_at(&mut harness, den_point);
@@ -341,6 +344,8 @@ fn ime_preedit_commit_template_clipboard_and_text_regions_are_safe() {
     select_and_edit(&mut harness, "Math region 4:");
     assert_eq!(harness.state().editor().active_source(), Some("(x^2)"));
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    harness.get_by_label("Math").click();
     harness.run();
     harness.get_by_label("Operators").click();
     harness.run();

@@ -7,8 +7,12 @@
 //! `notes/result-formatting.md`, and implements the per-region
 //! [`ResultFormatOverride`] schema from `mathcrab-document`.
 
+use std::collections::BTreeMap;
+
+use crate::struct_editor::structured_unit_layout;
 use mathcrab_core::{
-    BinOp, ComplexForm, Expr, FormatOptions, Number, Value, format_value, lookup_unit_info,
+    BinOp, ComplexForm, Expr, FormatOptions, NameLabel, Number, Value, format_value,
+    lookup_unit_text,
 };
 pub use mathcrab_document::symbolic::symbolic_result_expr;
 use mathcrab_document::{
@@ -34,7 +38,7 @@ pub enum IdentifierLabel {
     Constant,
     /// Function name such as `sin` (upright).
     Function,
-    /// System-defined constant or workspace symbol (bold italic).
+    /// Worksheet setting such as `TOL` (bold).
     System,
     /// Language keyword such as `if` or `true` (bold).
     Keyword,
@@ -55,13 +59,26 @@ impl IdentifierLabel {
     /// Human-readable label for Ribbon buttons and tooltips.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Auto",
+            Self::Auto => "Automatic",
             Self::Variable => "Variable",
             Self::Unit => "Unit",
             Self::Constant => "Constant",
             Self::Function => "Function",
             Self::System => "System",
             Self::Keyword => "Keyword",
+        }
+    }
+
+    /// Typical name with this label, for menus.
+    pub const fn example(self) -> &'static str {
+        match self {
+            Self::Auto => "as Mathcrab reads it",
+            Self::Variable => "x",
+            Self::Unit => "kg",
+            Self::Constant => "π",
+            Self::Function => "sin",
+            Self::System => "TOL",
+            Self::Keyword => "if",
         }
     }
 
@@ -74,8 +91,8 @@ impl IdentifierLabel {
         match self {
             Self::Auto | Self::Function => TextStyle::NORMAL,
             Self::Variable => TextStyle::ITALIC,
-            Self::Unit | Self::Constant | Self::System => TextStyle::BOLD_ITALIC,
-            Self::Keyword => TextStyle::BOLD,
+            Self::Unit | Self::Constant => TextStyle::BOLD_ITALIC,
+            Self::System | Self::Keyword => TextStyle::BOLD,
         }
     }
 
@@ -93,9 +110,44 @@ impl IdentifierLabel {
         }
     }
 
+    /// Label written into a name, `None` for `Auto`.
+    pub const fn name_label(self) -> Option<NameLabel> {
+        Some(match self {
+            Self::Auto => return None,
+            Self::Variable => NameLabel::Variable,
+            Self::Unit => NameLabel::Unit,
+            Self::Constant => NameLabel::Constant,
+            Self::Function => NameLabel::Function,
+            Self::System => NameLabel::System,
+            Self::Keyword => NameLabel::Keyword,
+        })
+    }
+
+    /// `name` with this label in place of the one it has.
+    pub fn on(self, name: &str) -> String {
+        match self.name_label() {
+            Some(label) => label.apply(name),
+            None => NameLabel::base(name).to_string(),
+        }
+    }
+
     /// True when this label is an explicit override rather than `Auto`.
     pub const fn is_explicit(self) -> bool {
         !matches!(self, Self::Auto)
+    }
+}
+
+impl From<Option<NameLabel>> for IdentifierLabel {
+    fn from(label: Option<NameLabel>) -> Self {
+        match label {
+            None => Self::Auto,
+            Some(NameLabel::Variable) => Self::Variable,
+            Some(NameLabel::Unit) => Self::Unit,
+            Some(NameLabel::Constant) => Self::Constant,
+            Some(NameLabel::Function) => Self::Function,
+            Some(NameLabel::System) => Self::System,
+            Some(NameLabel::Keyword) => Self::Keyword,
+        }
     }
 }
 
@@ -142,7 +194,7 @@ pub fn auto_label(text: &str, context: LabelContext<'_>) -> IdentifierLabel {
         LabelContext::Constant => IdentifierLabel::Constant,
         LabelContext::Function => IdentifierLabel::Function,
         LabelContext::Identifier(_) => {
-            if matches!(trimmed, "π" | "pi" | "e" | "∞") {
+            if matches!(trimmed, "π" | "pi" | "e" | "∞" | "NaN" | "undefined") {
                 IdentifierLabel::Constant
             } else {
                 IdentifierLabel::Variable
@@ -152,17 +204,7 @@ pub fn auto_label(text: &str, context: LabelContext<'_>) -> IdentifierLabel {
 }
 
 /// Resolve the visual [`TextStyle`] for an identifier token.
-pub fn resolved_label_style(
-    text: &str,
-    is_identifier: bool,
-    is_unit: bool,
-    explicit: Option<IdentifierLabel>,
-) -> TextStyle {
-    if let Some(label) = explicit
-        && label.is_explicit()
-    {
-        return label.text_style();
-    }
+pub fn resolved_label_style(text: &str, is_identifier: bool, is_unit: bool) -> TextStyle {
     if is_unit {
         return IdentifierLabel::Unit.text_style();
     }
@@ -233,8 +275,9 @@ pub fn format_value_in_unit_with_result_format(
 ) -> Result<String, String> {
     match value {
         Value::Quantity(quantity) => {
-            let info = lookup_unit_info(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
-            if info.dim != quantity.dim {
+            let (_, dim) =
+                lookup_unit_text(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
+            if dim != quantity.dim {
                 return Err("incompatible units".into());
             }
             let converted = convert_number_to_unit(quantity.value, unit)?;
@@ -249,8 +292,9 @@ pub fn format_value_in_unit_with_result_format(
             Ok(out)
         }
         Value::Number(number) => {
-            let info = lookup_unit_info(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
-            if !info.dim.is_dimensionless() {
+            let (_, dim) =
+                lookup_unit_text(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
+            if !dim.is_dimensionless() {
                 return Err("incompatible units".into());
             }
             let converted = convert_number_to_unit(*number, unit)?;
@@ -309,8 +353,9 @@ fn convert_value_to_unit(
 ) -> Result<Value, String> {
     match value {
         Value::Quantity(quantity) => {
-            let info = lookup_unit_info(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
-            if info.dim != quantity.dim {
+            let (_, dim) =
+                lookup_unit_text(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
+            if dim != quantity.dim {
                 return Err("incompatible units".into());
             }
             let converted = convert_number_to_unit(quantity.value, unit)?;
@@ -330,9 +375,9 @@ fn convert_value_to_unit(
 }
 
 fn convert_number_to_unit(number: Number, unit: &str) -> Result<Number, String> {
-    let info = lookup_unit_info(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
-    let re = info.scale.from_si(number.re());
-    let im = info.scale.from_si(number.im());
+    let (scale, _) = lookup_unit_text(unit).ok_or_else(|| format!("unknown unit {unit:?}"))?;
+    let re = scale.from_si(number.re());
+    let im = scale.from_si(number.im());
     if !re.is_finite() || !im.is_finite() {
         return Err("non-finite converted value".into());
     }
@@ -346,7 +391,7 @@ fn format_quantity_with_format(
     let mut number = quantity.value;
     let suffix = if format.unit.format_units {
         if let Some(symbol) = &quantity.display {
-            if lookup_unit_info(symbol).is_some() {
+            if lookup_unit_text(symbol).is_some() {
                 let converted = convert_number_to_unit(number, symbol);
                 if let Ok(converted) = converted {
                     number = converted;
@@ -363,8 +408,29 @@ fn format_quantity_with_format(
     } else {
         None
     };
+    join_unit(number, suffix.as_deref(), format)
+}
+
+/// Format `quantity` as a multiple of `factor` SI units, which are written as
+/// `unit`.
+pub fn format_quantity_with_unit_text(
+    quantity: &mathcrab_core::QuantityValue,
+    factor: f64,
+    unit: &str,
+    format: &ResultFormat,
+) -> String {
+    let value = quantity.value;
+    let number = Number::complex(value.re() / factor, value.im() / factor).unwrap_or(value);
+    join_unit(
+        number,
+        Some(&mathcrab_core::format_unicode_exponents(unit)),
+        format,
+    )
+}
+
+fn join_unit(number: Number, unit: Option<&str>, format: &ResultFormat) -> String {
     let mut rendered = format_number_with_format(number, format);
-    if let Some(unit) = suffix {
+    if let Some(unit) = unit {
         // Mathcad Prime wraps complex and exponential/scientific mantissas in
         // parentheses before a unit (`(2.207 · 10³) J`, `(3 + 4i) V`).
         let needs_parens = matches!(number, Number::Complex(c) if c.re != 0.0)
@@ -373,7 +439,7 @@ fn format_quantity_with_format(
             rendered = format!("({rendered}) {unit}");
         } else {
             rendered.push(' ');
-            rendered.push_str(&unit);
+            rendered.push_str(unit);
         }
     }
     rendered
@@ -864,6 +930,8 @@ pub struct FormattedMatrix {
     pub total_cols: usize,
     /// Whether nested arrays should expand.
     pub expand_nested_arrays: bool,
+    /// Grids of the visible cells that are arrays, by position in `cells`.
+    pub nested: BTreeMap<usize, FormattedMatrix>,
     /// True when the source value was a 1D vector.
     pub is_vector: bool,
 }
@@ -944,7 +1012,16 @@ impl FormattedMatrix {
             let mut row_boxes = Vec::with_capacity(self.cols);
             for col in 0..self.cols {
                 let cell = self.cell(row, col).unwrap_or("");
-                row_boxes.push(formatted_result_layout(cell, style, shaper));
+                row_boxes.push(match self.nested.get(&(row * self.cols + col)) {
+                    Some(grid) if self.expand_nested_arrays => grid.to_layout(style, shaper),
+                    Some(grid) => text_box(
+                        &format!("[{}×{}]", grid.total_rows, grid.total_cols),
+                        style.font_size,
+                        TextStyle::NORMAL,
+                        shaper,
+                    ),
+                    None => formatted_result_layout(cell, style, shaper),
+                });
             }
             rows.push(row_boxes);
         }
@@ -1138,6 +1215,7 @@ impl FormattedMatrix {
 
 fn spacer_box(width: f32) -> LayoutBox {
     LayoutBox::Text(Text {
+        label: None,
         metrics: Metrics::new(Width(width.max(0.0)), Height::ZERO, Baseline::ZERO),
         text: "".into(),
         font_size: 0.0,
@@ -1181,6 +1259,7 @@ fn heading_text_box(
         (raw_width, raw_height, raw_baseline)
     };
     LayoutBox::Text(Text {
+        label: None,
         metrics: Metrics::new(
             Width(width.max(0.0)),
             Height(height.max(0.0)),
@@ -1221,11 +1300,25 @@ fn formatted_matrix_from_values(
         (0, 0, rows, cols)
     };
     let mut cells = Vec::with_capacity(visible_rows * visible_cols);
+    let mut nested = BTreeMap::new();
+    // The visible part that was chosen belongs to the outer array.
+    let mut nested_format = *format;
+    nested_format.matrix.offset = TableCoordinate::default();
+    nested_format.matrix.size = TableSize::default();
     for row in 0..visible_rows {
         for col in 0..visible_cols {
             let source_row = row_start + row;
             let source_col = col_start + col;
             let value = data.get(source_row * cols + source_col);
+            if let Some(value) = value
+                && let Some(grid) =
+                    FormattedMatrix::from_value_with_unit(value, &nested_format, display_unit)
+            {
+                let text = grid.flat_text();
+                nested.insert(cells.len(), grid);
+                cells.push(text);
+                continue;
+            }
             let text = match value {
                 Some(Value::Quantity(quantity)) => {
                     let cell_format = *format;
@@ -1254,6 +1347,7 @@ fn formatted_matrix_from_values(
         total_rows,
         total_cols,
         expand_nested_arrays: format_matrix.expand_nested_arrays,
+        nested,
         is_vector: cols == 1 && total_rows > 1,
     }
 }
@@ -1263,8 +1357,8 @@ fn format_quantity_converted(
     unit: &str,
     format: &ResultFormat,
 ) -> Option<String> {
-    let info = lookup_unit_info(unit)?;
-    if info.dim != quantity.dim {
+    let (_, dim) = lookup_unit_text(unit)?;
+    if dim != quantity.dim {
         return None;
     }
     let converted = convert_number_to_unit(quantity.value, unit).ok()?;
@@ -1294,6 +1388,7 @@ fn delimiter_box(
         base_metrics.baseline.0.clamp(0.0, height)
     };
     LayoutBox::Text(Text {
+        label: None,
         metrics: Metrics::new(
             base_metrics.width,
             Height(height.max(0.0)),
@@ -1331,6 +1426,7 @@ fn text_box(text: &str, font_size: f32, style: TextStyle, shaper: &dyn TextShape
         0.0
     };
     LayoutBox::Text(Text {
+        label: None,
         metrics: Metrics::new(Width(width), Height(height), Baseline(baseline)),
         text: text.into(),
         font_size,
@@ -1412,7 +1508,7 @@ pub fn combine_with_result(
     })
 }
 
-/// Concrete [`ResultFormat`] edit produced by the Math Formatting Ribbon tab.
+/// Concrete [`ResultFormat`] edit produced by the Results Ribbon tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultFormatEdit {
     /// Set the number style override.
@@ -1706,6 +1802,54 @@ pub fn result_format_from_legacy_options(opts: &FormatOptions) -> ResultFormat {
     fmt
 }
 
+/// Unit text with exponents as `^2` instead of in small raised digits.
+pub(crate) fn plain_exponents(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut raised = false;
+    for ch in text.chars() {
+        let digit = "⁰¹²³⁴⁵⁶⁷⁸⁹⁻"
+            .chars()
+            .zip("0123456789-".chars())
+            .find_map(|(small, digit)| (small == ch).then_some(digit));
+        if digit.is_some() && !raised {
+            out.push('^');
+        }
+        raised = digit.is_some();
+        out.push(digit.unwrap_or(ch));
+    }
+    out
+}
+
+/// `(kg·m)/s^2` for `m·kg·s^-2`; any other text stays as it is.
+fn unit_as_fraction(unit: &str) -> String {
+    let (below, above): (Vec<&str>, Vec<&str>) =
+        unit.split('·').partition(|factor| factor.contains("^-"));
+    if below.is_empty() || unit.contains(['/', '(', ' ']) {
+        return unit.to_string();
+    }
+    let below: Vec<String> = below
+        .iter()
+        .map(|factor| {
+            let factor = factor.replace("^-", "^");
+            factor.strip_suffix("^1").unwrap_or(&factor).to_string()
+        })
+        .collect();
+    // The kilogram comes first, as in `kg·m`.
+    let (mass, others): (Vec<&str>, Vec<&str>) = above
+        .into_iter()
+        .partition(|factor| factor.starts_with("kg"));
+    let above = [mass, others].concat();
+    let above = if above.is_empty() {
+        "1".to_string()
+    } else {
+        above.join("·")
+    };
+    match below.as_slice() {
+        [one] => format!("({above})/{one}"),
+        many => format!("({above})/({})", many.join("·")),
+    }
+}
+
 /// Construct a cancellation-friendly canonical source fragment for tests.
 pub fn canonical_expr_text(expr: &Expr) -> String {
     match expr {
@@ -1756,6 +1900,10 @@ pub fn formatted_result_layout(
         .unwrap_or(trimmed);
     if trimmed.is_empty() {
         return text_box("", style.font_size, TextStyle::NORMAL, shaper);
+    }
+    // Text stays as it is, even if there are units or operators in it.
+    if trimmed.starts_with('"') {
+        return text_box(trimmed, style.font_size, TextStyle::NORMAL, shaper);
     }
     // Parenthesized numeric core followed by a unit: `(2.207 · 10³) J`.
     if let Some(close) = matching_outer_paren(trimmed) {
@@ -2163,6 +2311,11 @@ fn formatted_generic_layout(text: &str, style: &LayoutStyle, shaper: &dyn TextSh
 }
 
 fn formatted_unit_layout(text: &str, style: &LayoutStyle, shaper: &dyn TextShaper) -> LayoutBox {
+    if let Some(layout) =
+        structured_unit_layout(&unit_as_fraction(&plain_exponents(text)), style, shaper)
+    {
+        return layout;
+    }
     let mut children: Vec<LayoutBox> = Vec::new();
     let mut token = String::new();
     let chars: Vec<char> = text.chars().collect();
@@ -2536,7 +2689,7 @@ mod tests {
             Some(Radix::Hexadecimal)
         );
         assert_eq!(region.result_format.as_ref().unwrap().precision, Some(2));
-        assert_eq!(ws.result_format, ResultFormat::default());
+        assert_eq!(ws.result_format, ResultFormat::for_new_worksheets());
         let effective = effective_result_format(&ws, Some(id));
         assert_eq!(effective.radix, Radix::Hexadecimal);
         assert_eq!(effective.precision, 2);
@@ -2683,6 +2836,36 @@ mod tests {
         };
         let grid = FormattedMatrix::from_value(&matrix, &override_fmt).unwrap();
         assert_eq!(grid.flat_text(), "[0.3, 2207; 735.8, 2]");
+    }
+
+    #[test]
+    fn inner_arrays_are_drawn_in_full_or_as_their_size() {
+        let inner = Value::vector(vec![Value::Number(Number::Real(1.0)); 2]).unwrap();
+        let outer = Value::vector(vec![inner, Value::Undefined]).unwrap();
+        let shaper = mathcrab_render::DeterministicShaper::default();
+        let layout = |format: &ResultFormat| {
+            let grid = FormattedMatrix::from_value(&outer, format).unwrap();
+            assert_eq!(grid.flat_text(), "[[1; 1]; NaN]");
+            format!("{:?}", grid.to_layout(&LayoutStyle::default(), &shaper))
+        };
+        assert!(layout(&ResultFormat::default()).contains("[2×1]"));
+        assert!(!layout(&ResultFormat::for_new_worksheets()).contains("[2×1]"));
+    }
+
+    #[test]
+    fn text_in_a_result_is_not_a_formula() {
+        for text in ["\"(-) Avg\"", "\"Level of A\"", "\"2 m - 3\""] {
+            let layout = formatted_result_layout(
+                text,
+                &LayoutStyle::default(),
+                &mathcrab_render::DeterministicShaper::default(),
+            );
+            let LayoutBox::Text(found) = layout else {
+                panic!("{text}: {layout:?}");
+            };
+            assert_eq!(found.text, text);
+            assert_eq!(found.style, TextStyle::NORMAL);
+        }
     }
 
     #[test]

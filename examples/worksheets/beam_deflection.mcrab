@@ -1638,7 +1638,7 @@
           "style": "lines",
           "line_style": "solid",
           "thickness": 2.0,
-          "symbol": "circle",
+          "symbol": "none",
           "symbol_size": 3.0,
           "color": [31, 119, 180, 255],
           "x_axis": 0,
@@ -1667,7 +1667,7 @@
         "line_style": "solid"
       },
       "background": {
-        "color": [255, 255, 255, 255]
+        "color": null
       },
       "legend": {
         "visible": false,
@@ -1735,7 +1735,7 @@
           "style": "lines",
           "line_style": "solid",
           "thickness": 2.0,
-          "symbol": "circle",
+          "symbol": "none",
           "symbol_size": 3.0,
           "color": [255, 127, 14, 255],
           "x_axis": 0,
@@ -1764,7 +1764,7 @@
         "line_style": "solid"
       },
       "background": {
-        "color": [255, 255, 255, 255]
+        "color": null
       },
       "legend": {
         "visible": false,
@@ -1832,7 +1832,7 @@
           "style": "lines",
           "line_style": "solid",
           "thickness": 2.0,
-          "symbol": "circle",
+          "symbol": "none",
           "symbol_size": 3.0,
           "color": [44, 160, 44, 255],
           "x_axis": 0,
@@ -1861,7 +1861,7 @@
         "line_style": "solid"
       },
       "background": {
-        "color": [255, 255, 255, 255]
+        "color": null
       },
       "legend": {
         "visible": false,

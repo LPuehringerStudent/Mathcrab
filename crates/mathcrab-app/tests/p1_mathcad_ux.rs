@@ -363,14 +363,6 @@ fn text_table_area_plot_shortcuts_follow_mathcad_prime_12_mapping() {
         harness.run();
         assert_eq!(harness.state().tab_count(), 2);
         assert_eq!(harness.state().active_tab_index(), 1);
-        harness.key_press(egui::Key::F9);
-        harness.run();
-        assert!(
-            harness
-                .state()
-                .status_notice()
-                .is_some_and(|notice| notice.contains("recalculated"))
-        );
     }
 
     let _ = fs::remove_dir_all(dir);
@@ -479,6 +471,37 @@ fn plain_drag_marquee_selects_regions_and_space_or_middle_drag_pans() {
         pressed: true,
         modifiers: egui::Modifiers::NONE,
     });
+    harness.step();
+    let selection =
+        |harness: &Harness<'_, MathcrabApp>| harness.state().view_model().selection_ids();
+    // The selection follows the rubber band both ways while it is dragged.
+    harness.hover_at(first_rect.max);
+    harness.step();
+    assert_eq!(selection(&harness), vec![first]);
+    harness.hover_at(end);
+    harness.step();
+    assert_eq!(selection(&harness), vec![first, second]);
+    harness.hover_at(start);
+    harness.step();
+    assert!(selection(&harness).is_empty());
+    harness.hover_at(end);
+    harness.step();
+    // Esc gives the selection up, and letting go afterwards changes nothing.
+    harness.key_press(egui::Key::Escape);
+    harness.step();
+    assert!(selection(&harness).is_empty());
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    harness.event(button(end, false));
+    harness.step();
+    assert!(selection(&harness).is_empty());
+    harness.hover_at(start);
+    harness.step();
+    harness.event(button(start, true));
     harness.step();
     harness.hover_at(end);
     harness.step();
@@ -675,7 +698,7 @@ fn committed_failing_evaluation_keeps_trailing_equals_compact_error_and_full_too
     let mut ws = Worksheet::new("Failing");
     let id = ws.add(
         Position { x: 72.0, y: 72.0 },
-        RegionKind::Math(parse("k * 2")),
+        RegionKind::Math(parse("q * 2")),
     );
     let mut harness = build_harness(app_with_worksheet(&dir, "fail.mcrab", &ws));
 
@@ -719,7 +742,7 @@ fn committed_failing_evaluation_keeps_trailing_equals_compact_error_and_full_too
     assert!(!*editing);
     assert!(
         outcome.as_ref().is_some_and(EvalOutcome::is_error),
-        "undefined k should be an error: {outcome:?}"
+        "undefined q should be an error: {outcome:?}"
     );
     assert!(
         display.bounds.width < 240.0,
@@ -779,10 +802,12 @@ fn symbolic_menu_keyword_takes_typed_argument_and_math_shortcuts_remap() {
     harness.run();
     assert_eq!(harness.state().editing_region(), Some(id));
 
-    // Ctrl+. opens the keyword stack; clicking `parfrac` from the palette must
+    // Ctrl+. opens the keyword list; choosing `parfrac` from it must
     // let the next token typed become its argument (`parfrac(x)`), not
     // `parfracx`.
     harness.key_press_modifiers(set_ctrl(&harness), egui::Key::Period);
+    harness.run();
+    harness.event(egui::Event::Text("p".into()));
     harness.run();
     harness.get_by_label("parfrac").click();
     harness.run();
@@ -866,7 +891,7 @@ fn symbolic_evaluation_seeds_upstream_scalars_and_user_functions() {
     );
     let call = ws.add(
         Position { x: 72.0, y: 200.0 },
-        RegionKind::Math(parse("f(r) + 3 -> explicit, r")),
+        RegionKind::Math(parse("f(r) + 3 -> explicit, f")),
     );
     let harness = build_harness(app_with_worksheet(&dir, "seeds.mcrab", &ws));
     assert_eq!(
@@ -877,19 +902,19 @@ fn symbolic_evaluation_seeds_upstream_scalars_and_user_functions() {
     assert_eq!(math_outcome(&harness, function), None);
     assert_eq!(
         math_outcome(&harness, explicit_scalar),
-        Some(EvalOutcome::Value("7".into())),
+        Some(EvalOutcome::Value("2^2 + 3".into())),
         "upstream a := 2 should feed explicit, a"
     );
     assert_eq!(
         math_outcome(&harness, call),
-        Some(EvalOutcome::Value("r^2 + 4".into())),
-        "upstream f(t) := t^2 + 1 should expand f(r) before evaluation"
+        Some(EvalOutcome::Value("r^2 + 1 + 3".into())),
+        "upstream f(t) := t^2 + 1 should put its body in place of f(r)"
     );
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
-fn error_navigation_selects_failing_region_and_clears_stale_status_notice() {
+fn error_navigation_selects_failing_region() {
     let dir = temp_dir("error-nav");
     let mut ws = Worksheet::new("Error nav");
     let failing = ws.add(
@@ -898,16 +923,7 @@ fn error_navigation_selects_failing_region_and_clears_stale_status_notice() {
     );
     let mut harness = build_harness(app_with_worksheet(&dir, "errnav.mcrab", &ws));
 
-    harness.key_press(egui::Key::F5);
-    harness.run();
-    assert!(
-        harness
-            .state()
-            .status_notice()
-            .is_some_and(|notice| notice.contains("recalculated"))
-    );
-
-    harness.get_by_label("Calculation").click();
+    harness.get_by_label("Calculate").click();
     harness.run();
     harness.get_by_label("Next Error").click();
     harness.run();
@@ -929,7 +945,7 @@ fn error_navigation_selects_failing_region_and_clears_stale_status_notice() {
 }
 
 #[test]
-fn unit_system_none_is_available_in_math_and_calculation_menus() {
+fn unit_system_none_can_be_chosen_and_is_saved() {
     let dir = temp_dir("unit-none");
     let mut ws = Worksheet::new("Units none");
     ws.add(
@@ -945,16 +961,8 @@ fn unit_system_none_is_available_in_math_and_calculation_menus() {
     );
     let mut harness = build_harness(app);
 
-    harness.get_by_label("Math").click();
+    harness.get_by_label("Calculate").click();
     harness.run();
-    harness.get_by_label("Units").click();
-    harness.run();
-    for label in ["SI", "USCS", "CGS", "None", "Custom"] {
-        assert!(
-            harness.query_by_label(label).is_some(),
-            "Math Units menu missing {label}"
-        );
-    }
     harness.get_by_label("None").click();
     harness.run();
     assert_eq!(harness.state().unit_system(), UnitSystemSetting::None);
@@ -969,13 +977,13 @@ fn unit_system_none_is_available_in_math_and_calculation_menus() {
         Some("none")
     );
 
-    harness.get_by_label("Calculation").click();
+    harness.get_by_label("Calculate").click();
     harness.run();
-    assert!(harness.query_by_label("Unit System").is_some());
+    assert!(harness.query_by_label("Unit system group").is_some());
     for label in ["SI", "USCS", "CGS", "None", "Custom"] {
         assert!(
             harness.query_by_label(label).is_some(),
-            "Calculation Units menu missing {label}"
+            "Unit System group is missing {label}"
         );
     }
     harness.get_by_label("SI").click();
@@ -1016,11 +1024,11 @@ fn chrome_keeps_primary_actions_reachable_in_narrow_windows() {
         let calculate = harness.get_by_label("F5 Calculate").rect();
         let shortcuts = harness.get_by_label("? Shortcuts (F1)").rect();
         assert!(calculate.max.x <= shortcuts.min.x && shortcuts.max.x <= width);
-        // The Document tab drops labels rather than overflowing from 1000 px on.
-        let last_group = harness.get_by_label("Align Bottom").rect();
+        // Every tab fits from 1200 px on; narrower windows scroll sideways.
+        let last_control = harness.get_by_label("Show border").rect();
         assert!(
-            width < 1000.0 || last_group.max.x <= width,
-            "Arrange group clips at {width}px: {last_group:?}"
+            width < 1200.0 || last_control.max.x <= width,
+            "Page tab clips at {width}px: {last_control:?}"
         );
     }
     assert!(

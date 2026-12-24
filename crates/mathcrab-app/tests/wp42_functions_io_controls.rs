@@ -8,11 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use mathcrab_app::app::MathcrabApp;
 use mathcrab_app::controls::{
-    self, DataImportKind, checkbox_control, combobox_control, default_beam_profile_rows,
-    default_material_options, radiobutton_control, slider_control, textbox_control,
+    self, DataImportKind, checkbox_control, choice_control, slider_control, textbox_control,
 };
 use mathcrab_app::document_regions::DocumentRegionKind;
 use mathcrab_app::domain::RegionDisplayKind;
@@ -21,7 +20,8 @@ use mathcrab_app::ribbon_model::RibbonTab;
 use mathcrab_app::startup::StartupOptions;
 use mathcrab_core::{Number, Value};
 use mathcrab_document::{
-    IncludeWorksheet, Page, Position, RegionKind, Size, Worksheet, read_mcrab_path, to_mcrab_string,
+    ChoiceStyle, IncludeWorksheet, Page, Position, RegionKind, Size, Worksheet, read_mcrab_path,
+    to_mcrab_string,
 };
 use mathcrab_parser::parse_statement;
 use mathcrab_plot::{AxisSpec, Color, TraceSpec};
@@ -101,6 +101,9 @@ fn real_number(app: &MathcrabApp, id: u64) -> f64 {
     }
 }
 
+const PROFILES: [(&str, f64); 3] = [("IPE 100", 10.3), ("IPE 160", 20.1), ("IPE 200", 28.5)];
+const MATERIALS: [(&str, f64); 2] = [("Steel S235", 235.0), ("Aluminium 6061", 276.0)];
+
 #[test]
 fn functions_ribbon_tab_searchable_browser_and_template_insert_headless() {
     let dir = temp_dir("functions-browser");
@@ -108,41 +111,12 @@ fn functions_ribbon_tab_searchable_browser_and_template_insert_headless() {
     let path = write_worksheet(&dir, "functions.mcrab", &ws);
     let mut harness = build_harness(app_for_path(&dir, &path));
 
-    // Functions tab replaces its band with the All Functions toggle and all
-    // 15 categorized dropdowns backed by the FunctionDoc registry.
-    harness.get_by_label("Functions").click();
+    harness.get_by_label("Math").click();
     harness.run();
-    assert_eq!(harness.state().ribbon_tab(), RibbonTab::Functions);
-    for label in [
-        "All Functions",
-        "Trig",
-        "Hyperbolic",
-        "Special/Bessel",
-        "Calculus",
-        "Matrix/Vector",
-        "Statistics",
-        "Probability",
-        "Curve Fitting",
-        "Solving",
-        "Differential Equations",
-        "Fourier/Signal",
-        "Finance",
-        "String",
-        "File Access",
-        "General",
-    ] {
-        let node = harness
-            .query_by_label(label)
-            .unwrap_or_else(|| panic!("Functions ribbon missing {label}"));
-        assert!(
-            node.rect().max.x <= 1280.0,
-            "Functions ribbon control {label} overflowed 1280px: {:?}",
-            node.rect()
-        );
-    }
+    assert_eq!(harness.state().ribbon_tab(), RibbonTab::Math);
 
     // Toggle the side panel open via the Ribbon button.
-    harness.get_by_label("All Functions").click();
+    harness.get_by_label("All functions").click();
     harness.run();
     assert!(harness.state().functions_browser_open());
     assert!(harness.query_by_label("Search functions").is_some());
@@ -164,13 +138,12 @@ fn functions_ribbon_tab_searchable_browser_and_template_insert_headless() {
         harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search functions");
     search.set_text_value_accesskit("atan2");
     harness.run();
+    let hint = harness.get_by_label("atan2").accesskit_node().description();
     assert!(
-        harness.query_by_label("atan2(▯, ▯)").is_some()
-            || harness.query_by_label("atan2(x, y)").is_some(),
-        "browser should show atan2 signature"
+        hint.is_some_and(|hint| hint.contains("atan2(x, y)")),
+        "browser should show the atan2 signature"
     );
-    assert_eq!(harness.get_all_by_label("Insert").count(), 1);
-    harness.get_by_label("Insert").click();
+    harness.get_by_label("atan2").click();
     harness.run();
 
     let editing = harness
@@ -242,6 +215,7 @@ fn input_output_ribbon_reads_csv_include_reload_and_cycle_status() {
         Position { x: 72.0, y: 72.0 },
         RegionKind::Include(IncludeWorksheet {
             path: "lib.mcrab".into(),
+            copy: None,
         }),
     );
     let result_id = root.add(
@@ -269,26 +243,25 @@ fn input_output_ribbon_reads_csv_include_reload_and_cycle_status() {
     assert!(include_status.is_loaded(), "{include_status:?}");
     assert_eq!(include_status.definitions(), 1);
 
-    harness.get_by_label("Input/Output").click();
+    harness.get_by_label("Insert").click();
     harness.run();
-    assert_eq!(harness.state().ribbon_tab(), RibbonTab::InputOutput);
+    assert_eq!(harness.state().ribbon_tab(), RibbonTab::Insert);
     for label in [
-        "Import CSV…",
-        "Import Excel…",
-        "Include Worksheet…",
-        "Reload Includes",
+        "CSV data…",
+        "Excel data…",
+        "Worksheet…",
         "Slider",
-        "CheckBox",
-        "ComboBox",
-        "TextBox",
-        "RadioButton",
+        "Check box",
+        "Drop-down",
+        "Input field",
+        "Radio buttons",
     ] {
         let node = harness
             .query_by_label(label)
-            .unwrap_or_else(|| panic!("Input/Output ribbon missing {label}"));
+            .unwrap_or_else(|| panic!("Insert tab missing {label}"));
         assert!(
             node.rect().max.x <= 1280.0,
-            "Input/Output ribbon control {label} overflowed 1280px: {:?}",
+            "Insert tab control {label} overflowed 1280px: {:?}",
             node.rect()
         );
     }
@@ -339,6 +312,7 @@ fn input_output_ribbon_reads_csv_include_reload_and_cycle_status() {
         Position::default(),
         RegionKind::Include(IncludeWorksheet {
             path: "cycle_b.mcrab".into(),
+            copy: None,
         }),
     );
     write_worksheet(&dir, "cycle_a.mcrab", &cycle_a);
@@ -347,6 +321,7 @@ fn input_output_ribbon_reads_csv_include_reload_and_cycle_status() {
         Position::default(),
         RegionKind::Include(IncludeWorksheet {
             path: "cycle_a.mcrab".into(),
+            copy: None,
         }),
     );
     write_worksheet(&dir, "cycle_b.mcrab", &cycle_b);
@@ -355,6 +330,7 @@ fn input_output_ribbon_reads_csv_include_reload_and_cycle_status() {
         Position { x: 72.0, y: 72.0 },
         RegionKind::Include(IncludeWorksheet {
             path: "cycle_a.mcrab".into(),
+            copy: None,
         }),
     );
     let cycle_path = write_worksheet(&dir, "cycle_root.mcrab", &cycle_root);
@@ -415,10 +391,12 @@ fn controls_worksheet() -> (
     );
     let combo_id = ws.add(
         Position { x: 48.0, y: 106.0 },
-        RegionKind::Control(combobox_control(
+        RegionKind::Control(choice_control(
             "profile",
             "Beam profile",
-            default_beam_profile_rows(),
+            ChoiceStyle::DropDown,
+            Some("cm^2"),
+            &PROFILES,
             2,
         )),
     );
@@ -428,10 +406,12 @@ fn controls_worksheet() -> (
     );
     let radio_id = ws.add(
         Position { x: 48.0, y: 180.0 },
-        RegionKind::Control(radiobutton_control(
+        RegionKind::Control(choice_control(
             "material",
             "Material",
-            default_material_options(),
+            ChoiceStyle::Radio,
+            Some("MPa"),
+            &MATERIALS,
             0,
         )),
     );
@@ -599,7 +579,7 @@ fn interactive_controls_render_and_drive_live_downstream_recalculation() {
 
     // CheckBox toggles boolean state and downstream conditional math.
     harness
-        .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Enabled")
+        .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Enabled (enabled)")
         .click();
     harness.run();
     let RegionKind::Control(checkbox) = &harness
@@ -623,7 +603,7 @@ fn interactive_controls_render_and_drive_live_downstream_recalculation() {
         .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Beam profile (profile)")
         .click();
     harness.run();
-    harness.get_by_label("IPE 100  —  10.3 cm^2").click();
+    harness.get_by_label("IPE 100").click();
     harness.run();
     let RegionKind::Control(combo) = &harness
         .state()
@@ -637,7 +617,7 @@ fn interactive_controls_render_and_drive_live_downstream_recalculation() {
     };
     assert!(matches!(
         combo.kind,
-        mathcrab_document::ControlKind::ComboBox { selected: 0, .. }
+        mathcrab_document::ControlKind::Choice { selected: 0, .. }
     ));
     let profile_after = real_number(harness.state(), profile_n_id);
     assert!(
@@ -668,10 +648,7 @@ fn interactive_controls_render_and_drive_live_downstream_recalculation() {
 
     // RadioButton selection updates the material yield strength.
     harness
-        .get_by_role_and_label(
-            egui::accesskit::Role::RadioButton,
-            "Aluminium 6061  —  276 MPa",
-        )
+        .get_by_role_and_label(egui::accesskit::Role::RadioButton, "Aluminium 6061")
         .click();
     harness.run();
     let RegionKind::Control(radio) = &harness
@@ -686,7 +663,7 @@ fn interactive_controls_render_and_drive_live_downstream_recalculation() {
     };
     assert!(matches!(
         radio.kind,
-        mathcrab_document::ControlKind::RadioButton { selected: 1, .. }
+        mathcrab_document::ControlKind::Choice { selected: 1, .. }
     ));
     let material_after = real_number(harness.state(), material_n_id);
     assert!(
@@ -695,7 +672,7 @@ fn interactive_controls_render_and_drive_live_downstream_recalculation() {
     );
 
     // Input controls can also be inserted from the Input/Output Ribbon band.
-    harness.get_by_label("Input/Output").click();
+    harness.get_by_label("Insert").click();
     harness.run();
     let inserted = harness
         .state_mut()
@@ -712,7 +689,7 @@ fn interactive_controls_render_and_drive_live_downstream_recalculation() {
             .kind,
         RegionKind::Control(_)
     ));
-    // Inserted default variable avoids colliding with the existing `load`.
+    // A new control has no name yet, so it cannot replace the existing `load`.
     let RegionKind::Control(inserted_control) = &harness
         .state()
         .document()
@@ -723,7 +700,7 @@ fn interactive_controls_render_and_drive_live_downstream_recalculation() {
     else {
         panic!("inserted control");
     };
-    assert_eq!(inserted_control.variable, "load_2");
+    assert_eq!(inserted_control.variable, "");
 
     // Vertical slider keeps its bounds/orientation when authored directly.
     let vertical =
@@ -745,4 +722,211 @@ fn interactive_controls_render_and_drive_live_downstream_recalculation() {
         }
     ));
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn control_of(app: &MathcrabApp, id: u64) -> &mathcrab_document::ControlRegion {
+    match &app.document().worksheet.region(id).unwrap().kind {
+        RegionKind::Control(control) => control,
+        other => panic!("expected a control, got {other:?}"),
+    }
+}
+
+fn slider_of(app: &MathcrabApp, id: u64) -> (f64, f64, f64) {
+    match control_of(app, id).kind {
+        mathcrab_document::ControlKind::Slider {
+            min, max, value, ..
+        } => (min, max, value),
+        ref other => panic!("expected a slider, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_new_slider_is_set_up_in_its_panel_and_drives_math_while_it_is_dragged() {
+    use egui::accesskit::Role;
+    use mathcrab_app::ribbon_model::InputControlTool;
+
+    let dir = temp_dir("slider-panel");
+    let path = dir.join("sheet.mcrab");
+    let mut ws = Worksheet::new("Slider panel");
+    let slider = mathcrab_app::controls::new_control(InputControlTool::Slider);
+    let id = ws.add(Position { x: 72.0, y: 72.0 }, RegionKind::Control(slider));
+    let double = ws.add(Position { x: 72.0, y: 400.0 }, math("F*2="));
+    fs::write(&path, to_mcrab_string(&ws).unwrap()).unwrap();
+    let mut harness = build_harness(app_for_path(&dir, &path));
+    // Neutral, and no error although it has no name.
+    assert_eq!(harness.state().sheet().state_summary().errors, 0);
+    harness.state_mut().select_region(id);
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    let control = control_of(harness.state(), id);
+    assert_eq!(
+        (control.variable.as_str(), control.label.as_str()),
+        ("", "")
+    );
+    assert_eq!(slider_of(harness.state(), id), (0.0, 100.0, 0.0));
+
+    // The keyboard starts in the name.
+    let set = |harness: &mut egui_kittest::Harness<'_, MathcrabApp>, field: &str, text: &str| {
+        let node = harness.get_by_role_and_label(Role::TextInput, field);
+        node.focus();
+        harness.run();
+        let node = harness.get_by_role_and_label(Role::TextInput, field);
+        node.set_text_value_accesskit(text);
+        harness.run();
+    };
+    set(&mut harness, "Name", "F");
+    set(&mut harness, "Unit", "kN");
+    // The largest value may not be below the smallest.
+    set(&mut harness, "Maximum", "-5");
+    set(&mut harness, "Label", "");
+    assert_eq!(slider_of(harness.state(), id), (0.0, 100.0, 0.0));
+    assert!(
+        harness
+            .query_by_label_contains("The maximum has to be larger")
+            .is_some()
+    );
+    set(&mut harness, "Maximum", "50");
+    harness.get_by_label("Done").click();
+    harness.run();
+    assert!(harness.query_by_label("Done").is_none());
+    assert_eq!(control_of(harness.state(), id).variable, "F");
+    assert_eq!(slider_of(harness.state(), id), (0.0, 50.0, 0.0));
+
+    // The result follows while the button is still down.
+    let track = harness.get_by_role_and_label(Role::Slider, "F").rect();
+    harness.drag_at(track.left_center());
+    harness.run();
+    harness.hover_at(track.center());
+    harness.run();
+    assert_eq!(slider_of(harness.state(), id).2, 25.0);
+    let Value::Quantity(force) = evaluated_value(harness.state(), double) else {
+        panic!("a force expected");
+    };
+    assert!((force.value.re() - 50_000.0).abs() < 1e-6);
+    harness.drop_at(track.center());
+    harness.run();
+
+    // Dragging and the settings are one step each for undo.
+    assert!(harness.state_mut().undo());
+    assert_eq!(slider_of(harness.state(), id), (0.0, 50.0, 0.0));
+    assert!(harness.state_mut().undo());
+    assert_eq!(control_of(harness.state(), id).variable, "");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_name_in_front_of_a_control_can_be_hidden() {
+    let dir = temp_dir("hide-control-name");
+    let path = dir.join("sheet.mcrab");
+    let mut ws = Worksheet::new("Hidden name");
+    let id = ws.add(
+        Position { x: 72.0, y: 72.0 },
+        RegionKind::Control(checkbox_control("wind", "Include wind", true, true)),
+    );
+    let used = ws.add(Position { x: 72.0, y: 200.0 }, math("wind*3="));
+    fs::write(&path, to_mcrab_string(&ws).unwrap()).unwrap();
+    let mut harness = build_harness(app_for_path(&dir, &path));
+    let name = "Name of Include wind (wind)";
+    assert!(harness.query_by_label(name).is_some());
+    harness.state_mut().select_region(id);
+    assert!(harness.state_mut().toggle_selected_control_name());
+    harness.run();
+    assert!(harness.query_by_label(name).is_none());
+    assert!(control_of(harness.state(), id).hide_name);
+    assert_eq!(real_number(harness.state(), used), 3.0);
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn chosen_row(app: &MathcrabApp, id: u64) -> usize {
+    match control_of(app, id).kind {
+        mathcrab_document::ControlKind::Choice { selected, .. } => selected,
+        ref other => panic!("expected choices, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_table_pasted_from_a_spreadsheet_gives_the_chosen_row_to_the_math() {
+    use egui::accesskit::Role;
+    use mathcrab_app::ribbon_model::InputControlTool;
+
+    let dir = temp_dir("choice-table");
+    let path = dir.join("sheet.mcrab");
+    let mut ws = Worksheet::new("Beams");
+    let mut control = mathcrab_app::controls::new_control(InputControlTool::ListBox);
+    control.variable = "beam".into();
+    let id = ws.add(Position { x: 72.0, y: 72.0 }, RegionKind::Control(control));
+    let area = ws.add(Position { x: 72.0, y: 500.0 }, math("beam[0]/(1cm^2)="));
+    let inertia = ws.add(Position { x: 72.0, y: 540.0 }, math("beam[1]/(1cm^4)="));
+    fs::write(&path, to_mcrab_string(&ws).unwrap()).unwrap();
+    let mut harness = build_harness(app_for_path(&dir, &path));
+    harness.state_mut().select_region(id);
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::TextInput, "Choice 1")
+        .focus();
+    harness.run();
+    let table = "Profile\tA [cm^2]\tI [cm^4]\r\nIPE 100\t10,3\t171\r\nIPE 160\t20,1\t869\r\nIPE 200\t28,5\t1943\r\n";
+    harness.event(egui::Event::Paste(table.into()));
+    harness.run();
+    // It counts at once, before the field is left.
+    assert_eq!(real_number(harness.state(), area).round(), 10.0);
+    harness.get_by_label("Done").click();
+    harness.run();
+
+    let list = harness.get_by_role_and_label(Role::ListBox, "beam").rect();
+    let third = egui::pos2(list.center().x, list.bottom() - 6.0);
+    harness.drag_at(third);
+    harness.run();
+    harness.drop_at(third);
+    harness.run();
+    assert_eq!(chosen_row(harness.state(), id), 2);
+    assert!((real_number(harness.state(), area) - 28.5).abs() < 1e-9);
+    assert!((real_number(harness.state(), inertia) - 1943.0).abs() < 1e-6);
+    // The arrow keys choose too, and stop at the ends.
+    for (key, row) in [
+        (egui::Key::ArrowUp, 1),
+        (egui::Key::Home, 0),
+        (egui::Key::ArrowUp, 0),
+        (egui::Key::End, 2),
+        (egui::Key::ArrowDown, 2),
+    ] {
+        harness.key_press(key);
+        harness.run();
+        assert_eq!(chosen_row(harness.state(), id), row, "{key:?}");
+    }
+
+    let saved = to_mcrab_string(&harness.state().document().worksheet).unwrap();
+    fs::write(&path, saved).unwrap();
+    let reopened = read_mcrab_path(&path).unwrap();
+    assert_eq!(reopened, harness.state().document().worksheet);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_button_calculates_even_when_that_is_done_by_hand() {
+    use egui::accesskit::Role;
+    use mathcrab_app::ribbon_model::InputControlTool;
+
+    let dir = temp_dir("push-button");
+    let path = dir.join("sheet.mcrab");
+    let mut ws = Worksheet::new("Button");
+    let mut button = mathcrab_app::controls::new_control(InputControlTool::Button);
+    button.variable = "go".into();
+    button.label = "Start".into();
+    ws.add(Position { x: 72.0, y: 72.0 }, RegionKind::Control(button));
+    let used = ws.add(Position { x: 72.0, y: 200.0 }, math("go+10="));
+    fs::write(&path, to_mcrab_string(&ws).unwrap()).unwrap();
+    let mut harness = build_harness(app_for_path(&dir, &path));
+    assert_eq!(real_number(harness.state(), used), 10.0);
+    harness.state_mut().set_auto_calculation(false);
+    harness.run();
+    for expected in [11.0, 10.0] {
+        harness.get_by_role_and_label(Role::Button, "Start").click();
+        harness.run();
+        assert_eq!(real_number(harness.state(), used), expected);
+    }
+    let _ = fs::remove_dir_all(dir);
 }

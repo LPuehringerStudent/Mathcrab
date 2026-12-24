@@ -48,12 +48,18 @@ rfd = "0.18.0"
 directories = "6.0.0"
 # PNG/JPEG decoding for the app icon, image regions and PDF export.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+# Unpacks the word lists of the spell check. The .mcdx reader uses it as well.
+flate2 = "1.1.0"
 # Preserves the Custom worksheet unit-system marker in worksheet metadata.
 serde_json = "1"
 
+# Draws the title bar on Wayland desktops that leave it to the application, such
+# as GNOME. Only the feature is needed; the version must match the one of eframe.
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30.13", default-features = false, features = ["wayland-csd-adwaita"] }
+
 [dev-dependencies]
 egui_kittest = "0.38.1"
-flate2 = "1.1.0"
 
 [lints]
 workspace = true

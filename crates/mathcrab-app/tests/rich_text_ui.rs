@@ -1,5 +1,5 @@
 //! Headless UI, persistence and vector PDF tests for WP-39 rich text,
-//! the Text Formatting Ribbon tab, hyperlinks, inline embedded math and
+//! the Text Ribbon tab, hyperlinks, inline embedded math and
 //! Find & Replace.
 
 use std::fs;
@@ -239,20 +239,20 @@ fn rich_text_toolbar_shortcuts_ribbon_formatting_and_live_embedded_math() {
     };
     assert!(style.bold && style.italic && style.underline);
 
-    // Text Formatting Ribbon tab exposes styling, paragraph and style controls
+    // Text Ribbon tab exposes styling, paragraph and style controls
     // and every required control fits the 1280px window.
-    harness.get_by_label("Text Formatting").click();
+    harness.get_by_label("Text").click();
     harness.run();
     let ribbon_labels = [
         "Styles: Normal",
-        "Clear Formatting",
+        "Clear formatting",
         "B",
         "I",
         "U",
         "S",
         "x₂",
         "x²",
-        "A Color",
+        "Text color",
         "Highlight",
         "Left",
         "Center",
@@ -263,20 +263,18 @@ fn rich_text_toolbar_shortcuts_ribbon_formatting_and_live_embedded_math() {
         "Indent +",
         "Indent −",
         "Link…",
-        "Embedded Math",
-        "Find…",
-        "Replace…",
+        "Embedded math",
     ];
     let mut rightmost = 0.0_f32;
     for label in ribbon_labels {
         let rect = harness
             .query_by_label(label)
-            .unwrap_or_else(|| panic!("missing Text Formatting ribbon control: {label}"))
+            .unwrap_or_else(|| panic!("missing Text ribbon control: {label}"))
             .rect();
         rightmost = rightmost.max(rect.max.x);
         assert!(
             rect.max.x <= 1280.0,
-            "Text Formatting control {label} clips: {}",
+            "Text control {label} clips: {}",
             rect.max.x
         );
     }
@@ -316,7 +314,7 @@ fn rich_text_toolbar_shortcuts_ribbon_formatting_and_live_embedded_math() {
     );
     assert_eq!(document.paragraphs[0].style.indent_level, 1);
 
-    harness.get_by_label("A Color").click();
+    harness.get_by_label("Text color").click();
     harness.run();
     harness.get_by_label("Dark Red").click();
     harness.run();
@@ -335,7 +333,7 @@ fn rich_text_toolbar_shortcuts_ribbon_formatting_and_live_embedded_math() {
     assert_eq!(style.highlight.as_deref(), Some("#ffff00"));
 
     // Clear formatting then undo restores the formatting transaction.
-    harness.get_by_label("Clear Formatting").click();
+    harness.get_by_label("Clear formatting").click();
     harness.run();
     let document = match rich_display(&harness, rich_id) {
         RegionDisplayKind::RichText { document, .. } => document,
@@ -713,7 +711,7 @@ fn hyperlink_dialog_find_replace_panel_and_replace_all_undo() {
     // Escape cancels the dialog and leaves the existing link untouched.
     harness.key_press(egui::Key::Escape);
     harness.run();
-    assert!(harness.query_by_label("Hyperlink").is_none());
+    assert!(harness.query_by_label("Insert link").is_none());
     let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
         panic!("rich text display");
     };
@@ -970,7 +968,7 @@ fn hyperlink_dialog_enter_in_display_field_and_escape_cancel() {
     harness.run();
     harness.key_press(egui::Key::Enter);
     harness.run();
-    assert!(harness.query_by_label("Hyperlink").is_none());
+    assert!(harness.query_by_label("Insert link").is_none());
 
     let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
         panic!("rich text display");
@@ -1013,7 +1011,7 @@ fn hyperlink_dialog_enter_in_display_field_and_escape_cancel() {
     harness.run();
     harness.key_press(egui::Key::Escape);
     harness.run();
-    assert!(harness.query_by_label("Hyperlink").is_none());
+    assert!(harness.query_by_label("Insert link").is_none());
     let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
         panic!("rich text display");
     };
@@ -1062,10 +1060,10 @@ fn color_swatch_grids_work_in_dark_and_light_themes() {
             egui::Key::A,
         );
         harness.run();
-        harness.get_by_label("Text Formatting").click();
+        harness.get_by_label("Text").click();
         harness.run();
 
-        harness.get_by_label("A Color").click();
+        harness.get_by_label("Text color").click();
         harness.run();
         assert!(harness.query_by_label("Automatic").is_some());
         let color_name = match theme {
@@ -1087,9 +1085,18 @@ fn color_swatch_grids_work_in_dark_and_light_themes() {
             harness.state().status_error()
         );
 
+        harness.get_by_label("Background").click();
+        harness.run();
+        harness.get_by_label("Light Blue").click();
+        harness.run();
+        let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
+            panic!("rich text display");
+        };
+        assert_eq!(document.background.as_deref(), Some("#d9e8f6"));
+
         harness.get_by_label("Highlight").click();
         harness.run();
-        assert!(harness.query_by_label("No Highlight").is_some());
+        assert!(harness.query_by_label("No highlight").is_some());
         harness.get_by_label("Yellow").click();
         harness.run();
         let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
@@ -1102,7 +1109,7 @@ fn color_swatch_grids_work_in_dark_and_light_themes() {
 
         harness.get_by_label("Highlight").click();
         harness.run();
-        harness.get_by_label("No Highlight").click();
+        harness.get_by_label("No highlight").click();
         harness.run();
         let RegionDisplayKind::RichText { document, .. } = rich_display(&harness, rich_id) else {
             panic!("rich text display");
@@ -1575,25 +1582,12 @@ fn rich_text_typing_undo_and_redo_round_trip() {
 }
 
 #[test]
-fn ribbon_tabs_follow_prime12_order_and_fit_1280px() {
+fn ribbon_tabs_keep_their_order_and_fit_1280px() {
     let dir = temp_dir("ribbon-tabs-order");
     let app = app_with_paths(&dir);
     let harness = build_harness(app);
 
-    // Mathcad Prime 12 Ribbon order (see RibbonResources/main window BAML):
-    // Math | Input/Output | Functions | Matrices/Tables | Plots |
-    // Math Formatting | Text Formatting | Calculation | Document.
-    let order = [
-        "Math",
-        "Input/Output",
-        "Functions",
-        "Matrices/Tables",
-        "Plots",
-        "Math Formatting",
-        "Text Formatting",
-        "Calculation",
-        "Document",
-    ];
+    let order = ["Insert", "Math", "Text", "Results", "Calculate", "Page"];
     let mut previous_right = 0.0_f32;
     for label in order {
         let rect = harness.get_by_label(label).rect();
@@ -1609,7 +1603,7 @@ fn ribbon_tabs_follow_prime12_order_and_fit_1280px() {
     // Undo/Redo sit to the left of the tabs and remain fully inside 1280px.
     let undo = harness.get_by_label("Undo").rect();
     let redo = harness.get_by_label("Redo").rect();
-    let first_tab = harness.get_by_label("Math").rect();
+    let first_tab = harness.get_by_label("Insert").rect();
     assert!(undo.min.x >= 0.0 && undo.max.x <= first_tab.min.x);
     assert!(redo.min.x >= undo.max.x - 1.0 && redo.max.x <= first_tab.min.x);
 
@@ -1650,7 +1644,7 @@ fn font_picker_lists_real_fonts_searches_and_restyles_the_selection() {
     harness.run();
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     harness.run();
-    harness.get_by_label("Text Formatting").click();
+    harness.get_by_label("Text").click();
     harness.run();
 
     let picker = |harness: &Harness<'static, MathcrabApp>| {
@@ -1871,4 +1865,24 @@ fn leaving_text_and_rich_text_edit_collapses_selection_before_apostrophe() {
     assert_eq!(editor.plain_text(), "alpha beta's");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pdf_pages_have_the_paper_color() {
+    let page = |background| {
+        let mut worksheet = Worksheet::new("Paper");
+        worksheet.page_presentation.background = background;
+        let bytes = mathcrab_app::export::export_worksheet_pdf(
+            &worksheet,
+            mathcrab_app::export::PageSelection::AllPages,
+        )
+        .unwrap();
+        let streams = pdf_content_streams(&bytes);
+        let texts = streams.iter().map(|text| String::from_utf8_lossy(text));
+        texts.collect::<String>()
+    };
+    let paper = "0.99215686 0.972549 0.9254902 rg 0 0 m 612 0 l";
+    assert!(page(Some([0xfd, 0xf8, 0xec])).contains(paper));
+    // Black print is not readable on a dark page, which stays blank paper.
+    assert_eq!(page(Some([0x20; 3])), page(None));
 }

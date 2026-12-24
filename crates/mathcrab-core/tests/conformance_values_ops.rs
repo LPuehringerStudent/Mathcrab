@@ -1104,7 +1104,7 @@ fn sentinel_propagation_across_operators_and_precedence_over_errors() {
                 data: vec![Expr::Number(1.0), Expr::Ident("undef".into())],
             }
         ),
-        Ok(undef.clone())
+        Value::matrix(1, 2, vec![real(1.0), undef.clone()])
     );
     assert_eq!(
         eval_with_env(
@@ -1687,20 +1687,18 @@ fn affine_temperature_point_and_interval_rules_and_to_unit() {
 
 #[test]
 fn matrix_and_vector_invariants_row_major_arithmetic_powers_and_indexing() {
-    // Reject all non-scalar element kinds and invalid shapes in Matrix::new and Value::vector.
+    // Reject ranges and errors as elements and invalid shapes in Matrix::new and Value::vector.
     let func_val = Value::Function(Arc::new(FunctionValue::new(
         None,
         vec![],
         Arc::new(Expr::Number(0.0)),
         Arc::new(HashMap::new()),
     )));
+    // Functions may be elements, as the distributions of `montecarlo`.
+    assert!(Value::vector(vec![func_val]).is_ok());
     let bad_elements = [
-        Value::Vector(vec![real(1.0)]),
-        Value::matrix(1, 1, vec![real(1.0)]).unwrap(),
         Value::range(0.0, 1.0, 1.0, Dimension::DIMENSIONLESS, None).unwrap(),
-        func_val,
         Value::Error(Box::new(ValueError::DivisionByZero)),
-        Value::Undefined,
         Value::Number(Number::Real(f64::INFINITY)),
         Value::Number(Number::Complex(Complex::new(1.0, f64::NAN))),
         Value::Quantity(QuantityValue {
@@ -2778,7 +2776,7 @@ fn value_error_all_variants_display_error_trait_and_alias() {
             found: ValueKind::Undefined
         }
         .to_string(),
-        "expected a matrix, found an undefined value"
+        "expected a matrix, found a missing value (NaN)"
     );
     assert_eq!(
         ValueError::TypeMismatch {

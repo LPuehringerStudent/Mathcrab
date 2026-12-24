@@ -215,7 +215,7 @@ pub(crate) fn polynomial_roots(
 }
 
 /// Integer parameter of a periodic solution family.
-fn family_parameter() -> Symbol {
+pub(crate) fn family_parameter() -> Symbol {
     Symbol::new("_n")
 }
 
@@ -420,6 +420,9 @@ impl<'a> SolveCtx<'a> {
             }
             return Ok(all_roots);
         }
+        if let Some(quotient) = self.without_common_exponential(&expr, variable)? {
+            return self.solve_zero(&quotient, variable, depth + 1);
+        }
         // Radical equations.
         if let Some(atom) = find_radical_atom(&expr, variable) {
             return self.solve_radical(&expr, &atom, variable, depth);
@@ -429,6 +432,12 @@ impl<'a> SolveCtx<'a> {
         }
         if let Some(roots) = self.solve_logarithm_sum(&expr, variable, depth)? {
             return Ok(roots);
+        }
+        if let Some(roots) = self.solve_with_lambert(&expr, variable, depth)? {
+            return Ok(roots);
+        }
+        if let Some(shifted) = self.single_cosine(&expr, variable)? {
+            return self.solve_zero(&shifted, variable, depth + 1);
         }
         let expr = self.unify_sine_cosine(&expr, variable)?;
         // Transcendental principal branches.
@@ -1361,11 +1370,17 @@ impl<'a> SolveCtx<'a> {
                 reason: "unsupported transcendental atom".into(),
             });
         };
-        let SymbolicFunction::Builtin(builtin) = function else {
-            return Err(SymbolicError::Unsupported {
-                operation: "solve",
-                reason: "named functions cannot be inverted".into(),
-            });
+        let is_lambert = |name: &Symbol| name.as_str() == "LambertW";
+        let builtin = match function {
+            SymbolicFunction::Builtin(builtin) => Some(*builtin),
+            // Its inverse is w*exp(w).
+            SymbolicFunction::Named(name) if is_lambert(name) => None,
+            SymbolicFunction::Named(name) => {
+                return Err(SymbolicError::Unsupported {
+                    operation: "solve",
+                    reason: format!("{name} has no known inverse"),
+                });
+            }
         };
         if args.len() != 1 {
             return Err(SymbolicError::Unsupported {
@@ -1392,13 +1407,18 @@ impl<'a> SolveCtx<'a> {
         let argument = &args[0];
         let mut inverses = Vec::new();
         for (target, multiplicity) in &targets {
-            let values = inverse_values(*builtin, target, self.modifier, self.budget, self.cancel)?;
+            let Some(builtin) = builtin else {
+                inverses.push((self.formula("$w*exp($w)", &[("w", target)])?, *multiplicity));
+                continue;
+            };
+            let values = inverse_values(builtin, target, self.modifier, self.budget, self.cancel)?;
             inverses.extend(values.into_iter().map(|value| (value, *multiplicity)));
         }
         let mut all_roots = Vec::new();
         for (inverse, multiplicity) in inverses {
-            if let Some(domain_condition) =
-                transcendental_domain_condition(*builtin, argument, self.budget, self.cancel)?
+            if let Some(builtin) = builtin
+                && let Some(domain_condition) =
+                    transcendental_domain_condition(builtin, argument, self.budget, self.cancel)?
             {
                 self.add_condition(domain_condition)?;
             }
@@ -1411,6 +1431,59 @@ impl<'a> SolveCtx<'a> {
             );
         }
         Ok(all_roots)
+    }
+
+    /// `x*exp(x) = c`, `exp(x) + x = c` and `x*ln(x) = c`, by Lambert's W.
+    fn solve_with_lambert(
+        &mut self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+        depth: usize,
+    ) -> Result<Option<Vec<(SymbolicExpr, u32)>>, SymbolicError> {
+        let (budget, cancel) = (self.budget, self.cancel);
+        let mut atoms = Vec::new();
+        collect_exponentials(expr, variable, &mut atoms);
+        let temp = Symbol::new(format!("__mc_lambert{depth}"));
+        let temp_expr = SymbolicExpr::Symbol(temp.clone());
+        if let [atom] = atoms.as_slice() {
+            // base^u = exp(u*ln(base))
+            let exponent = match atom {
+                SymbolicExpr::Pow { base, exponent } => {
+                    self.formula("$u*ln($b)", &[("u", exponent), ("b", base)])?
+                }
+                SymbolicExpr::Call { args, .. } => args[0].clone(),
+                _ => return Ok(None),
+            };
+            let Some((slope, offset)) = util::split_linear(&exponent, variable, budget, cancel)?
+            else {
+                return Ok(None);
+            };
+            let replaced = util::replace_subexpr(expr, atom, &temp_expr, budget, cancel)?;
+            let solutions = crate::special::solve_with_lambert(
+                &replaced,
+                &temp,
+                variable,
+                (&slope, &offset),
+                (budget, cancel),
+            )?;
+            return Ok(solutions.map(|found| found.into_iter().map(|root| (root, 1)).collect()));
+        }
+        // With x = exp(y) a logarithm of x turns into y.
+        let variable_expr = SymbolicExpr::Symbol(variable.clone());
+        let logarithm = util::builtin(BuiltinFunction::Ln, vec![variable_expr], budget, cancel)?;
+        if !atoms.is_empty() || !contains_subexpr(expr, &logarithm) {
+            return Ok(None);
+        }
+        let without = util::replace_subexpr(expr, &logarithm, &temp_expr, budget, cancel)?;
+        let exponential = self.formula("exp($y)", &[("y", &temp_expr)])?;
+        let equation = util::substitute_var(&without, variable, &exponential, budget, cancel)?;
+        let Some(found) = self.solve_with_lambert(&equation, &temp, depth + 1)? else {
+            return Ok(None);
+        };
+        let roots = found.into_iter().map(|(root, multiplicity)| {
+            Ok((self.formula("exp($y)", &[("y", &root)])?, multiplicity))
+        });
+        roots.collect::<Result<_, SymbolicError>>().map(Some)
     }
 
     /// Equations polynomial in one exponential: `exp(2*x) - 3*exp(x) + 2`,
@@ -1606,6 +1679,94 @@ impl<'a> SolveCtx<'a> {
         self.solve_zero(&equation, variable, depth + 1).map(Some)
     }
 
+    /// `x` for `x*exp(-x)` when every term of a sum has the exponential, which
+    /// is never zero.
+    fn without_common_exponential(
+        &self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+    ) -> Result<Option<SymbolicExpr>, SymbolicError> {
+        let SymbolicExpr::Add(terms) = expr else {
+            return Ok(None);
+        };
+        let is_exponential = |factor: &SymbolicExpr| match factor {
+            SymbolicExpr::Call {
+                function: SymbolicFunction::Builtin(BuiltinFunction::Exp),
+                ..
+            } => factor.contains_symbol(variable),
+            SymbolicExpr::Pow { exponent, .. } => exponent.contains_symbol(variable),
+            _ => false,
+        };
+        let factors = |term: &SymbolicExpr| -> Vec<SymbolicExpr> {
+            util::flat_factors(term).into_iter().cloned().collect()
+        };
+        let Some(common) = factors(&terms[0]).into_iter().find(is_exponential) else {
+            return Ok(None);
+        };
+        let mut rest = Vec::with_capacity(terms.len());
+        for term in terms {
+            let mut factors = factors(term);
+            let Some(position) = factors.iter().position(|factor| *factor == common) else {
+                return Ok(None);
+            };
+            factors.remove(position);
+            rest.push(util::mul(factors, self.budget, self.cancel)?);
+        }
+        util::add(rest, self.budget, self.cancel).map(Some)
+    }
+
+    /// `a*sin(u) + b*cos(u) + c` as `cos(u - atan(a/b)) + c/r`, with
+    /// `r = b*sqrt(1 + (a/b)^2)`.
+    fn single_cosine(
+        &self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+    ) -> Result<Option<SymbolicExpr>, SymbolicError> {
+        let (budget, cancel) = (self.budget, self.cancel);
+        let Some(SymbolicExpr::Call {
+            function: SymbolicFunction::Builtin(BuiltinFunction::Sin | BuiltinFunction::Cos),
+            args,
+        }) = find_transcendental_atom(expr, variable)
+        else {
+            return Ok(None);
+        };
+        let names = ["__mc_sine", "__mc_cosine"].map(Symbol::new);
+        let mut replaced = expr.clone();
+        for (kind, name) in [BuiltinFunction::Sin, BuiltinFunction::Cos]
+            .into_iter()
+            .zip(&names)
+        {
+            let call = util::builtin(kind, args.clone(), budget, cancel)?;
+            let name = SymbolicExpr::Symbol(name.clone());
+            replaced = util::replace_subexpr(&replaced, &call, &name, budget, cancel)?;
+        }
+        let Some((sine, rest)) = util::split_linear(&replaced, &names[0], budget, cancel)? else {
+            return Ok(None);
+        };
+        let Some((cosine, constant)) = util::split_linear(&rest, &names[1], budget, cancel)? else {
+            return Ok(None);
+        };
+        let is_number = |value: &SymbolicExpr| {
+            sampling::constant_real(value).is_some_and(|value| value.abs() > 1.0e-12)
+        };
+        if !is_number(&sine) || !is_number(&cosine) || !util::is_free_of(&constant, variable) {
+            return Ok(None);
+        }
+        let shifted = util::formula(
+            "cos($u - atan($a/$b)) + $c/($b*sqrt(1 + ($a/$b)^2))",
+            &[
+                ("u", &args[0]),
+                ("a", &sine),
+                ("b", &cosine),
+                ("c", &constant),
+            ],
+            budget,
+            cancel,
+        )?;
+        // `atan(1)` is `π/4`.
+        util::tidy_or_keep(shifted, budget, cancel).map(Some)
+    }
+
     /// Eliminate whichever of `sin(u)` and `cos(u)` only occurs squared.
     fn unify_sine_cosine(
         &self,
@@ -1661,6 +1822,23 @@ impl<'a> SolveCtx<'a> {
 }
 
 /// Exponentials `exp(..)` and `b^(..)` that depend on the variable.
+fn contains_subexpr(expr: &SymbolicExpr, wanted: &SymbolicExpr) -> bool {
+    if expr == wanted {
+        return true;
+    }
+    match expr {
+        SymbolicExpr::Add(children)
+        | SymbolicExpr::Mul(children)
+        | SymbolicExpr::Call { args: children, .. } => {
+            children.iter().any(|child| contains_subexpr(child, wanted))
+        }
+        SymbolicExpr::Pow { base, exponent } => {
+            contains_subexpr(base, wanted) || contains_subexpr(exponent, wanted)
+        }
+        _ => false,
+    }
+}
+
 fn collect_exponentials(expr: &SymbolicExpr, variable: &Symbol, atoms: &mut Vec<SymbolicExpr>) {
     if !expr.contains_symbol(variable) {
         return;
@@ -1943,6 +2121,10 @@ fn find_transcendental_atom(expr: &SymbolicExpr, variable: &Symbol) -> Option<Sy
         {
             Some(expr.clone())
         }
+        SymbolicExpr::Call {
+            function: SymbolicFunction::Named(name),
+            args,
+        } if args.len() == 1 && name.as_str() == "LambertW" => Some(expr.clone()),
         SymbolicExpr::Add(children) | SymbolicExpr::Mul(children) => {
             for child in children {
                 if let Some(found) = find_transcendental_atom(child, variable) {

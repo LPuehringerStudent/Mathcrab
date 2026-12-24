@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use mathcrab_core::{Environment, Expr, FunctionValue, IterationBounds, ProgramStep, Value};
+use mathcrab_core::{Environment, Expr, FunctionValue, Value};
 
 use crate::eval::parse_expression;
 
@@ -88,11 +88,6 @@ impl<'a> Scope<'a> {
     }
 }
 
-enum Node<'a> {
-    Expr(&'a Expr),
-    Step(&'a ProgramStep),
-}
-
 impl Bindings {
     /// Collect the bindings the expression `sources` can read from `env`.
     ///
@@ -121,19 +116,12 @@ impl Bindings {
         let mut seen: HashMap<(usize, &str), usize> = HashMap::new();
         // Explicit stacks: function bodies may nest deeper than the thread
         // stack allows for recursion.
-        let mut pending: Vec<(Node<'_>, Scope<'_>)> = exprs
+        let mut pending: Vec<(&Expr, Scope<'_>)> = exprs
             .into_iter()
-            .map(|expr| (Node::Expr(expr), Scope::Worksheet(env)))
+            .map(|expr| (expr, Scope::Worksheet(env)))
             .collect();
-        let mut children = Vec::new();
-        let mut mentioned = Vec::new();
-        while let Some((node, scope)) = pending.pop() {
-            match node {
-                Node::Expr(expr) => visit_expr(expr, &mut children, &mut mentioned),
-                Node::Step(step) => visit_step(step, &mut children, &mut mentioned),
-            }
-            pending.extend(children.drain(..).map(|child| (child, scope)));
-            for name in mentioned.drain(..) {
+        while let Some((expr, scope)) = pending.pop() {
+            for name in expr.mentioned_names() {
                 if let Some(&index) = seen.get(&(scope.address(), name)) {
                     names.push((name.to_string(), Binding::Seen(index)));
                     continue;
@@ -141,7 +129,7 @@ impl Bindings {
                 seen.insert((scope.address(), name), names.len());
                 let binding = match scope.get(name) {
                     Some(Value::Function(function)) => {
-                        pending.push((Node::Expr(&function.body), Scope::Function(function)));
+                        pending.push((&function.body, Scope::Function(function)));
                         Binding::Function {
                             params: function.params.clone(),
                             body: Arc::clone(&function.body),
@@ -168,127 +156,10 @@ pub(crate) fn draws_random(exprs: &[&Expr], env: &Environment) -> bool {
     Bindings::capture(exprs.iter().copied(), env).is_none()
 }
 
-/// Every name `expr` mentions, including those it binds itself.
-pub(crate) fn mentioned_names(expr: &Expr) -> Vec<&str> {
-    let mut names = Vec::new();
-    let mut pending = vec![Node::Expr(expr)];
-    while let Some(node) = pending.pop() {
-        match node {
-            Node::Expr(expr) => visit_expr(expr, &mut pending, &mut names),
-            Node::Step(step) => visit_step(step, &mut pending, &mut names),
-        }
-    }
-    names
-}
-
 fn is_random(name: &str) -> bool {
     RANDOM_BUILTINS
         .iter()
         .any(|builtin| name.eq_ignore_ascii_case(builtin))
-}
-
-fn visit_expr<'a>(expr: &'a Expr, children: &mut Vec<Node<'a>>, names: &mut Vec<&'a str>) {
-    match expr {
-        Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::AffineQuantity { .. } => {}
-        Expr::Ident(name) => names.push(name),
-        Expr::Neg(inner) | Expr::Not(inner) => children.push(Node::Expr(inner)),
-        Expr::Call { name, args } => {
-            names.push(name);
-            children.extend(args.iter().map(Node::Expr));
-        }
-        Expr::Binary { lhs, rhs, .. }
-        | Expr::Compare { lhs, rhs, .. }
-        | Expr::Logical { lhs, rhs, .. } => {
-            children.extend([Node::Expr(lhs), Node::Expr(rhs)]);
-        }
-        Expr::Vector(items) | Expr::Matrix { data: items, .. } => {
-            children.extend(items.iter().map(Node::Expr));
-        }
-        Expr::Range { start, next, end } => {
-            children.extend([Node::Expr(start), Node::Expr(end)]);
-            children.extend(next.as_deref().map(Node::Expr));
-        }
-        Expr::Index { target, indices } => {
-            children.push(Node::Expr(target));
-            children.extend(indices.iter().map(Node::Expr));
-        }
-        Expr::Derivative { var, order, body } | Expr::PartialDerivative { var, order, body } => {
-            names.push(var);
-            children.push(Node::Expr(body));
-            children.extend(order.as_deref().map(Node::Expr));
-        }
-        Expr::Integral {
-            var,
-            lower,
-            upper,
-            body,
-            ..
-        } => {
-            names.push(var);
-            children.extend([Node::Expr(lower), Node::Expr(upper), Node::Expr(body)]);
-        }
-        Expr::Summation { var, bounds, body } | Expr::Product { var, bounds, body } => {
-            names.push(var);
-            children.push(Node::Expr(body));
-            match bounds {
-                IterationBounds::Bounds { lower, upper } => {
-                    children.extend([Node::Expr(lower), Node::Expr(upper)]);
-                }
-                IterationBounds::Range(range) => children.push(Node::Expr(range)),
-            }
-        }
-        Expr::Gradient { vars, body } => {
-            names.extend(vars.iter().map(String::as_str));
-            children.push(Node::Expr(body));
-        }
-        Expr::Limit {
-            var, target, body, ..
-        } => {
-            names.push(var);
-            children.extend([Node::Expr(target), Node::Expr(body)]);
-        }
-        Expr::Program(steps) => children.extend(steps.iter().map(Node::Step)),
-    }
-}
-
-fn visit_step<'a>(step: &'a ProgramStep, children: &mut Vec<Node<'a>>, names: &mut Vec<&'a str>) {
-    match step {
-        ProgramStep::LocalAssign { target, expr } => {
-            children.extend([Node::Expr(target), Node::Expr(expr)]);
-        }
-        ProgramStep::If {
-            condition,
-            then_body,
-            branches,
-            else_body,
-        } => {
-            children.push(Node::Expr(condition));
-            children.extend(then_body.iter().map(Node::Step));
-            for branch in branches {
-                children.push(Node::Expr(&branch.condition));
-                children.extend(branch.body.iter().map(Node::Step));
-            }
-            children.extend(else_body.iter().flatten().map(Node::Step));
-        }
-        ProgramStep::For {
-            var,
-            iterable,
-            body,
-        } => {
-            names.push(var);
-            children.push(Node::Expr(iterable));
-            children.extend(body.iter().map(Node::Step));
-        }
-        ProgramStep::While { condition, body } => {
-            children.push(Node::Expr(condition));
-            children.extend(body.iter().map(Node::Step));
-        }
-        ProgramStep::Try { body, on_error } => {
-            children.extend(body.iter().chain(on_error).map(Node::Step));
-        }
-        ProgramStep::Break | ProgramStep::Continue => {}
-        ProgramStep::Return(expr) | ProgramStep::Expr(expr) => children.push(Node::Expr(expr)),
-    }
 }
 
 #[cfg(test)]

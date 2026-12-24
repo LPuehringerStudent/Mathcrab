@@ -24,6 +24,7 @@ use std::fmt;
 use std::ops::{Div, Mul};
 use std::sync::LazyLock;
 
+mod compound;
 pub mod systems;
 
 pub use systems::{BaseUnitSystem, CustomUnitSystem, UnitSystem, canonical_unit_for_dimension};
@@ -443,6 +444,7 @@ const FORCE_PER_VOLUME: Dimension = dim(-2, 1, -2, 0, 0, 0, 0);
 const PRESSURE: Dimension = dim(-1, 1, -2, 0, 0, 0, 0);
 const ENERGY: Dimension = dim(2, 1, -2, 0, 0, 0, 0);
 const POWER: Dimension = dim(2, 1, -3, 0, 0, 0, 0);
+const ACCELERATION: Dimension = dim(1, 0, -2, 0, 0, 0, 0);
 const PERMEABILITY: Dimension = dim(1, 1, -2, -2, 0, 0, 0);
 const PERMITTIVITY: Dimension = dim(-3, -1, 4, 2, 0, 0, 0);
 
@@ -457,6 +459,17 @@ const fn linear(symbol: &'static str, name: &'static str, factor: f64, dim: Dime
         affine: false,
     }
 }
+
+/// The gram with a metric prefix (`mg`, `kg`). On its own, `g` is standard
+/// gravity as in Mathcad and the gram is `gm`.
+const PREFIXED_GRAM: UnitDef = UnitDef {
+    symbol: "g",
+    name: "gram",
+    factor: 1e-3,
+    dim: Dimension::MASS,
+    prefixable: true,
+    affine: false,
+};
 
 const UNITS: &[UnitDef] = &[
     // --- SI base units -------------------------------------------------
@@ -474,14 +487,6 @@ const UNITS: &[UnitDef] = &[
         factor: 1.0,
         dim: Dimension::MASS,
         prefixable: false,
-        affine: false,
-    },
-    UnitDef {
-        symbol: "g",
-        name: "gram",
-        factor: 1e-3,
-        dim: Dimension::MASS,
-        prefixable: true,
         affine: false,
     },
     UnitDef {
@@ -1226,6 +1231,23 @@ const UNITS: &[UnitDef] = &[
     linear("furlong", "furlong", 660.0 * FOOT, Dimension::LENGTH),
     linear("Smoot", "smoot", 67.0 * INCH, Dimension::LENGTH),
     linear("barn", "barn", 1e-28, AREA),
+    // --- Angle and Mathcad's prefixes with a capital K -------------------
+    linear(
+        "arcmin",
+        "minute of arc",
+        std::f64::consts::PI / 10_800.0,
+        Dimension::DIMENSIONLESS,
+    ),
+    linear(
+        "arcsec",
+        "second of arc",
+        std::f64::consts::PI / 648_000.0,
+        Dimension::DIMENSIONLESS,
+    ),
+    linear("KA", "kiloampere", 1e3, Dimension::CURRENT),
+    linear("KHz", "kilohertz", 1e3, FREQUENCY),
+    linear("KV", "kilovolt", 1e3, dim(2, 1, -3, -1, 0, 0, 0)),
+    linear("KΩ", "kiloohm", 1e3, dim(2, 1, -3, -2, 0, 0, 0)),
     // --- Mass, time, frequency, amount and money -------------------------
     linear("gm", "gram", 1e-3, Dimension::MASS),
     linear("fortnight", "fortnight", 14.0 * 86_400.0, Dimension::TIME),
@@ -1333,6 +1355,7 @@ const UNITS: &[UnitDef] = &[
         1000.0 / (4.0 * std::f64::consts::PI),
         dim(-1, 0, 0, 1, 0, 0, 0),
     ),
+    linear("g", "standard gravity", STANDARD_GRAVITY, ACCELERATION),
     linear("c", "speed of light", SPEED_OF_LIGHT, SPEED),
     linear(
         "μ₀",
@@ -1387,7 +1410,32 @@ const fn constant(
 }
 
 const CONSTANTS: &[PhysicalConstant] = &[
+    constant("g", "standard gravity", STANDARD_GRAVITY, ACCELERATION),
     constant("c", "speed of light", SPEED_OF_LIGHT, SPEED),
+    constant(
+        "h",
+        "Planck constant",
+        6.626_070_15e-34,
+        dim(2, 1, -1, 0, 0, 0, 0),
+    ),
+    constant(
+        "k",
+        "Boltzmann constant",
+        1.380_649e-23,
+        dim(2, 1, -2, 0, -1, 0, 0),
+    ),
+    constant(
+        "R_gas",
+        "molar gas constant",
+        8.314_462_618,
+        dim(2, 1, -2, 0, -1, -1, 0),
+    ),
+    constant(
+        "α",
+        "fine-structure constant",
+        0.007_297_352_564_3,
+        Dimension::DIMENSIONLESS,
+    ),
     constant(
         "ℏ",
         "reduced Planck constant",
@@ -1458,11 +1506,31 @@ const ALIASES: &[(&str, &str)] = &[
     ("µ_0", "μ_0"),
     ("ε₀", "ε_0"),
     ("Φ₀", "Φ_0"),
+    // Units that Mathcad also writes out.
+    ("mole", "mol"),
+    ("weber", "Wb"),
+    ("watt", "W"),
+    ("volt", "V"),
+    ("tesla", "T"),
+    ("siemens", "S"),
+    ("mho", "S"),
+    ("sec", "s"),
+    ("oersted", "Oe"),
+    ("newton", "N"),
+    ("mile", "mi"),
+    ("liter", "L"),
+    ("joule", "J"),
+    ("henry", "H"),
+    ("gauss", "G"),
+    ("farad", "F"),
+    ("coul", "C"),
+    ("amp", "A"),
 ];
 
 /// Mathcad's dotted literal subscripts and the names they stand for here.
 const DOTTED_NAMES: &[(&str, &str)] = &[
     ("N.A", "N_A"),
+    ("R.gas", "R_gas"),
     ("a.0", "a_0"),
     ("e.c", "e_c"),
     ("m.u", "m_u"),
@@ -1547,7 +1615,11 @@ fn resolve(symbol: &str) -> Option<(&'static UnitDef, Option<&'static PrefixDef>
     }
     PREFIXES.iter().find_map(|prefix| {
         let rest = symbol.strip_prefix(prefix.symbol)?;
-        let unit = find_base(rest).filter(|unit| unit.prefixable)?;
+        let unit = if rest == PREFIXED_GRAM.symbol {
+            &PREFIXED_GRAM
+        } else {
+            find_base(rest).filter(|unit| unit.prefixable)?
+        };
         Some((unit, Some(prefix)))
     })
 }
@@ -1564,6 +1636,12 @@ pub fn lookup_unit_scale(symbol: &str) -> Option<(UnitScale, Dimension)> {
     Some((scale, unit.dim))
 }
 
+/// Scale and dimension of the unit a result is shown in: a unit symbol, or a
+/// product, quotient or power of units such as `kN·m`, `km/hr` or `m^2`.
+pub fn lookup_unit_text(text: &str) -> Option<(UnitScale, Dimension)> {
+    lookup_unit_scale(text).or_else(|| compound::parse(text))
+}
+
 /// True when `symbol` names an absolute (affine) temperature scale such as
 /// `°C` or `degF`.
 pub fn is_affine_symbol(symbol: &str) -> bool {
@@ -1572,12 +1650,19 @@ pub fn is_affine_symbol(symbol: &str) -> bool {
         && matches!(symbol, "degC" | "°C" | "℃" | "degF" | "°F" | "℉")
 }
 
+/// Invisible character behind a name that is a unit even where a variable of
+/// the same name exists.
+pub const UNIT_MARK: char = '\u{FE09}';
+
 /// Return metadata for a unit symbol or a metric-prefixed unit symbol.
 ///
 /// Exact symbols take precedence over prefix splits (`m` is metre, `min` is
 /// minute, `Pa` is pascal, `T` is tesla, `cd` is candela). Prefixes are tried
 /// longest-first and apply only to prefixable units.
+///
+/// The symbol may end with [`UNIT_MARK`].
 pub fn lookup_unit_info(symbol: &str) -> Option<UnitInfo> {
+    let symbol = symbol.strip_suffix(UNIT_MARK).unwrap_or(symbol);
     let (unit, prefix) = resolve(symbol)?;
     let (name, factor, scale) = match prefix {
         None => (

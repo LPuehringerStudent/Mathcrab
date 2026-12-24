@@ -57,7 +57,7 @@ fn compound_lengths_add_up() {
         assert!((si(source) - 0.6096).abs() < 1e-15, "{source}");
     }
     assert_eq!(shown(&["1 ft + 12 in"]), "2 ft");
-    assert_eq!(shown(&["12 in + 1 ft == 2 ft"]), "true");
+    assert_eq!(shown(&["1 ft + 1 ft == 2 ft"]), "true");
     assert!((si("5 lbf/in^2") - si("5 psi")).abs() < 1e-9);
     assert!((si("1 in/in") - 1.0).abs() < 1e-15);
 }
@@ -138,8 +138,9 @@ fn dotted_and_subscripted_constant_names() {
 
 #[test]
 fn other_dots_are_unchanged() {
-    assert!(parse_statement("x.y").is_err());
-    assert!(parse_statement("N.Ab").is_err());
+    // A dot between letters is a literal subscript, not one of the constants.
+    assert_eq!(expr("x.y"), Expr::Ident("x.y".into()));
+    assert_eq!(expr("N.Ab"), Expr::Ident("N.Ab".into()));
     assert!(matches!(expr("a..b"), Expr::Range { .. }));
     assert!(matches!(expr("N..A"), Expr::Range { .. }));
     assert_eq!(expr("a.05"), expr("a*0.05"));

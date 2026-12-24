@@ -9,35 +9,35 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use mathcrab_core::{
-    EvalError, Expr, FormatOptions, NumericEval, Statement, SymbolicKeyword, Value,
+    EvalError, Expr, FormatOptions, NameLabel, NumericEval, Statement, SymbolicKeyword, Value,
 };
 use mathcrab_document::{
     McdxError, McdxWarning, McrabError, Page, PageViewMode, PlotRegion, Position, Region,
-    RegionKind, ResultFormat, RichTextDocument, SolveBlock, SolveBlockRole, TextAlignment,
-    Worksheet, read_mcdx_path_with_report, read_mcrab_path,
+    RegionKind, ResultFormat, RichTextDocument, Size as DocSize, SolveBlock, SolveBlockRole,
+    TextAlignment, Worksheet, read_mcdx_path_with_report, read_mcrab_path,
 };
 use mathcrab_plot::PlotKind;
 use mathcrab_render::{
-    DeterministicShaper, LayoutBox, LayoutOptions, LayoutStyle, TextShaper, layout,
-    layout_statement_with_options, layout_symbolic_eval, layout_with_options, to_text,
+    LayoutBox, LayoutOptions, LayoutStyle, TextShaper, layout, layout_statement_with_options,
+    layout_symbolic_eval, layout_with_options, to_text,
 };
 
-use crate::calculation::{UnitSystemSetting, environment_for_settings};
+use crate::calculation::UnitSystemSetting;
 use crate::controls::{control_definition, io_policy_for_base_dir};
 use crate::dependency::RegionId;
 use crate::display_cache::{DisplayCache, MathInputs};
 use crate::document_regions::{
     DocumentLayout, DocumentRegionDisplay, build_document_region_displays_with_statuses,
-    compute_layout, disabled_region_ids, solve_block_child_ids, solve_block_role_of,
-    table_column_statements,
+    compute_layout, disabled_region_ids, solve_block_child_ids, solve_block_role_of, stored_layout,
 };
 use crate::export::MathFontShaper;
 use crate::formatting::{
-    FormattedMatrix, combine_with_result, effective_result_format,
+    FormattedMatrix, combine_with_result, effective_result_format, format_quantity_with_unit_text,
     format_value_in_unit_with_result_format, format_value_with_result_format,
-    formatted_result_layout, symbolic_result_expr,
+    formatted_result_layout, layout_equals_result, plain_exponents, symbolic_result_expr,
 };
 use crate::include_sheets::{self, IncludeStatus};
+use crate::math_look::MathLook;
 use crate::page_setup::{DEFAULT_MARGIN_PT, Margins};
 use crate::plot_ui::{
     PlotRenderData, default_plot_size, plot_region_expressions, walk_plot_scopes,
@@ -45,11 +45,13 @@ use crate::plot_ui::{
 use crate::recalc::{
     IncrementalEngine, RegionEvaluation, RegionSpec, RegionState, full_recompute_with_settings,
 };
+use crate::redefinition::Redefinition;
 use crate::render_bridge::{Point, Rect, text_width_estimate};
 use crate::session::{EditorSession, ParseDiagnostic, ParseState};
-use crate::solve_block_ui::{self, SolveBlockEvaluation};
+use crate::solve_block_ui::SolveBlockEvaluation;
 use crate::struct_editor::{SlotMap, StructEditor};
 use crate::symbolic_bridge::{SymbolicPass, SymbolicSeeds};
+use crate::writing_area::{self, Room};
 
 /// Base font size for laid-out math regions, in points.
 pub const MATH_FONT_SIZE: f32 = 12.0;
@@ -129,6 +131,8 @@ pub struct Document {
     pub dirty: bool,
     /// Non-fatal conversion warnings produced while importing `.mcdx`.
     pub warnings: Vec<McdxWarning>,
+    /// The `.mcdx` file the worksheet was imported from.
+    pub imported_from: Option<PathBuf>,
 }
 
 impl Document {
@@ -139,6 +143,7 @@ impl Document {
             worksheet: Worksheet::new("Untitled"),
             dirty: false,
             warnings: Vec::new(),
+            imported_from: None,
         }
     }
 
@@ -149,7 +154,13 @@ impl Document {
             worksheet,
             dirty: false,
             warnings: Vec::new(),
+            imported_from: None,
         }
+    }
+
+    /// The file the worksheet was saved to or imported from.
+    pub fn source(&self) -> Option<&Path> {
+        self.path.as_deref().or(self.imported_from.as_deref())
     }
 
     /// Non-fatal conversion warnings from the source `.mcdx`, if any.
@@ -187,6 +198,23 @@ impl Document {
     }
 }
 
+/// Whether the file is a Mathcad worksheet or template, going by its extension.
+pub fn is_mathcad_file(path: &Path) -> bool {
+    has_extension(path, &["mcdx", "mctx"])
+}
+
+/// Whether the file is a worksheet or template, ours or Mathcad's.
+pub fn is_worksheet_file(path: &Path) -> bool {
+    has_extension(path, &crate::templates::TEMPLATE_SOURCES)
+}
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension().is_some_and(|extension| {
+        let mut known = extensions.iter();
+        known.any(|known| extension.eq_ignore_ascii_case(known))
+    })
+}
+
 /// Load and validate a `.mcrab` or `.mcdx` file into a clean [`Document`].
 ///
 /// `.mcdx` files are imported as unsaved documents (`path = None`) carrying any
@@ -194,11 +222,7 @@ impl Document {
 /// return a [`DocumentError`] with no partially populated document.
 pub fn load_document(path: impl AsRef<Path>) -> Result<Document, DocumentError> {
     let path = path.as_ref();
-    let is_mcdx = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("mcdx"));
-    if is_mcdx {
+    if is_mathcad_file(path) {
         return match read_mcdx_path_with_report(path) {
             Ok(report) => {
                 let mut worksheet = report.worksheet;
@@ -213,6 +237,7 @@ pub fn load_document(path: impl AsRef<Path>) -> Result<Document, DocumentError> 
                     worksheet,
                     dirty: false,
                     warnings: report.warnings,
+                    imported_from: Some(path.to_path_buf()),
                 })
             }
             Err(error) => Err(DocumentError {
@@ -228,6 +253,7 @@ pub fn load_document(path: impl AsRef<Path>) -> Result<Document, DocumentError> 
             worksheet,
             dirty: false,
             warnings: Vec::new(),
+            imported_from: None,
         }),
         Err(source) => Err(DocumentError {
             path: path.to_path_buf(),
@@ -367,7 +393,10 @@ impl EvalOutcome {
 ///
 /// Matches `MATH_FONT_SIZE * LayoutStyle::operator_gap` (0.25 em) so the
 /// spacing around `=` is identical while editing and after commit.
-pub const RESULT_GAP: f32 = MATH_FONT_SIZE * 0.25;
+pub const RESULT_GAP: f32 = MATH_FONT_SIZE * RESULT_GAP_EM;
+
+/// [`RESULT_GAP`] relative to the font size of the block.
+pub const RESULT_GAP_EM: f32 = 0.25;
 
 /// Where a math region's evaluation outcome is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,6 +435,7 @@ pub fn math_line_layout(
     layout_width: f32,
     layout_height: f32,
     layout_baseline: f32,
+    font_size: f32,
     editing: bool,
     has_parse_error: bool,
     result: Option<ResultPlacement>,
@@ -420,16 +450,16 @@ pub fn math_line_layout(
         let baseline = if baseline > 0.0 {
             baseline
         } else {
-            MATH_FONT_SIZE * 0.8
+            font_size * 0.8
         };
-        result_font_size = MATH_FONT_SIZE;
+        result_font_size = font_size;
         result_baseline = Some(baseline);
         result_origin = Some(Point {
-            x: finite_non_negative(layout_width) + RESULT_GAP,
-            y: baseline - MATH_FONT_SIZE * 0.8,
+            x: finite_non_negative(layout_width) + font_size * RESULT_GAP_EM,
+            y: baseline - font_size * 0.8,
         });
         // Descenders of the result text must stay inside the region.
-        y = y.max(baseline + MATH_FONT_SIZE * 0.25);
+        y = y.max(baseline + font_size * 0.25);
     }
     let source_y = if editing {
         let at = y + 2.0;
@@ -464,14 +494,16 @@ pub fn math_line_layout(
 /// [`math_line_layout`] for a prepared [`MathLayout`] and outcome.
 pub fn math_lines_for(
     layout: &MathLayout,
+    font_size: f32,
     editing: bool,
     has_parse_error: bool,
     outcome: Option<&EvalOutcome>,
 ) -> MathLineLayout {
     math_line_layout(
-        layout.content_width(&LayoutStyle::new(MATH_FONT_SIZE)),
+        layout.content_width(&LayoutStyle::new(font_size)),
         layout.content_height(),
         layout.baseline(),
+        font_size,
         editing,
         has_parse_error,
         outcome.map(EvalOutcome::placement),
@@ -536,6 +568,8 @@ pub enum RegionDisplayKind {
         symbolic_result: Option<String>,
         /// True when the region is an explicit evaluation (`expr =`).
         evaluating: bool,
+        /// Font, size and colors of the block.
+        look: MathLook,
     },
     /// A plain text region (plain multiline text; no inline math yet).
     Text {
@@ -587,7 +621,26 @@ pub struct Size {
     pub height: f32,
 }
 
+impl Size {
+    /// This size, but no larger than `room` in either direction.
+    #[must_use]
+    pub fn limited_to(self, room: Self) -> Self {
+        Self {
+            width: self.width.min(room.width),
+            height: self.height.min(room.height),
+        }
+    }
+}
+
 impl RegionDisplay {
+    /// Look of this block's math; other blocks have the built-in one.
+    pub fn math_look(&self) -> MathLook {
+        match &self.kind {
+            RegionDisplayKind::Math { look, .. } => look.clone(),
+            _ => MathLook::default(),
+        }
+    }
+
     /// Accessible label containing the region kind, linear content and result.
     pub fn accessible_label(&self) -> String {
         match &self.kind {
@@ -801,6 +854,7 @@ fn layout_style() -> LayoutStyle {
 }
 
 fn math_layout(
+    look: &MathLook,
     statement: &Statement,
     source: Option<&str>,
     symbolic_result: Option<&str>,
@@ -808,8 +862,8 @@ fn math_layout(
     chained_outcome: Option<&EvalOutcome>,
     is_unit: &dyn Fn(&str) -> bool,
 ) -> MathLayout {
-    let style = layout_style();
-    let shaper = MathFontShaper;
+    let style = look.layout_style();
+    let shaper = look.shaper(&MathFontShaper);
     let options = LayoutOptions::with_unit_predicate(is_unit);
     let body = match statement {
         Statement::SymbolicEval {
@@ -830,7 +884,7 @@ fn math_layout(
                 options,
             )
         }
-        Statement::SymbolicChain { .. } => {
+        Statement::SymbolicChain { .. } | Statement::ShownDefinition { .. } => {
             let editor = source
                 .and_then(|source| StructEditor::from_source(source).ok())
                 .unwrap_or_else(|| StructEditor::from_statement(statement));
@@ -883,6 +937,14 @@ fn math_layout(
     MathLayout { head: None, body }
 }
 
+/// The value of a result text that ends in `unit`.
+pub(crate) fn without_unit(text: &str, unit: &str) -> Option<String> {
+    let unit = plain_exponents(unit.trim());
+    text.match_indices(' ')
+        .find(|(at, _)| plain_exponents(text[*at..].trim_start()) == unit)
+        .map(|(at, _)| text[..at].trim_end().to_string())
+}
+
 /// Layout of an inline numeric result, without the unit already shown in
 /// `unit_slot`.
 pub(crate) fn display_result_layout(
@@ -900,11 +962,10 @@ pub(crate) fn display_result_layout(
     }
     let raw = outcome.sheet_text();
     let mut text = raw.strip_prefix("= ").unwrap_or(&raw).trim().to_string();
-    if let Some(unit) = unit_slot.map(str::trim).filter(|unit| !unit.is_empty()) {
-        let suffix = format!(" {unit}");
-        if let Some(stripped) = text.strip_suffix(&suffix) {
-            text = stripped.trim_end().to_string();
-        }
+    if let Some(unit) = unit_slot.map(str::trim).filter(|unit| !unit.is_empty())
+        && let Some(value) = without_unit(&text, unit)
+    {
+        text = value;
     }
     Some(formatted_result_layout(&text, style, shaper))
 }
@@ -945,29 +1006,39 @@ struct ReadingOrder<'a> {
     seeds: HashMap<u64, SymbolicSeeds>,
     /// Definitions visible after the last region.
     final_seeds: SymbolicSeeds,
+    /// Definitions of names that already had a meaning.
+    redefinitions: BTreeMap<u64, Redefinition>,
 }
 
 impl<'a> ReadingOrder<'a> {
     fn new(worksheet: &'a Worksheet, editor: Option<&'a EditorSession>) -> Self {
         let order = worksheet.evaluation_order();
-        let mut symbolic = SymbolicPass::new(has_statement(&order, editor, |statement| {
-            statement.symbolic().is_some()
-        }));
+        let evaluates = has_statement(&order, editor, |statement| statement.symbolic().is_some());
+        let mut symbolic = SymbolicPass::new(evaluates, &worksheet.calculation);
         let mut unbound = disabled_region_ids(worksheet);
         unbound.extend(solve_block_child_ids(worksheet));
         let mut positions = HashMap::with_capacity(order.len());
         let mut definitions = HashMap::new();
         let mut seeds = HashMap::new();
+        let mut redefinitions = BTreeMap::new();
+        // Whether each name of the worksheet is a function so far.
+        let mut functions: HashMap<&str, bool> = HashMap::new();
         for (position, region) in order.into_iter().enumerate() {
             positions.entry(region.id).or_insert(position);
             let mut define = |name: &'a str| {
-                definitions.entry(name).or_insert(position);
+                definitions.entry(NameLabel::base(name)).or_insert(position);
             };
             match &region.kind {
-                RegionKind::Control(control) => define(&control.variable),
+                RegionKind::Control(control) => {
+                    define(&control.variable);
+                    functions.insert(&control.variable, false);
+                    symbolic.hide(&control.variable);
+                }
                 RegionKind::Table(table) => {
                     for column in &table.columns {
                         define(&column.name);
+                        functions.insert(&column.name, false);
+                        symbolic.hide(&column.name);
                     }
                 }
                 RegionKind::RichText(document) if !unbound.contains(&region.id) => {
@@ -982,6 +1053,26 @@ impl<'a> ReadingOrder<'a> {
             };
             if let Some(name) = statement.defined_name() {
                 define(name);
+                // Names inside a solve block or switched off mean nothing below.
+                if !unbound.contains(&region.id) {
+                    let is_function = matches!(statement.base(), Statement::DefineFunction { .. });
+                    let before = match functions.insert(name, is_function) {
+                        Some(true) => Some(Redefinition::UserFunction),
+                        Some(false) => Some(Redefinition::UserVariable),
+                        None => Redefinition::of_built_in(name),
+                    };
+                    // More elements of an array are no new definition of it.
+                    let extends = matches!(statement.base(), Statement::DefineElements { .. })
+                        && before == Some(Redefinition::UserVariable);
+                    if let Some(before) = before
+                        && !extends
+                    {
+                        redefinitions.insert(region.id, before);
+                    }
+                }
+            }
+            for name in statement.cleared_names() {
+                functions.remove(name);
             }
             if statement.symbolic().is_some() {
                 seeds
@@ -999,6 +1090,7 @@ impl<'a> ReadingOrder<'a> {
             definitions,
             seeds,
             final_seeds: symbolic.seeds().clone(),
+            redefinitions,
         }
     }
 
@@ -1009,6 +1101,10 @@ impl<'a> ReadingOrder<'a> {
         if let Some(statement) = statement {
             collect_statement_local_names(statement, &mut local);
         }
+        let local = local
+            .into_iter()
+            .map(|name| NameLabel::base(&name).to_string())
+            .collect();
         DefinedNames {
             definitions: &self.definitions,
             // A region outside the reading order sees every definition.
@@ -1084,10 +1180,15 @@ fn embedded_statements<'a>(
 }
 
 /// Pass that binds chained definitions to their symbolic results.
-fn binding_pass(order: &[&Region], editor: Option<&EditorSession>) -> SymbolicPass {
-    SymbolicPass::new(has_statement(order, editor, |statement| {
+fn binding_pass(
+    worksheet: &Worksheet,
+    order: &[&Region],
+    editor: Option<&EditorSession>,
+) -> SymbolicPass {
+    let binds = has_statement(order, editor, |statement| {
         matches!(statement, Statement::SymbolicChain { .. })
-    }))
+    });
+    SymbolicPass::new(binds, &worksheet.calculation)
 }
 
 fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
@@ -1098,7 +1199,12 @@ fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
                 collect_keyword_names(parts.keywords, out);
             }
         }
+        Statement::ShownDefinition { base, .. } => collect_statement_local_names(base, out),
         Statement::Define { expr, .. } | Statement::GlobalDefine { expr, .. } => {
+            collect_expr_local_names(expr, out);
+        }
+        Statement::DefineElements { target, expr } => {
+            collect_expr_local_names(target, out);
             collect_expr_local_names(expr, out);
         }
         Statement::DefineFunction { params, body, .. } => {
@@ -1301,29 +1407,88 @@ fn format_region_value(
     unit_system: UnitSystemSetting,
     format: &ResultFormat,
 ) -> Result<(String, Option<FormattedMatrix>), String> {
+    let display_unit = display_unit.map(str::trim).filter(|unit| !unit.is_empty());
+    if let Some(unit) = display_unit
+        && let Some(split) = mathcrab_core::split_mixed_unit(value, unit)
+    {
+        return match split.map_err(|error| error.to_string())? {
+            Value::String(text) => Ok((text, None)),
+            parts => format_region_value(&parts, None, unit_system, format),
+        };
+    }
+    let base_only =
+        display_unit.is_none() && format.unit.format_units && !format.unit.simplify_units;
+    let bare;
+    let value = if base_only {
+        // The unit that was typed counts no more.
+        bare = without_display_units(value);
+        &bare
+    } else {
+        value
+    };
+    let system_unit = common_dimension(value)
+        .filter(|dimension| {
+            let exponents = dimension.0.iter().filter(|&&exponent| exponent != 0);
+            !base_only || exponents.copied().eq([1])
+        })
+        .and_then(|dimension| unit_system.canonical_unit(dimension));
     if matches!(value, Value::Vector(_) | Value::Matrix(_))
-        && let Some(grid) = FormattedMatrix::from_value_with_unit(value, format, display_unit)
+        && let Some(grid) =
+            FormattedMatrix::from_value_with_unit(value, format, display_unit.or(system_unit))
     {
         let text = grid.flat_text();
         return Ok((text, Some(grid)));
     }
-    let rendered = if let Some(unit) = display_unit.map(str::trim).filter(|u| !u.is_empty()) {
-        format_value_in_unit_with_result_format(value, unit, format)
-    } else if unit_system.converts_display_units() {
-        if let Value::Quantity(quantity) = value
-            && let Some(unit) = unit_system.canonical_unit(quantity.dim)
-        {
-            match format_value_in_unit_with_result_format(value, unit, format) {
-                Ok(text) => Ok(text),
-                Err(_) => Ok(format_value_with_result_format(value, format)),
-            }
-        } else {
-            Ok(format_value_with_result_format(value, format))
-        }
-    } else {
-        Ok(format_value_with_result_format(value, format))
+    if let Some(unit) = display_unit {
+        return format_value_in_unit_with_result_format(value, unit, format)
+            .map(|text| (text, None));
+    }
+    if let Some(unit) = system_unit
+        && let Ok(text) = format_value_in_unit_with_result_format(value, unit, format)
+    {
+        return Ok((text, None));
+    }
+    if base_only
+        && let Value::Quantity(quantity) = value
+        && let Some((factor, unit)) = unit_system.base_units(quantity.dim)
+    {
+        let text = format_quantity_with_unit_text(quantity, factor, &unit, format);
+        return Ok((text, None));
+    }
+    Ok((format_value_with_result_format(value, format), None))
+}
+
+/// The dimension that `value` or all of its elements have.
+fn common_dimension(value: &Value) -> Option<mathcrab_core::Dimension> {
+    let elements = match value {
+        Value::Quantity(quantity) => return Some(quantity.dim),
+        Value::Vector(items) => items,
+        Value::Matrix(matrix) => &matrix.data,
+        _ => return None,
     };
-    rendered.map(|text| (text, None))
+    let mut dimensions = elements.iter().map(|element| match element {
+        Value::Quantity(quantity) => Some(quantity.dim),
+        _ => None,
+    });
+    let first = dimensions.next()??;
+    dimensions
+        .all(|dimension| dimension == Some(first))
+        .then_some(first)
+}
+
+/// `value` with every quantity in coherent SI units.
+fn without_display_units(value: &Value) -> Value {
+    let mut value = value.clone();
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Quantity(quantity) => quantity.display = None,
+            Value::Vector(items) => items.iter_mut().for_each(strip),
+            Value::Matrix(matrix) => matrix.data.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    strip(&mut value);
+    value
 }
 
 fn base_outcome_with_format(
@@ -1336,7 +1501,7 @@ fn base_outcome_with_format(
     match result {
         Ok(value) => match value {
             Value::Error(error) => (Some(EvalOutcome::Error(format!("error: {error}"))), None),
-            Value::Undefined => (Some(EvalOutcome::Value("undefined".to_string())), None),
+            Value::Undefined => (Some(EvalOutcome::Value("NaN".to_string())), None),
             _ if shows_result => {
                 match format_region_value(value, display_unit, unit_system, format) {
                     Ok((text, grid)) => (Some(EvalOutcome::Value(text)), grid),
@@ -1372,7 +1537,7 @@ fn outcome_from_evaluation_with_format(
                 );
                 (outcome.map(EvalOutcome::into_stale), grid)
             }
-            None => (Some(EvalOutcome::Pending), None),
+            None => (shows_result.then_some(EvalOutcome::Pending), None),
         },
         RegionState::Stale => {
             let Some(result) = &evaluation.result else {
@@ -1441,31 +1606,61 @@ fn placeholder_math_layout() -> MathLayout {
     MathLayout { head: None, body }
 }
 
+/// Put an inline result in the layout of its expression, so that both share a
+/// baseline and the block is tall enough for a unit written as a fraction.
+fn embed_result(
+    layout: &mut MathLayout,
+    outcome: Option<&EvalOutcome>,
+    result_embedded: &mut bool,
+    look: &MathLook,
+) {
+    let Some(outcome) = outcome.filter(|outcome| {
+        !*result_embedded
+            && outcome.placement() == ResultPlacement::Inline
+            && !outcome.is_error()
+            && !outcome.stale_was_error()
+    }) else {
+        return;
+    };
+    let style = look.layout_style();
+    let shaper = look.shaper(&MathFontShaper);
+    let Some(result) = display_result_layout(outcome, None, None, &style, &shaper) else {
+        return;
+    };
+    layout.body = combine_with_result(layout.body.clone(), result, &style, &shaper);
+    *result_embedded = true;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn math_region_size(
     layout: &MathLayout,
-    source: &str,
     outcome: Option<&EvalOutcome>,
     parse_error: Option<&ParseDiagnostic>,
     editing: bool,
-    style: &LayoutStyle,
-    explicit_size: Option<mathcrab_document::Size>,
+    look: &MathLook,
+    explicit_size: Option<DocSize>,
     result_embedded: bool,
 ) -> Size {
+    let style = &look.layout_style();
     let mut width = layout.content_width(style);
-    if editing {
-        width = width.max(text_width_estimate(source, SOURCE_FONT_SIZE));
-    }
     let error_outcome =
         outcome.is_some_and(|outcome| outcome.is_error() || outcome.stale_was_error());
     let display_outcome = if error_outcome { None } else { outcome };
-    let lines = math_lines_for(layout, editing, false, display_outcome);
+    let lines = math_lines_for(layout, style.font_size, editing, false, display_outcome);
     if let Some(outcome) = display_outcome
         && !result_embedded
         && let Some(origin) = lines.result_origin
     {
-        width = width
-            .max(origin.x + text_width_estimate(&outcome.sheet_text(), lines.result_font_size));
+        let text = outcome.sheet_text();
+        let result_width = if outcome.placement() == ResultPlacement::Inline {
+            let shaper = look.shaper(&MathFontShaper);
+            let value = text.strip_prefix("= ").unwrap_or(&text);
+            let value = formatted_result_layout(value, style, &shaper);
+            layout_equals_result(value, style, &shaper).width().0
+        } else {
+            text_width_estimate(&text, lines.result_font_size)
+        };
+        width = width.max(origin.x + result_width);
     }
     // Errors get one compact, region-clipped line with the full explanation
     // on hover/focus instead of widening the region across its neighbours.
@@ -1546,7 +1741,7 @@ pub fn region_specs_with_base(
             }
         }
     }
-    let mut symbolic = binding_pass(&evaluation_order, editor);
+    let mut symbolic = binding_pass(worksheet, &evaluation_order, editor);
     let mut next_synthetic = max_id.saturating_add(1);
     let mut used_ids = BTreeSet::new();
     let mut specs = Vec::with_capacity(worksheet.regions().len());
@@ -1640,6 +1835,8 @@ pub fn region_specs_with_base(
                     table.clone(),
                 ));
             }
+            // Without a name there is nothing to define.
+            RegionKind::Control(control) if control.variable.is_empty() => {}
             RegionKind::Control(control) => {
                 used_ids.insert(region.id);
                 match control_definition(control) {
@@ -1658,12 +1855,21 @@ pub fn region_specs_with_base(
             RegionKind::Include(include) => {
                 let resolution = include_sheets::resolve_include(
                     base_dir,
-                    &include.path,
+                    include,
                     disabled.contains(&region.id),
                 );
                 for (source, statement) in resolution.definitions {
                     let synthetic_id = unique_spec_id(&mut used_ids, &mut next_synthetic);
                     specs.push(RegionSpec::math(synthetic_id, source, statement));
+                }
+            }
+            RegionKind::SolveBlock(block) => {
+                let (live, incomplete) = solve_block_with_live_children(block, editor);
+                // An empty or half-written block has no result yet and must
+                // not show an error.
+                if !incomplete && solve_block_has_solver(&live) {
+                    used_ids.insert(region.id);
+                    specs.push(RegionSpec::solve_block(region.id, live));
                 }
             }
             _ => {}
@@ -1683,6 +1889,8 @@ pub struct WorksheetDisplays {
     pub disabled: BTreeSet<u64>,
     /// Pure document layout placements and area metadata.
     pub layout: DocumentLayout,
+    /// Definitions of names that already had a meaning, by region.
+    pub redefinitions: BTreeMap<u64, Redefinition>,
 }
 
 /// Collect math and text regions recursively in insertion order with inherited
@@ -1776,6 +1984,75 @@ fn solve_block_has_solver(block: &SolveBlock) -> bool {
     })
 }
 
+/// Size of a plot's block around content of this size.
+fn plot_bounds(content_width: f32, content_height: f32) -> Size {
+    Size {
+        width: (content_width + 2.0 * REGION_PADDING).max(24.0),
+        height: (content_height + 2.0 * REGION_PADDING).max(20.0),
+    }
+}
+
+/// Render a solve block's result inline beside its solver
+/// (`Find(x) = 3`), matching the ordinary evaluated-region look.
+fn add_solver_result(
+    worksheet: &Worksheet,
+    evaluations: &BTreeMap<RegionId, RegionEvaluation>,
+    solve_results: &BTreeMap<u64, Result<SolveBlockEvaluation, String>>,
+    room: &Room,
+    display: &mut RegionDisplay,
+) {
+    let Some((block_id, SolveBlockRole::Solver)) = solve_block_role_of(worksheet, display.id)
+    else {
+        return;
+    };
+    let Some(result) = solve_results.get(&block_id) else {
+        return;
+    };
+    let calculated = evaluations.get(&block_id).map(|block| block.state);
+    if let RegionDisplayKind::Math {
+        layout,
+        outcome,
+        parse_error,
+        editing,
+        eval_state,
+        result_embedded,
+        look,
+        ..
+    } = &mut display.kind
+    {
+        match result {
+            Ok(evaluation) => {
+                *outcome = (!evaluation.result_text.is_empty())
+                    .then(|| EvalOutcome::Value(evaluation.result_text.clone()));
+                *eval_state = calculated.unwrap_or(RegionState::Ok);
+            }
+            Err(error) => {
+                *outcome = Some(EvalOutcome::Error(format!("error: {error}")));
+                *eval_state = RegionState::Error;
+            }
+        }
+        embed_result(layout, outcome.as_ref(), result_embedded, look);
+        // The result needs room, too.
+        display.bounds = math_region_size(
+            layout,
+            outcome.as_ref(),
+            parse_error.as_ref(),
+            *editing,
+            look,
+            limited_size(worksheet, display.id, room),
+            *result_embedded,
+        );
+    }
+}
+
+/// Size a block was given by hand, as far as there is room for it.
+fn limited_size(worksheet: &Worksheet, id: u64, room: &Room) -> Option<DocSize> {
+    worksheet.region_size(id).map(|size| DocSize {
+        width: room.limit_width(size.width),
+        height: room.limit_height(size.height),
+    })
+}
+
 /// Size of a plot region's content, falling back to the default of its kind.
 fn plot_content_size(worksheet: &Worksheet, region_id: u64, plot: &PlotRegion) -> (f32, f32) {
     let (default_width, default_height) = default_plot_size(plot.plot.kind);
@@ -1791,86 +2068,33 @@ fn plot_content_size(worksheet: &Worksheet, region_id: u64, plot: &PlotRegion) -
     (content_width, content_height)
 }
 
-/// Evaluate solve blocks encountered in reading order using the core solver.
-///
-/// Solutions bind into later definitions, so everything up to the last block is
-/// executed again; worksheets without solve blocks skip this entirely.
-fn evaluate_solve_blocks(
+/// Outcomes of the solve blocks as the engine calculated them, with the results
+/// in the current number format.
+fn solve_block_results(
+    evaluations: &BTreeMap<RegionId, RegionEvaluation>,
     worksheet: &Worksheet,
-    editor: Option<&EditorSession>,
     opts: &FormatOptions,
-    base_dir: Option<&Path>,
 ) -> BTreeMap<u64, Result<SolveBlockEvaluation, String>> {
-    let mut results = BTreeMap::new();
     let order = worksheet.evaluation_order();
-    let Some(last) = order
+    let blocks = order
         .iter()
-        .rposition(|region| matches!(region.kind, RegionKind::SolveBlock(_)))
-    else {
-        return results;
-    };
-    let disabled = disabled_region_ids(worksheet);
-    let solve_children = solve_block_child_ids(worksheet);
-    let mut env = environment_for_settings(&worksheet.calculation);
-    env.set_io_policy(io_policy_for_base_dir(base_dir));
-    let mut symbolic = binding_pass(&order, editor);
-    for region in order.into_iter().take(last + 1) {
-        if disabled.contains(&region.id) || solve_children.contains(&region.id) {
-            continue;
-        }
-        match &region.kind {
-            RegionKind::Math(_) => {
-                if let Some(statement) = effective_statement(region, editor) {
-                    let _ = env.exec(&symbolic.resolve(&statement));
+        .filter(|region| matches!(region.kind, RegionKind::SolveBlock(_)));
+    blocks
+        .filter_map(|region| {
+            let evaluation = evaluations.get(&region.id)?;
+            let result = match (&evaluation.solution, evaluation.result.as_ref()?) {
+                (Some(solution), Ok(_)) => {
+                    let mut solution = SolveBlockEvaluation::clone(solution);
+                    solution.result_text = solution.shown.text(opts);
+                    Ok(solution)
                 }
-            }
-            RegionKind::Table(table) => {
-                for statement in table_column_statements(table) {
-                    let _ = env.exec(&statement);
-                }
-            }
-            RegionKind::Control(control) => {
-                if let Ok((_, statement)) = control_definition(control) {
-                    let _ = env.exec(&statement);
-                }
-            }
-            RegionKind::Include(include) => {
-                let resolution = include_sheets::resolve_include(
-                    base_dir,
-                    &include.path,
-                    disabled.contains(&region.id),
-                );
-                for (_, statement) in resolution.definitions {
-                    let _ = env.exec(&statement);
-                }
-            }
-            RegionKind::RichText(document) => {
-                for statement in embedded_statements(region.id, document, editor) {
-                    let _ = env.exec(&symbolic.resolve(statement));
-                }
-            }
-            RegionKind::SolveBlock(block) => {
-                let (live, incomplete) = solve_block_with_live_children(block, editor);
-                if incomplete || !solve_block_has_solver(&live) {
-                    // A clean/empty, placeholder-bearing, or partially authored
-                    // solve block has no result yet and must not render a
-                    // scary error or stale result.
-                    continue;
-                }
-                match solve_block_ui::evaluate_solve_block(&live, &env, opts) {
-                    Ok(evaluation) => {
-                        solve_block_ui::bind_solution(&mut env, &evaluation);
-                        results.insert(region.id, Ok(evaluation));
-                    }
-                    Err(error) => {
-                        results.insert(region.id, Err(error));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    results
+                (_, Err(EvalError::InvalidArgument(error))) => Err(error.clone()),
+                (_, Err(error)) => Err(error.to_string()),
+                (None, Ok(_)) => return None,
+            };
+            Some((region.id, result))
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1881,17 +2105,22 @@ fn build_region_display(
     editor: Option<&EditorSession>,
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     unit_system: UnitSystemSetting,
     disabled: &BTreeSet<u64>,
-    style: &LayoutStyle,
     order: &ReadingOrder<'_>,
     plots: &mut HashMap<u64, PlotRenderData>,
+    room: &Room,
     cache: &mut DisplayCache,
 ) -> Option<(RegionDisplay, Size)> {
     let is_disabled = disabled.contains(&region.id);
     match &region.kind {
         RegionKind::Math(statement) => {
+            let look = MathLook::new(&worksheet.math_format, &region.math_format);
+            let look = if room.scale < 1.0 {
+                look.scaled(room.scale)
+            } else {
+                look
+            };
             let evaluation = evaluations.get(&region.id);
             let mut eval_state = if is_disabled {
                 RegionState::Empty
@@ -1953,11 +2182,12 @@ fn build_region_display(
             let evaluating = effective_statement
                 .as_ref()
                 .is_some_and(Statement::shows_value);
-            let display_unit = display_units.get(&region.id).map(String::as_str);
+            let display_unit = region.display_unit.as_deref();
             let active_format = effective_region_result_format(worksheet, region.id, opts);
             let explicit_eval = editor
-                .map(|editor| editor.region_has_explicit_eval(region.id).unwrap_or(true))
-                .unwrap_or(true);
+                .and_then(|editor| editor.region_has_explicit_eval(region.id))
+                .unwrap_or(true)
+                && evaluating;
             let mut outcome = None;
             let mut result_matrix = None;
             let mut result_embedded = false;
@@ -1973,7 +2203,7 @@ fn build_region_display(
                                     (outcome, result_matrix) = outcome_from_evaluation_with_format(
                                         true,
                                         evaluation,
-                                        numeric.unit_symbol(),
+                                        numeric.unit_text().as_deref(),
                                         unit_system,
                                         &active_format,
                                     );
@@ -2028,6 +2258,18 @@ fn build_region_display(
                             }
                         }
                     }
+                    Some(Statement::ShownDefinition { numeric, .. }) => {
+                        (outcome, result_matrix) = outcome_from_evaluation_with_format(
+                            true,
+                            evaluation,
+                            numeric.unit_text().as_deref(),
+                            unit_system,
+                            &active_format,
+                        );
+                        result_embedded = !outcome
+                            .as_ref()
+                            .is_some_and(|outcome| outcome.is_error() || outcome.stale_was_error());
+                    }
                     Some(Statement::Evaluate(_)) if explicit_eval => {
                         let (computed, grid) = outcome_from_evaluation_with_format(
                             true,
@@ -2054,10 +2296,14 @@ fn build_region_display(
                     None => {}
                 }
             }
-            let layout = if let Some(incomplete) = &incomplete_editor {
-                let shaper = DeterministicShaper::default();
-                let (layout_box, _) =
-                    incomplete.to_layout_box_with_eval_and_units(style, &shaper, None, None);
+            let mut layout = if let Some(incomplete) = &incomplete_editor {
+                let shaper = look.shaper(&MathFontShaper);
+                let (layout_box, _) = incomplete.to_layout_box_with_eval_and_units(
+                    &look.layout_style(),
+                    &shaper,
+                    None,
+                    None,
+                );
                 MathLayout {
                     head: None,
                     body: layout_box,
@@ -2071,6 +2317,7 @@ fn build_region_display(
                     .unwrap_or_else(|| statement.clone());
                 let chained = statement.chained_numeric().is_some();
                 let inputs = MathInputs {
+                    look: look.clone(),
                     statement,
                     source: editor
                         .filter(|editor| {
@@ -2086,6 +2333,7 @@ fn build_region_display(
                 };
                 cache.math(region.id, inputs, &is_unit, |inputs, is_unit| {
                     math_layout(
+                        &inputs.look,
                         &inputs.statement,
                         inputs.source.as_deref(),
                         inputs.symbolic_result.as_deref(),
@@ -2095,14 +2343,14 @@ fn build_region_display(
                     )
                 })
             };
+            embed_result(&mut layout, outcome.as_ref(), &mut result_embedded, &look);
             let bounds = math_region_size(
                 &layout,
-                &source,
                 outcome.as_ref(),
                 parse_error.as_ref(),
                 editing,
-                style,
-                worksheet.region_size(region.id),
+                &look,
+                limited_size(worksheet, region.id, room),
                 result_embedded,
             );
             Some((
@@ -2122,6 +2370,7 @@ fn build_region_display(
                         result_embedded,
                         symbolic_result,
                         evaluating,
+                        look,
                     },
                 },
                 bounds,
@@ -2134,8 +2383,9 @@ fn build_region_display(
                 .to_string();
             let editing = editor.is_some_and(|editor| editor.active_region() == Some(region.id));
             let explicit = worksheet.region_size(region.id);
-            let explicit_width = explicit_text_width(worksheet, region.id);
-            let wrap_width = explicit_width.unwrap_or(DEFAULT_TEXT_WIDTH);
+            let explicit_width =
+                explicit_text_width(worksheet, region.id).map(|width| room.limit_width(width));
+            let wrap_width = room.limit_width(explicit_width.unwrap_or(DEFAULT_TEXT_WIDTH));
             let lines = crate::text_layout::wrap_text_with_measurer(
                 &display_text,
                 wrap_width,
@@ -2144,9 +2394,11 @@ fn build_region_display(
             );
             let width = explicit_width.unwrap_or_else(|| {
                 auto_text_width(lines.iter().map(|line| line.width).fold(0.0, f32::max))
+                    .min(wrap_width)
             });
             let content_height = lines.len().max(1) as f32 * TEXT_LINE_HEIGHT;
-            let explicit_height = explicit.map_or(0.0, |size| finite_positive(size.height));
+            let explicit_height =
+                explicit.map_or(0.0, |size| room.limit_height(finite_positive(size.height)));
             let bounds = Size {
                 width: (width + 2.0 * REGION_PADDING).max(24.0),
                 height: (content_height.max(explicit_height) + 2.0 * REGION_PADDING).max(20.0),
@@ -2167,11 +2419,10 @@ fn build_region_display(
         }
         RegionKind::Plot(plot) => {
             let (content_width, content_height) = plot_content_size(worksheet, region.id, plot);
+            let content_width = room.limit_width(content_width);
+            let content_height = room.limit_height(content_height);
             let render = plots.remove(&region.id)?;
-            let bounds = Size {
-                width: (content_width + 2.0 * REGION_PADDING).max(24.0),
-                height: (content_height + 2.0 * REGION_PADDING).max(20.0),
-            };
+            let bounds = plot_bounds(content_width, content_height);
             Some((
                 RegionDisplay {
                     id: region.id,
@@ -2193,8 +2444,9 @@ fn build_region_display(
                 .clone();
             let editing = editor.is_some_and(|editor| editor.active_region() == Some(region.id));
             let explicit = worksheet.region_size(region.id);
-            let explicit_width = explicit_text_width(worksheet, region.id);
-            let wrap_width = explicit_width.unwrap_or(DEFAULT_TEXT_WIDTH);
+            let explicit_width =
+                explicit_text_width(worksheet, region.id).map(|width| room.limit_width(width));
+            let wrap_width = room.limit_width(explicit_width.unwrap_or(DEFAULT_TEXT_WIDTH));
             let mut outcomes = BTreeMap::new();
             let mut embedded_results = BTreeMap::new();
             let active_format = effective_region_result_format(worksheet, region.id, opts);
@@ -2203,7 +2455,7 @@ fn build_region_display(
                 let unit = embedded
                     .statement
                     .chained_numeric()
-                    .and_then(NumericEval::unit_symbol);
+                    .and_then(NumericEval::unit_text);
                 let outcome = if is_disabled
                     || crate::struct_editor::statement_has_placeholders(embedded.statement)
                 {
@@ -2212,7 +2464,7 @@ fn build_region_display(
                     outcome_from_evaluation_with_format(
                         shows_result,
                         evaluations.get(&embedded.id),
-                        unit,
+                        unit.as_deref(),
                         unit_system,
                         &active_format,
                     )
@@ -2254,13 +2506,14 @@ fn build_region_display(
                     .is_some_and(|editor| editor.embedded_edit().is_some());
             let width = explicit_width.unwrap_or_else(|| {
                 if editing_inline_math {
-                    DEFAULT_TEXT_WIDTH
+                    wrap_width
                 } else {
-                    auto_text_width(content.width)
+                    auto_text_width(content.width).min(wrap_width)
                 }
             });
             let content_height = content.height.max(TEXT_LINE_HEIGHT);
-            let explicit_height = explicit.map_or(0.0, |size| finite_positive(size.height));
+            let explicit_height =
+                explicit.map_or(0.0, |size| room.limit_height(finite_positive(size.height)));
             let bounds = Size {
                 width: (width + 2.0 * REGION_PADDING).max(24.0),
                 height: (content_height.max(explicit_height) + 2.0 * REGION_PADDING).max(20.0),
@@ -2290,7 +2543,6 @@ pub fn build_worksheet_displays_with_margins(
     editor: Option<&EditorSession>,
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     margins: Margins,
 ) -> WorksheetDisplays {
     build_worksheet_displays_with_margins_and_base(
@@ -2298,7 +2550,6 @@ pub fn build_worksheet_displays_with_margins(
         editor,
         evaluations,
         opts,
-        display_units,
         margins,
         None,
     )
@@ -2312,7 +2563,6 @@ pub fn build_worksheet_displays_with_margins_and_base(
     editor: Option<&EditorSession>,
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     margins: Margins,
     base_dir: Option<&Path>,
 ) -> WorksheetDisplays {
@@ -2321,7 +2571,6 @@ pub fn build_worksheet_displays_with_margins_and_base(
         editor,
         evaluations,
         opts,
-        display_units,
         margins,
         base_dir,
         &mut DisplayCache::default(),
@@ -2336,82 +2585,103 @@ fn build_worksheet_displays_cached(
     editor: Option<&EditorSession>,
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     margins: Margins,
     base_dir: Option<&Path>,
     cache: &mut DisplayCache,
 ) -> WorksheetDisplays {
-    let style = layout_style();
     let disabled = disabled_region_ids(worksheet);
     let unit_system = UnitSystemSetting::from_worksheet(worksheet);
     let order = ReadingOrder::new(worksheet, editor);
-    let mut base_displays = Vec::new();
-    let mut measured = BTreeMap::new();
+    let solve_results = solve_block_results(evaluations, worksheet, opts);
     let regions = collect_math_text_regions(worksheet);
     let shown: HashSet<u64> = regions.iter().map(|(region, _)| region.id).collect();
     cache.retain(|id| shown.contains(&id));
     let mut plots = HashMap::new();
-    if regions
-        .iter()
-        .any(|(region, _)| matches!(region.kind, RegionKind::Plot(_)))
-    {
-        walk_plot_scopes(worksheet, evaluations, editor, base_dir, |id, plot, env| {
-            let size = plot_content_size(worksheet, id, plot);
-            plots.insert(id, cache.plot(id, plot, env, size));
-        });
-    }
-    for (region, page) in regions {
-        if let Some((display, bounds)) = build_region_display(
+    let build = |region: &Region,
+                 page: usize,
+                 plots: &mut HashMap<u64, PlotRenderData>,
+                 room: &Room,
+                 cache: &mut DisplayCache| {
+        let (mut display, _) = build_region_display(
             worksheet,
             region,
             page,
             editor,
             evaluations,
             opts,
-            display_units,
             unit_system,
             &disabled,
-            &style,
             &order,
-            &mut plots,
+            plots,
+            room,
             cache,
-        ) {
-            measured.insert(region.id, bounds);
-            base_displays.push(display);
+        )?;
+        add_solver_result(worksheet, evaluations, &solve_results, room, &mut display);
+        Some(display)
+    };
+
+    // Plots have the size they were given. Everything else is as large as its
+    // content, so it is built before anyone knows how much room there is.
+    let mut measured = BTreeMap::new();
+    let mut built = HashMap::new();
+    for &(region, page) in &regions {
+        if let RegionKind::Plot(plot) = &region.kind {
+            let (width, height) = plot_content_size(worksheet, region.id, plot);
+            measured.insert(region.id, plot_bounds(width, height));
+        } else if let Some(display) = build(region, page, &mut plots, &Room::UNLIMITED, cache) {
+            measured.insert(region.id, display.bounds);
+            built.insert(region.id, display);
         }
     }
-    let layout = compute_layout(worksheet, &measured, margins);
-    let solve_results = evaluate_solve_blocks(worksheet, editor, opts, base_dir);
-    // Render each solve block's solver result inline beside its solver child
-    // region (`Find(x) = 3`), matching the ordinary evaluated-region look.
-    for display in &mut base_displays {
-        let Some((block_id, role)) = solve_block_role_of(worksheet, display.id) else {
-            continue;
+    let margins = Margins::of_worksheet(worksheet, margins);
+    let wanted = stored_layout(worksheet, &measured, margins, false);
+    let margins = if worksheet.margins_fitted {
+        margins
+    } else {
+        writing_area::fitted_margins(worksheet, &wanted, margins)
+    };
+    let mut rooms = writing_area::rooms(worksheet, &wanted, margins);
+    if regions
+        .iter()
+        .any(|(region, _)| matches!(region.kind, RegionKind::Plot(_)))
+    {
+        walk_plot_scopes(worksheet, evaluations, editor, base_dir, |id, plot, env| {
+            let (width, height) = plot_content_size(worksheet, id, plot);
+            let room = rooms.get(&id).copied().unwrap_or(Room::UNLIMITED);
+            let size = (room.limit_width(width), room.limit_height(height));
+            plots.insert(id, cache.plot(id, plot, env, size));
+        });
+    }
+    let mut base_displays = Vec::with_capacity(regions.len());
+    for &(region, page) in &regions {
+        let room = rooms.entry(region.id).or_insert(Room::UNLIMITED);
+        let mut display = match built.remove(&region.id) {
+            Some(display) => display,
+            None => match build(region, page, &mut plots, room, cache) {
+                Some(display) => display,
+                None => continue,
+            },
         };
-        if role != SolveBlockRole::Solver {
-            continue;
-        }
-        let Some(result) = solve_results.get(&block_id) else {
-            continue;
-        };
-        if let RegionDisplayKind::Math {
-            outcome,
-            eval_state,
-            ..
-        } = &mut display.kind
-        {
-            match result {
-                Ok(evaluation) => {
-                    *outcome = Some(EvalOutcome::Value(evaluation.result_text.clone()));
-                    *eval_state = RegionState::Ok;
-                }
-                Err(error) => {
-                    *outcome = Some(EvalOutcome::Error(format!("error: {error}")));
-                    *eval_state = RegionState::Error;
-                }
+        // Scripts do not shrink evenly, so math may need another look.
+        for _ in 0..3 {
+            if !room.is_exceeded_by(display.bounds) {
+                break;
+            }
+            let is_math = matches!(region.kind, RegionKind::Math(_));
+            if is_math {
+                *room = room.shrunk_for(display.bounds);
+            }
+            if let Some(smaller) = build(region, page, &mut plots, room, cache.fitted()) {
+                display = smaller;
+            }
+            if !is_math {
+                break;
             }
         }
+        measured.insert(region.id, display.bounds);
+        base_displays.push(display);
     }
+    let layout = compute_layout(worksheet, &measured, margins);
     let mut error_ids: BTreeSet<u64> = BTreeSet::new();
     for display in &base_displays {
         let has_error = match &display.kind {
@@ -2466,6 +2736,7 @@ fn build_worksheet_displays_cached(
         document_regions,
         disabled: layout.disabled.clone(),
         layout,
+        redefinitions: order.redefinitions,
     }
 }
 
@@ -2475,14 +2746,12 @@ pub fn build_worksheet_displays(
     editor: Option<&EditorSession>,
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
 ) -> WorksheetDisplays {
     build_worksheet_displays_with_margins(
         worksheet,
         editor,
         evaluations,
         opts,
-        display_units,
         Margins::uniform(DEFAULT_MARGIN_PT),
     )
 }
@@ -2556,8 +2825,7 @@ pub fn evaluate_worksheet(worksheet: &Worksheet) -> Vec<RegionDisplay> {
     let specs = region_specs(worksheet, None);
     let evaluations = full_recompute_with_settings(&specs, worksheet.calculation);
     let opts = default_format_options(worksheet);
-    let empty_units = HashMap::new();
-    build_worksheet_displays(worksheet, None, &evaluations, &opts, &empty_units).regions
+    build_worksheet_displays(worksheet, None, &evaluations, &opts).regions
 }
 
 /// Evaluate a worksheet using an [`EditorSession`]'s live math sources.
@@ -2573,8 +2841,7 @@ pub fn evaluate_worksheet_with_editor(
     let specs = region_specs(worksheet, Some(editor));
     let evaluations = full_recompute_with_settings(&specs, worksheet.calculation);
     let opts = default_format_options(worksheet);
-    let empty_units = HashMap::new();
-    build_worksheet_displays(worksheet, Some(editor), &evaluations, &opts, &empty_units).regions
+    build_worksheet_displays(worksheet, Some(editor), &evaluations, &opts).regions
 }
 
 /// Build full worksheet displays using a persistent incremental engine and
@@ -2585,19 +2852,11 @@ pub fn evaluate_worksheet_with_engine_config(
     editor: &EditorSession,
     engine: &mut IncrementalEngine,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     margins: Margins,
     evaluate: bool,
 ) -> WorksheetDisplays {
     evaluate_worksheet_with_engine_config_and_base(
-        worksheet,
-        editor,
-        engine,
-        opts,
-        display_units,
-        margins,
-        evaluate,
-        None,
+        worksheet, editor, engine, opts, margins, evaluate, None,
     )
 }
 
@@ -2609,7 +2868,6 @@ pub fn evaluate_worksheet_with_engine_config_and_base(
     editor: &EditorSession,
     engine: &mut IncrementalEngine,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     margins: Margins,
     evaluate: bool,
     base_dir: Option<&Path>,
@@ -2628,7 +2886,6 @@ pub fn evaluate_worksheet_with_engine_config_and_base(
         Some(editor),
         &evaluations,
         opts,
-        display_units,
         margins,
         base_dir,
         &mut engine.display,
@@ -2643,13 +2900,11 @@ pub fn evaluate_worksheet_with_engine(
     engine: &mut IncrementalEngine,
 ) -> Vec<RegionDisplay> {
     let opts = default_format_options(worksheet);
-    let empty_units = HashMap::new();
     evaluate_worksheet_with_engine_config(
         worksheet,
         editor,
         engine,
         &opts,
-        &empty_units,
         Margins::uniform(DEFAULT_MARGIN_PT),
         true,
     )
@@ -2664,14 +2919,12 @@ pub fn evaluate_worksheet_with_engine_and_options(
     editor: &EditorSession,
     engine: &mut IncrementalEngine,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
 ) -> Vec<RegionDisplay> {
     evaluate_worksheet_with_engine_config(
         worksheet,
         editor,
         engine,
         opts,
-        display_units,
         Margins::uniform(DEFAULT_MARGIN_PT),
         true,
     )
@@ -2688,8 +2941,7 @@ pub fn evaluate_worksheet_with_evaluations(
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
 ) -> Vec<RegionDisplay> {
     let opts = default_format_options(worksheet);
-    let empty_units = HashMap::new();
-    build_worksheet_displays(worksheet, editor, evaluations, &opts, &empty_units).regions
+    build_worksheet_displays(worksheet, editor, evaluations, &opts).regions
 }
 
 /// Build display data from precomputed engine evaluations with explicit
@@ -2699,9 +2951,8 @@ pub fn evaluate_worksheet_with_options(
     editor: Option<&EditorSession>,
     evaluations: &BTreeMap<RegionId, RegionEvaluation>,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
 ) -> Vec<RegionDisplay> {
-    build_worksheet_displays(worksheet, editor, evaluations, opts, display_units).regions
+    build_worksheet_displays(worksheet, editor, evaluations, opts).regions
 }
 
 /// Build complete display models for a worksheet without live editor state.
@@ -2709,15 +2960,7 @@ pub fn worksheet_displays(worksheet: &Worksheet, margins: Margins) -> WorksheetD
     let specs = region_specs(worksheet, None);
     let evaluations = full_recompute_with_settings(&specs, worksheet.calculation);
     let opts = default_format_options(worksheet);
-    let empty_units = HashMap::new();
-    build_worksheet_displays_with_margins(
-        worksheet,
-        None,
-        &evaluations,
-        &opts,
-        &empty_units,
-        margins,
-    )
+    build_worksheet_displays_with_margins(worksheet, None, &evaluations, &opts, margins)
 }
 
 /// Build complete display models for a worksheet with an editor session.
@@ -2729,15 +2972,7 @@ pub fn worksheet_displays_with_editor(
     let specs = region_specs(worksheet, Some(editor));
     let evaluations = full_recompute_with_settings(&specs, worksheet.calculation);
     let opts = default_format_options(worksheet);
-    let empty_units = HashMap::new();
-    build_worksheet_displays_with_margins(
-        worksheet,
-        Some(editor),
-        &evaluations,
-        &opts,
-        &empty_units,
-        margins,
-    )
+    build_worksheet_displays_with_margins(worksheet, Some(editor), &evaluations, &opts, margins)
 }
 
 /// Build complete display models from a persistent engine, honoring automatic
@@ -2747,19 +2982,11 @@ pub fn worksheet_displays_with_engine_config(
     editor: &EditorSession,
     engine: &mut IncrementalEngine,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     margins: Margins,
     evaluate: bool,
 ) -> WorksheetDisplays {
     worksheet_displays_with_engine_config_and_base(
-        worksheet,
-        editor,
-        engine,
-        opts,
-        display_units,
-        margins,
-        evaluate,
-        None,
+        worksheet, editor, engine, opts, margins, evaluate, None,
     )
 }
 
@@ -2771,20 +2998,12 @@ pub fn worksheet_displays_with_engine_config_and_base(
     editor: &EditorSession,
     engine: &mut IncrementalEngine,
     opts: &FormatOptions,
-    display_units: &HashMap<u64, String>,
     margins: Margins,
     evaluate: bool,
     base_dir: Option<&Path>,
 ) -> WorksheetDisplays {
     evaluate_worksheet_with_engine_config_and_base(
-        worksheet,
-        editor,
-        engine,
-        opts,
-        display_units,
-        margins,
-        evaluate,
-        base_dir,
+        worksheet, editor, engine, opts, margins, evaluate, base_dir,
     )
 }
 
@@ -2828,6 +3047,7 @@ mod tests {
             40.0,
             30.0,
             18.0,
+            MATH_FONT_SIZE,
             false,
             false,
             Some(ResultPlacement::Inline),
@@ -2839,15 +3059,30 @@ mod tests {
         // No extra line below the expression.
         assert_eq!(lines.total_height, 30.0);
 
-        let editing =
-            math_line_layout(40.0, 30.0, 18.0, true, false, Some(ResultPlacement::Inline));
+        let editing = math_line_layout(
+            40.0,
+            30.0,
+            18.0,
+            MATH_FONT_SIZE,
+            true,
+            false,
+            Some(ResultPlacement::Inline),
+        );
         assert_eq!(editing.result_baseline, Some(18.0));
         assert!(editing.source_y.unwrap() >= 30.0, "source line goes below");
     }
 
     #[test]
     fn errors_go_on_a_small_line_below() {
-        let lines = math_line_layout(40.0, 30.0, 18.0, false, true, Some(ResultPlacement::Below));
+        let lines = math_line_layout(
+            40.0,
+            30.0,
+            18.0,
+            MATH_FONT_SIZE,
+            false,
+            true,
+            Some(ResultPlacement::Below),
+        );
         let origin = lines.result_origin.expect("error line");
         assert_eq!(origin.x, 0.0);
         assert!(origin.y > lines.diagnostic_y.unwrap());
@@ -2887,10 +3122,12 @@ mod tests {
             panic!("math region expected");
         };
         assert_eq!(outcome.as_ref().unwrap().sheet_text(), "= 2");
-        let lines = math_lines_for(layout, false, false, outcome.as_ref());
-        let origin = lines.result_origin.unwrap();
-        assert!(origin.x >= layout.content_width(&LayoutStyle::new(MATH_FONT_SIZE)));
-        assert!(region.bounds.width >= origin.x + 2.0 * REGION_PADDING);
+        let LayoutBox::Row(row) = &layout.body else {
+            panic!("the result follows the expression: {:?}", layout.body);
+        };
+        assert_eq!(row.children.len(), 3, "expression, equals sign and result");
+        let width = layout.content_width(&LayoutStyle::new(MATH_FONT_SIZE));
+        assert!(region.bounds.width >= width + 2.0 * REGION_PADDING - 0.01);
         assert!(
             (region.bounds.height - (layout.content_height() + 2.0 * REGION_PADDING)).abs() < 4.0,
             "height stays close to the expression: {:?}",
@@ -3025,7 +3262,7 @@ mod tests {
     }
 
     #[test]
-    fn text_region_bounds_ignore_horizontal_position_when_moving() {
+    fn text_keeps_its_lines_until_it_reaches_the_margin() {
         let text = "Dragging and arrow-moving a text region must keep the same \
                     wrap width and height instead of reflowing on every horizontal step.";
         for rich in [false, true] {
@@ -3040,25 +3277,23 @@ mod tests {
                 RegionKind::Text(text.to_string())
             };
             let id = ws.add(Position { x: 72.0, y: 72.0 }, kind);
-            let at_margin = evaluate_worksheet(&ws)[0].bounds;
-            assert!(
-                ws.set_region_position(id, Position { x: 300.0, y: 72.0 }),
-                "move {rich} region"
-            );
-            let mid_page = evaluate_worksheet(&ws)[0].bounds;
-            assert!(
-                ws.set_region_position(id, Position { x: 456.0, y: 72.0 }),
-                "move {rich} region right"
-            );
-            let at_right = evaluate_worksheet(&ws)[0].bounds;
-            assert_eq!(at_margin, mid_page, "rich={rich} mid-page move");
-            assert_eq!(at_margin, at_right, "rich={rich} right-page move");
+            let mut bounds_at = |x: f32| {
+                assert!(ws.set_region_position(id, Position { x, y: 72.0 }));
+                evaluate_worksheet(&ws)[0].bounds
+            };
+            let at_margin = bounds_at(72.0);
+            assert_eq!(at_margin, bounds_at(150.0), "rich={rich}");
             assert!(
                 at_margin.height > 2.0 * TEXT_LINE_HEIGHT
                     && at_margin.width > DEFAULT_TEXT_WIDTH * 0.5
                     && at_margin.width <= DEFAULT_TEXT_WIDTH + 2.0 * REGION_PADDING,
                 "rich={rich} wraps at the default width: {at_margin:?}"
             );
+            // Further to the right the lines end at the margin.
+            let near_margin = bounds_at(300.0);
+            // (half a square of the one-inch margins is split between both).
+            assert!(300.0 + near_margin.width <= 612.0 - 68.3, "rich={rich}");
+            assert!(near_margin.height > at_margin.height, "rich={rich}");
         }
     }
 
@@ -3356,9 +3591,8 @@ mod tests {
         let evals = crate::recalc::full_recompute(&specs);
         let opts = default_format_options(&ws);
 
-        let mut units = HashMap::new();
-        units.insert(id, "cm".to_string());
-        let displays = evaluate_worksheet_with_options(&ws, None, &evals, &opts, &units);
+        ws.region_mut(id).unwrap().display_unit = Some("cm".into());
+        let displays = evaluate_worksheet_with_options(&ws, None, &evals, &opts);
         let RegionDisplayKind::Math {
             outcome: Some(outcome),
             ..
@@ -3369,8 +3603,8 @@ mod tests {
         assert_eq!(outcome, &EvalOutcome::Value("(2.5 · 10³) cm".into()));
 
         // Incompatible unit yields a clean error outcome instead of panicking.
-        units.insert(id, "s".to_string());
-        let displays = evaluate_worksheet_with_options(&ws, None, &evals, &opts, &units);
+        ws.region_mut(id).unwrap().display_unit = Some("s".into());
+        let displays = evaluate_worksheet_with_options(&ws, None, &evals, &opts);
         let RegionDisplayKind::Math {
             outcome: Some(outcome),
             ..

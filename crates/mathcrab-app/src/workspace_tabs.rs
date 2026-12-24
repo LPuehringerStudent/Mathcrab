@@ -9,8 +9,6 @@
 //! dirty `*` markers, close confirmation, and per-tab undo/eval/view isolation
 //! are unit-testable headlessly.
 
-use std::collections::HashMap;
-
 use crate::document_history::DocumentHistory;
 use crate::domain::Document;
 use crate::recalc::IncrementalEngine;
@@ -35,8 +33,6 @@ pub struct WorkspaceTab {
     pub history: DocumentHistory,
     /// Cached display model for the worksheet.
     pub sheet: WorksheetView,
-    /// Per-region display-unit overrides.
-    pub display_units: HashMap<u64, String>,
     /// Zero-based active page index.
     pub current_page: usize,
 }
@@ -61,7 +57,6 @@ impl WorkspaceTab {
             view,
             history: DocumentHistory::default(),
             sheet,
-            display_units: HashMap::new(),
             current_page: 0,
         }
     }

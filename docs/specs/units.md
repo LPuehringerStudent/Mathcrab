@@ -67,7 +67,7 @@
 
 The catalogue must include at least these canonical symbols (case-sensitive):
 
-- SI base: `m`, `kg`, `g` (1e-3 kg, prefixable), `s`, `A`, `K`, `mol`, `cd`.
+- SI base: `m`, `kg`, `gm` (1e-3 kg; prefixed as `mg`, `µg`), `s`, `A`, `K`, `mol`, `cd`.
 - SI derived: `Hz`, `N`, `Pa`, `J`, `W`, `C`, `V`, `F`, `Ω`, `ohm`, `S`, `Wb`,
   `T`, `H`, `lm`, `lx`, `Bq`, `Gy`, `Sv`, `kat`.
 - Accepted metric: `L`/`l` (0.001 m³), `bar` (1e5 Pa), `min` (60 s),

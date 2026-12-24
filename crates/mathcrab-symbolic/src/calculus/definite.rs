@@ -9,12 +9,13 @@
 use std::collections::BTreeSet;
 
 use super::patterns::sign_hint;
-use super::{CalculusResult, IntCtx};
-use crate::assume::{AssumptionSet, Condition};
-use crate::command::{LimitDirection, LimitResult};
+use super::{CalculusResult, DIVERGENT_INTEGRAL, IntCtx};
+use crate::assume::{AssumptionPredicate, AssumptionSet, Condition, Sign};
+use crate::command::{LimitDirection, LimitResult, SolveResult};
 use crate::error::{CancelFlag, SymbolicBudget, SymbolicError, checkpoint};
-use crate::expr::{BuiltinFunction, Symbol, SymbolicExpr, SymbolicFunction};
+use crate::expr::{BuiltinFunction, Equation, Symbol, SymbolicExpr, SymbolicFunction};
 use crate::sampling::{self, Complex};
+use crate::solve::SolveModifier;
 use crate::util;
 
 /// Points scanned for interior poles.
@@ -43,9 +44,7 @@ pub(super) fn definite_integral(
     };
     let trials = definite.trials()?;
     if !trials.is_empty() && trials.iter().all(Trial::has_interior_pole) {
-        return Err(unsupported(
-            "integrand has a discontinuity in the integration interval",
-        ));
+        return definite.divergent_at_poles();
     }
     if let Some(result) = definite.gaussian()? {
         return Ok(result);
@@ -91,12 +90,89 @@ pub(super) fn definite_integral(
         | (LimitResult::Finite(_), LimitResult::PositiveInfinity) => {
             util::neg(SymbolicExpr::symbol("infinity"), budget, cancel)?
         }
-        _ => return Err(unsupported("the improper integral does not converge")),
+        _ => return Err(unsupported(DIVERGENT_INTEGRAL)),
     };
     Ok(CalculusResult {
         expr: value,
         conditions: ctx.conditions.into_iter().collect(),
     })
+}
+
+/// Cauchy principal value of an integral between constant bounds.
+pub(crate) fn principal_value(
+    expr: &SymbolicExpr,
+    variable: &Symbol,
+    (lower, upper): (&SymbolicExpr, &SymbolicExpr),
+    (assumptions, budget): (&AssumptionSet, &SymbolicBudget),
+    cancel: &dyn CancelFlag,
+) -> Result<SymbolicExpr, SymbolicError> {
+    let definite = Definite {
+        expr,
+        variable,
+        lower,
+        upper,
+        assumptions,
+        budget,
+        cancel,
+    };
+    let whole_line =
+        util::infinity_symbol(lower) == Some(-1) && util::infinity_symbol(upper) == Some(1);
+    let has_pole = definite.trials()?.iter().any(Trial::has_interior_pole);
+    if !has_pole && !whole_line {
+        return Ok(
+            definite_integral(expr, variable, lower, upper, (assumptions, budget), cancel)?.expr,
+        );
+    }
+    let (antiderivative, poles) = definite.around_poles()?;
+    let mut parts = Vec::with_capacity(poles.len() + 1);
+    // Both sides of a pole, and both ends of the real line, move together.
+    for pole in &poles {
+        let step = util::formula("$f", &[("f", &antiderivative)], budget, cancel)?;
+        let side = |source: &str| {
+            let at = util::formula(
+                source,
+                &[
+                    ("p", pole),
+                    ("e", &SymbolicExpr::Symbol(definite.step_symbol())),
+                ],
+                budget,
+                cancel,
+            )?;
+            util::substitute_var(&step, variable, &at, budget, cancel)
+        };
+        let gap = util::sub(side("$p - $e")?, side("$p + $e")?, budget, cancel)?;
+        parts.push(definite.approach(&gap, &util::zero(), LimitDirection::Right)?);
+    }
+    if whole_line {
+        let at = |source: &str| {
+            let end = util::formula(
+                source,
+                &[("e", &SymbolicExpr::Symbol(definite.step_symbol()))],
+                budget,
+                cancel,
+            )?;
+            util::substitute_var(&antiderivative, variable, &end, budget, cancel)
+        };
+        let ends = util::sub(at("$e")?, at("-$e")?, budget, cancel)?;
+        let infinity = SymbolicExpr::symbol("infinity");
+        parts.push(definite.approach(&ends, &infinity, LimitDirection::Left)?);
+    } else {
+        for (bound, inside, sign) in [
+            (upper, LimitDirection::Left, 1),
+            (lower, LimitDirection::Right, -1),
+        ] {
+            let LimitResult::Finite(value) = definite.endpoint(&antiderivative, bound, inside)?
+            else {
+                return Err(unsupported(DIVERGENT_INTEGRAL));
+            };
+            parts.push(if sign < 0 {
+                util::neg(value, budget, cancel)?
+            } else {
+                value
+            });
+        }
+    }
+    util::tidy(&util::add(parts, budget, cancel)?, budget, cancel)
 }
 
 fn unsupported(reason: &str) -> SymbolicError {
@@ -117,6 +193,139 @@ struct Definite<'a> {
 }
 
 impl Definite<'_> {
+    fn step_symbol(&self) -> Symbol {
+        Symbol::new("__mc_step")
+    }
+
+    /// Finite limit of an expression in [`Self::step_symbol`].
+    fn approach(
+        &self,
+        expr: &SymbolicExpr,
+        point: &SymbolicExpr,
+        direction: LimitDirection,
+    ) -> Result<SymbolicExpr, SymbolicError> {
+        let step = self.step_symbol();
+        let mut assumptions = self.assumptions.clone();
+        assumptions.add_sign(&step, Sign::Positive)?;
+        let expr = crate::rewrite::simplify_expression(
+            expr,
+            &assumptions,
+            self.budget,
+            false,
+            false,
+            self.cancel,
+        )?
+        .expr;
+        if !expr.contains_symbol(&step) {
+            return Ok(expr);
+        }
+        match crate::limits::limit_expression(
+            &expr,
+            &step,
+            point,
+            direction,
+            (&assumptions, self.budget),
+            self.cancel,
+        )? {
+            LimitResult::Finite(value) => Ok(value),
+            _ => Err(unsupported(DIVERGENT_INTEGRAL)),
+        }
+    }
+
+    /// An antiderivative that is real on both sides of every pole, and the
+    /// poles of the integrand between the bounds.
+    fn around_poles(&self) -> Result<(SymbolicExpr, Vec<SymbolicExpr>), SymbolicError> {
+        let (budget, cancel) = (self.budget, self.cancel);
+        let mut ctx = IntCtx::new(budget, cancel);
+        let antiderivative = real_logarithms(&ctx.integrate(self.expr, self.variable, 1)?);
+        let trigonometric = crate::transform::rewrite_expression(
+            self.expr,
+            crate::transform::RewriteTarget::SinCos,
+            budget,
+            cancel,
+        )?;
+        let mut divisors = Vec::new();
+        collect_divisors(&trigonometric, self.variable, &mut divisors);
+        let mut inside = AssumptionSet::default();
+        inside.add_predicate(&AssumptionPredicate::Between {
+            symbol: Some(self.variable.clone()),
+            lower: self.lower.clone(),
+            upper: self.upper.clone(),
+        })?;
+        let mut context = crate::SymbolicContext::with_assumptions(inside, *budget);
+        context.set_units_in_symbolics(false);
+        let mut poles = Vec::new();
+        for divisor in divisors {
+            let equation = Equation {
+                lhs: divisor.clone(),
+                rhs: util::zero(),
+            };
+            let result = context.solve_with_modifier(
+                &equation,
+                self.variable,
+                SolveModifier::Fully,
+                cancel,
+            )?;
+            let SolveResult::Solutions { roots, .. } = result else {
+                continue;
+            };
+            let roots = roots.into_iter().map(|root| root.value).collect();
+            for pole in context.admissible_solutions(self.variable, roots, cancel)? {
+                if sampling::constant_real(&pole).is_none() {
+                    return Err(unsupported("the poles depend on a parameter"));
+                }
+                if !poles.contains(&pole) {
+                    poles.push(pole);
+                }
+            }
+        }
+        Ok((antiderivative, poles))
+    }
+
+    /// An integral over a pole: infinite when the integrand has one sign
+    /// there, otherwise without a value.
+    fn divergent_at_poles(&self) -> Result<CalculusResult, SymbolicError> {
+        let none = || Err(unsupported(DIVERGENT_INTEGRAL));
+        let (antiderivative, poles) = match self.around_poles() {
+            Ok(found) => found,
+            Err(SymbolicError::Cancelled) => return Err(SymbolicError::Cancelled),
+            Err(_) => return none(),
+        };
+        let mut sign = None;
+        for pole in &poles {
+            for (direction, side) in [(LimitDirection::Left, 1), (LimitDirection::Right, -1)] {
+                let limit = crate::limits::limit_expression(
+                    &antiderivative,
+                    self.variable,
+                    pole,
+                    direction,
+                    (self.assumptions, self.budget),
+                    self.cancel,
+                );
+                let grows = match limit {
+                    Ok(LimitResult::PositiveInfinity) => side,
+                    Ok(LimitResult::NegativeInfinity) => -side,
+                    Ok(LimitResult::Finite(_)) => continue,
+                    Err(SymbolicError::Cancelled) => return Err(SymbolicError::Cancelled),
+                    _ => return none(),
+                };
+                if *sign.get_or_insert(grows) != grows {
+                    return none();
+                }
+            }
+        }
+        let infinity = SymbolicExpr::symbol("infinity");
+        let expr = match sign {
+            None => return none(),
+            Some(1) => infinity,
+            Some(_) => util::neg(infinity, self.budget, self.cancel)?,
+        };
+        Ok(CalculusResult {
+            expr,
+            conditions: Vec::new(),
+        })
+    }
+
     /// Antiderivative at one end, from inside the interval.
     fn endpoint(
         &self,
@@ -290,7 +499,7 @@ impl Definite<'_> {
                     };
                     match value {
                         LimitResult::Finite(value) => Ok(value),
-                        _ => Err(unsupported("the improper integral does not converge")),
+                        _ => Err(unsupported(DIVERGENT_INTEGRAL)),
                     }
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -390,7 +599,7 @@ impl Definite<'_> {
         let right = piece(rising, &root, self.upper)?;
         let diverges = |expr: &SymbolicExpr| util::infinity_symbol(expr).is_some();
         if diverges(&result.expr) || diverges(&right.expr) {
-            return Err(unsupported("the improper integral does not converge"));
+            return Err(unsupported(DIVERGENT_INTEGRAL));
         }
         result.expr = util::add(vec![result.expr, right.expr], budget, cancel)?;
         result.expr = util::tidy(&result.expr, budget, cancel)?;
@@ -551,6 +760,61 @@ fn bound_value(bound: &SymbolicExpr) -> Option<f64> {
     match util::infinity_symbol(bound) {
         Some(sign) => Some(f64::from(sign) * f64::INFINITY),
         None => sampling::constant_real(bound),
+    }
+}
+
+/// `ln(u)` as `ln(|u|)`, which has the same derivative on both sides of zero.
+fn real_logarithms(expr: &SymbolicExpr) -> SymbolicExpr {
+    let all = |children: &[SymbolicExpr]| children.iter().map(real_logarithms).collect();
+    match expr {
+        SymbolicExpr::Add(terms) => SymbolicExpr::Add(all(terms)),
+        SymbolicExpr::Mul(factors) => SymbolicExpr::Mul(all(factors)),
+        SymbolicExpr::Call {
+            function: SymbolicFunction::Builtin(BuiltinFunction::Ln),
+            args,
+        } if !matches!(
+            args.as_slice(),
+            [SymbolicExpr::Call {
+                function: SymbolicFunction::Builtin(BuiltinFunction::Abs),
+                ..
+            }]
+        ) =>
+        {
+            SymbolicExpr::Call {
+                function: SymbolicFunction::Builtin(BuiltinFunction::Ln),
+                args: vec![SymbolicExpr::Call {
+                    function: SymbolicFunction::Builtin(BuiltinFunction::Abs),
+                    args: args.clone(),
+                }],
+            }
+        }
+        _ => expr.clone(),
+    }
+}
+
+/// Bases of negative powers that contain `variable`.
+fn collect_divisors<'e>(
+    expr: &'e SymbolicExpr,
+    variable: &Symbol,
+    found: &mut Vec<&'e SymbolicExpr>,
+) {
+    match expr {
+        SymbolicExpr::Add(children)
+        | SymbolicExpr::Mul(children)
+        | SymbolicExpr::Call { args: children, .. } => {
+            for child in children {
+                collect_divisors(child, variable, found);
+            }
+        }
+        SymbolicExpr::Pow { base, exponent } => {
+            let divides =
+                matches!(exponent.as_ref(), SymbolicExpr::Exact(power) if power.is_negative());
+            if divides && base.contains_symbol(variable) && !found.contains(&base.as_ref()) {
+                found.push(base);
+            }
+            collect_divisors(base, variable, found);
+        }
+        _ => {}
     }
 }
 

@@ -37,6 +37,45 @@ pub enum AxisStyle {
     ZeroAxes,
 }
 
+/// Notation of the numbers beside the tick marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TickFormat {
+    /// Decimal, and scientific for very large and very small numbers.
+    #[default]
+    Automatic,
+    /// Always decimal.
+    Decimal,
+    /// One digit before the decimal point and a power of ten.
+    Scientific,
+    /// Like scientific, with exponents that are multiples of three.
+    Engineering,
+}
+
+impl TickFormat {
+    /// Every tick format, in the order of the menus.
+    pub const ALL: [Self; 4] = [
+        Self::Automatic,
+        Self::Decimal,
+        Self::Scientific,
+        Self::Engineering,
+    ];
+
+    /// Stable name used in files.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Decimal => "decimal",
+            Self::Scientific => "scientific",
+            Self::Engineering => "engineering",
+        }
+    }
+
+    /// Find a tick format by its [`key`](Self::key).
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|value| value.key() == key)
+    }
+}
+
 /// Specification of one axis.
 ///
 /// `min`, `max`, and `tick_step` are expressed in the axis display unit when
@@ -58,6 +97,14 @@ pub struct AxisSpec {
     pub label: Option<String>,
     /// Axis frame/origin style.
     pub axis_style: AxisStyle,
+    /// Draw a mark at every tick.
+    pub show_ticks: bool,
+    /// Write the value beside every tick.
+    pub show_tick_values: bool,
+    /// Notation of the tick values.
+    pub tick_format: TickFormat,
+    /// Digits after the decimal point, or `None` for as many as needed.
+    pub tick_decimals: Option<u8>,
 }
 
 impl Default for AxisSpec {
@@ -70,6 +117,10 @@ impl Default for AxisSpec {
             unit: None,
             label: None,
             axis_style: AxisStyle::Boxed,
+            show_ticks: true,
+            show_tick_values: true,
+            tick_format: TickFormat::Automatic,
+            tick_decimals: None,
         }
     }
 }
@@ -118,22 +169,45 @@ impl AxisSpec {
     }
 }
 
-/// Trace rendering style.
+/// Type of a trace: how its values are turned into a picture.
+///
+/// The line and the symbols are chosen separately, with
+/// [`TraceSpec::line_style`] and [`TraceSpec::symbol`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TraceStyle {
-    /// Connected polyline segments.
+    /// Points connected by a line. Every column of a matrix is its own line.
     #[default]
     Lines,
-    /// Point symbols only.
-    Points,
-    /// Connected polyline segments plus point symbols.
-    LinesAndPoints,
-    /// Vertical stem from the zero baseline to each point, plus a point symbol.
-    Stem,
-    /// Vertical bars from the zero baseline to each point.
-    Bar,
     /// Step polyline holding each value until the next sample.
     Step,
+    /// Vertical stem from the zero baseline to each point.
+    Stem,
+    /// Vertical columns from the zero baseline to each point.
+    Column,
+    /// Horizontal bars from the zero baseline to each point.
+    Bar,
+    /// Several sets of data as one trace, a line for each matrix column.
+    Waterfall,
+    /// Error bars between the two values in each row of a matrix.
+    Error,
+    /// Box plot. Each row of a matrix holds the first quartile, the median,
+    /// the third quartile, both ends of the whiskers, and any outliers.
+    Box,
+    /// A short line between the two values in each row of a matrix, which
+    /// shows the effect of changing a factor from low to high.
+    Effects,
+}
+
+impl TraceStyle {
+    /// Every row or column of the data has a width across the plot.
+    pub const fn has_width(self) -> bool {
+        matches!(self, Self::Column | Self::Bar | Self::Error | Self::Box)
+    }
+
+    /// Drawn from zero, so zero belongs to the visible range.
+    pub const fn starts_at_zero(self) -> bool {
+        matches!(self, Self::Column | Self::Bar | Self::Stem)
+    }
 }
 
 /// Stroke dash style.
@@ -148,19 +222,51 @@ pub enum LineStyle {
     Dotted,
     /// Alternating dash and dot.
     DashDot,
+    /// A dash and two dots.
+    DashDotDot,
+    /// No line, only symbols.
+    None,
 }
 
 impl LineStyle {
+    /// Every line style, in the order of the menus.
+    pub const ALL: [Self; 6] = [
+        Self::Solid,
+        Self::Dashed,
+        Self::Dotted,
+        Self::DashDot,
+        Self::DashDotDot,
+        Self::None,
+    ];
+
+    /// Stable name used in files.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Dashed => "dashed",
+            Self::Dotted => "dotted",
+            Self::DashDot => "dash_dot",
+            Self::DashDotDot => "dash_dot_dot",
+            Self::None => "none",
+        }
+    }
+
+    /// Find a line style by its [`key`](Self::key).
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|value| value.key() == key)
+    }
+
     /// Return a deterministic dash pattern in multiples of stroke thickness.
     ///
-    /// Empty for [`LineStyle::Solid`]. Backends can multiply each entry by the
+    /// Empty for [`LineStyle::Solid`] and [`LineStyle::None`]. Backends can multiply each entry by the
     /// stroke thickness to obtain document-point dash lengths.
     pub fn dash_pattern(self) -> &'static [f64] {
         match self {
-            Self::Solid => &[],
+            Self::Solid | Self::None => &[],
             Self::Dashed => &[6.0, 4.0],
             Self::Dotted => &[1.0, 2.0],
             Self::DashDot => &[6.0, 3.0, 1.0, 3.0],
+            Self::DashDotDot => &[6.0, 3.0, 1.0, 3.0, 1.0, 3.0],
         }
     }
 }
@@ -168,19 +274,84 @@ impl LineStyle {
 /// Point symbol shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SymbolKind {
-    /// Filled or outlined circle.
+    /// No symbol, only the line.
     #[default]
+    None,
+    /// Filled circle.
     Circle,
-    /// Square.
+    /// Filled square.
     Square,
-    /// Diamond.
+    /// Filled diamond.
     Diamond,
+    /// Filled triangle that points upward.
+    Triangle,
+    /// Filled star.
+    Star,
+    /// Outline of a circle.
+    HollowCircle,
+    /// Outline of a square.
+    HollowSquare,
+    /// Outline of a diamond.
+    HollowDiamond,
+    /// Outline of a triangle.
+    HollowTriangle,
+    /// Outline of a star.
+    HollowStar,
     /// Diagonal cross (`×`).
     Cross,
     /// Upright plus (`+`).
     Plus,
-    /// Upward-pointing triangle.
-    Triangle,
+}
+
+impl SymbolKind {
+    /// Every symbol, in the order of the menus.
+    pub const ALL: [Self; 13] = [
+        Self::None,
+        Self::Circle,
+        Self::Square,
+        Self::Diamond,
+        Self::Triangle,
+        Self::Star,
+        Self::HollowCircle,
+        Self::HollowSquare,
+        Self::HollowDiamond,
+        Self::HollowTriangle,
+        Self::HollowStar,
+        Self::Cross,
+        Self::Plus,
+    ];
+
+    /// Stable name used in files.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Circle => "circle",
+            Self::Square => "square",
+            Self::Diamond => "diamond",
+            Self::Triangle => "triangle",
+            Self::Star => "star",
+            Self::HollowCircle => "hollow_circle",
+            Self::HollowSquare => "hollow_square",
+            Self::HollowDiamond => "hollow_diamond",
+            Self::HollowTriangle => "hollow_triangle",
+            Self::HollowStar => "hollow_star",
+            Self::Cross => "cross",
+            Self::Plus => "plus",
+        }
+    }
+
+    /// Find a symbol by its [`key`](Self::key).
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|value| value.key() == key)
+    }
+
+    /// The inside of the symbol is filled.
+    pub const fn is_filled(self) -> bool {
+        matches!(
+            self,
+            Self::Circle | Self::Square | Self::Diamond | Self::Triangle | Self::Star
+        )
+    }
 }
 
 /// RGBA color with 8-bit channels.
@@ -305,7 +476,7 @@ pub struct TraceSpec {
     pub r_expr: Option<String>,
     /// Angle expression for polar plots.
     pub theta_expr: Option<String>,
-    /// Trace rendering style.
+    /// Type of the trace.
     pub style: TraceStyle,
     /// Stroke dash style.
     pub line_style: LineStyle,
@@ -325,6 +496,9 @@ pub struct TraceSpec {
     pub parameter: Option<String>,
     /// Sampling domain override.
     pub domain: TraceDomain,
+    /// Number of evenly spaced points at which a function is calculated, or
+    /// `None` to choose them where the curve needs them.
+    pub points: Option<usize>,
     /// Data expression for contour and 3D traces.
     ///
     /// For contour plots this is `z = f(x, y)` or an `M × N` matrix/expression.
@@ -345,13 +519,14 @@ impl Default for TraceSpec {
             style: TraceStyle::Lines,
             line_style: LineStyle::Solid,
             thickness: 1.0,
-            symbol: SymbolKind::Circle,
+            symbol: SymbolKind::None,
             symbol_size: 3.0,
             color: Color::BLUE,
             x_axis: 0,
             y_axis: 0,
             parameter: None,
             domain: TraceDomain::Auto,
+            points: None,
             data_expr: None,
         }
     }
@@ -451,6 +626,19 @@ impl TraceSpec {
     /// Set the sampling domain.
     pub fn with_domain(mut self, domain: TraceDomain) -> Self {
         self.domain = domain;
+        self
+    }
+
+    /// Draw symbols without a line between them.
+    pub fn scatter(mut self, symbol: SymbolKind) -> Self {
+        self.line_style = LineStyle::None;
+        self.symbol = symbol;
+        self
+    }
+
+    /// Set the number of evenly spaced points of a function.
+    pub fn with_points(mut self, points: usize) -> Self {
+        self.points = Some(points);
         self
     }
 
@@ -614,18 +802,10 @@ impl GridSpec {
 }
 
 /// Plot background appearance.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct BackgroundSpec {
-    /// Canvas background color.
-    pub color: Color,
-}
-
-impl Default for BackgroundSpec {
-    fn default() -> Self {
-        Self {
-            color: Color::WHITE,
-        }
-    }
+    /// Canvas background color; `None` lets the page show through.
+    pub color: Option<Color>,
 }
 
 /// Corner used to place the legend.

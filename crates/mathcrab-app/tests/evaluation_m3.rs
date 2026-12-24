@@ -36,7 +36,7 @@ fn value_text(evaluation: &mathcrab_app::recalc::RegionEvaluation) -> String {
 fn dependency_index_resolves_reading_order_redefinitions_and_captures() {
     let regions = vec![
         (0, Some(parse("a := 2"))),
-        (1, Some(parse("g(x) := a * x + k"))),
+        (1, Some(parse("g(x) := a * x + q"))),
         (2, Some(parse("a := 10"))),
         (3, Some(parse("g(3) + a"))),
         (4, None),
@@ -67,7 +67,7 @@ fn dependency_index_resolves_reading_order_redefinitions_and_captures() {
         index
             .unresolved
             .get(&1)
-            .is_some_and(|refs| refs.iter().any(|item| item.name == "k"))
+            .is_some_and(|refs| refs.iter().any(|item| item.name == "q"))
     );
 
     // Region 3 uses the redefined `a` and the function `g`.

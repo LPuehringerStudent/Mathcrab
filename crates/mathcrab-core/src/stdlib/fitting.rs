@@ -8,7 +8,7 @@ use super::util::{real_integer, wrong_arity};
 use super::{collect_complex_elements, collect_real_elements, real_scalar, real_vector_value};
 
 /// Callback used by `genfit`/`linfit` to invoke a user function value.
-type FunctionCall<'a> = &'a dyn Fn(&Value, Vec<Value>) -> Result<Value, ValueError>;
+pub(crate) type FunctionCall<'a> = &'a dyn Fn(&Value, Vec<Value>) -> Result<Value, ValueError>;
 
 #[inline(never)]
 pub(crate) fn dispatch(
@@ -170,7 +170,7 @@ fn interpolate_linear(vx: &[f64], vy: &[(f64, f64)], x: f64) -> Result<(f64, f64
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SplineKind {
+pub(crate) enum SplineKind {
     Cubic,
     Linear,
     Parabolic,
@@ -209,7 +209,7 @@ fn builtin_spline(args: &[Value], kind: SplineKind, name: &str) -> Result<Value,
     real_vector_value(vs)
 }
 
-fn spline_second_derivatives(
+pub(crate) fn spline_second_derivatives(
     vx: &[f64],
     vy: &[f64],
     kind: SplineKind,
@@ -338,7 +338,12 @@ impl std::ops::IndexMut<(usize, usize)> for BandMatrix {
     }
 }
 
-fn eval_cubic_spline(vx: &[f64], vy: &[f64], second: &[f64], x: f64) -> Result<f64, ValueError> {
+pub(crate) fn eval_cubic_spline(
+    vx: &[f64],
+    vy: &[f64],
+    second: &[f64],
+    x: f64,
+) -> Result<f64, ValueError> {
     let n = vx.len();
     if n == 1 {
         return Ok(vy[0]);
@@ -748,7 +753,7 @@ fn builtin_medfit(args: &[Value]) -> Result<Value, ValueError> {
 // Dense linear algebra helpers
 // ---------------------------------------------------------------------------
 
-fn solve_dense(matrix: &[Vec<f64>], rhs: &[f64]) -> Result<Vec<f64>, ValueError> {
+pub(crate) fn solve_dense(matrix: &[Vec<f64>], rhs: &[f64]) -> Result<Vec<f64>, ValueError> {
     let n = rhs.len();
     if matrix.len() != n || matrix.iter().any(|row| row.len() != n) {
         return Err(ValueError::InvalidArgument(
@@ -1486,7 +1491,7 @@ fn medsmooth_window(value: &Value) -> Result<usize, ValueError> {
     Ok(width as usize)
 }
 
-fn medsmooth_1d(values: &[f64], width: usize) -> Result<Vec<f64>, ValueError> {
+pub(crate) fn medsmooth_1d(values: &[f64], width: usize) -> Result<Vec<f64>, ValueError> {
     if width > values.len() {
         return Err(ValueError::InvalidArgument(
             "window width must be less than the length of the vector".into(),

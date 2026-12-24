@@ -9,20 +9,26 @@
 use std::collections::BTreeMap;
 
 use mathcrab_core::{BinOp, Expr, Statement, lookup_unit_info};
-use mathcrab_plot::{AxisSpec, Plot, PlotKind};
+use mathcrab_plot::{AxisSpec, AxisStyle, Plot, PlotKind};
 
 pub mod export;
 mod json_value;
+mod links;
+mod math_format;
 pub mod mcdx;
 pub mod mcrab;
 pub mod richtext;
 pub mod settings;
+mod spelling;
 pub mod symbolic;
+mod text_styles;
 
 pub use export::{
     ExportContext, worksheet_to_html, worksheet_to_html_with_context, worksheet_to_rtf,
     worksheet_to_rtf_with_context,
 };
+pub use links::{LinkTarget, MAX_TAG_CHARS, TagError};
+pub use math_format::MathFormat;
 pub use mcdx::{
     ImportReport, McdxError, McdxWarning, McdxWarningKind, import_mcdx_bytes, import_mcdx_path,
     read_mcdx_bytes, read_mcdx_bytes_with_report, read_mcdx_path, read_mcdx_path_with_report,
@@ -44,7 +50,7 @@ pub use richtext::{
     MAX_HYPERLINK_URL_BYTES, MAX_INDENT_LEVEL, MAX_RICH_TEXT_EMBEDDED_MATH,
     MAX_RICH_TEXT_HYPERLINK_RUNS, MAX_RICH_TEXT_INLINES_PER_PARAGRAPH, MAX_RICH_TEXT_PARAGRAPHS,
     MAX_RICH_TEXT_TEXT_BYTES, NamedTextStyle, Paragraph, ParagraphStyle, RichTextDocument,
-    TextAlignment, TextRun, TextRunStyle, TextScript,
+    TextAlignment, TextDefaults, TextRun, TextRunStyle, TextScript,
 };
 pub use settings::{
     CalculationSettings, ComplexDisplay, DEFAULT_COMPLEX_THRESHOLD, DEFAULT_CTOL,
@@ -55,6 +61,10 @@ pub use settings::{
     SettingsError, TableCoordinate, TableSize, UnitFormat, UnitFormatOverride, ZeroOverZeroPolicy,
     environment_for_settings,
 };
+pub use spelling::{
+    MAX_IGNORED_WORD_BYTES, MAX_IGNORED_WORDS, MAX_LANGUAGE_TAG_BYTES, SpellingSettings,
+};
+pub use text_styles::{MAX_TEXT_STYLE_NAME_BYTES, MAX_TEXT_STYLES, TextStyle, TextStyles};
 
 /// Default page width in points (US Letter).
 pub const DEFAULT_PAGE_WIDTH_PT: f32 = 612.0;
@@ -96,6 +106,24 @@ impl Default for Page {
             height: DEFAULT_PAGE_HEIGHT_PT,
         }
     }
+}
+
+/// Points in one centimetre.
+pub const POINTS_PER_CM: f32 = 72.0 / 2.54;
+
+/// Whether `page` is one of Mathcad Prime's US paper sizes (Letter, Legal,
+/// Ledger) in either orientation. Any other page counts as metric, as there.
+pub fn is_us_paper(page: Page) -> bool {
+    let (short, long) = if page.width <= page.height {
+        (page.width, page.height)
+    } else {
+        (page.height, page.width)
+    };
+    [(612.0, 792.0), (612.0, 1008.0), (792.0, 1224.0)]
+        .iter()
+        .any(|(width, height): &(f32, f32)| {
+            (short - width).abs() < 1.0 && (long - height).abs() < 1.0
+        })
 }
 
 /// Preferred display unit system stored in legacy worksheet settings.
@@ -434,7 +462,7 @@ impl GridSize {
 }
 
 /// Page presentation flags persisted under worksheet settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagePresentation {
     /// Page or draft view mode, default [`PageViewMode::Page`].
     pub view_mode: PageViewMode,
@@ -444,6 +472,54 @@ pub struct PagePresentation {
     pub show_page_frame: bool,
     /// Whether the header/footer layout grid is drawn, default `false`.
     pub show_hf_grid: bool,
+    /// Whether every few lines of the grid are drawn darker, default `true`.
+    pub show_major_grid: bool,
+    /// Color of the paper as red, green and blue. `None` is the plain page,
+    /// which follows the theme of the application.
+    pub background: Option<[u8; 3]>,
+}
+
+impl Default for PagePresentation {
+    fn default() -> Self {
+        Self {
+            view_mode: PageViewMode::default(),
+            grid_size: GridSize::default(),
+            show_page_frame: false,
+            show_hf_grid: false,
+            show_major_grid: true,
+            background: None,
+        }
+    }
+}
+
+impl PagePresentation {
+    /// The paper color as `#rrggbb`.
+    pub fn background_html(&self) -> Option<String> {
+        self.background
+            .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"))
+    }
+
+    /// Read a paper color from `#rrggbb` or `#aarrggbb`. A color that is not
+    /// fully opaque is mixed with white, like on paper.
+    pub fn parse_background(value: &str) -> Option<[u8; 3]> {
+        let hex = value.trim().strip_prefix('#')?;
+        if !hex.is_ascii() {
+            return None;
+        }
+        let (alpha, hex) = match hex.len() {
+            6 => ("ff", hex),
+            8 => hex.split_at(2),
+            _ => return None,
+        };
+        let alpha = u32::from(u8::from_str_radix(alpha, 16).ok()?);
+        let mut color = [0; 3];
+        for (index, channel) in color.iter_mut().enumerate() {
+            let value = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+            let mixed = (u32::from(value) * alpha + 255 * (255 - alpha)) / 255;
+            *channel = u8::try_from(mixed).unwrap_or(255);
+        }
+        Some(color)
+    }
 }
 
 /// Page margins stored with a worksheet, in points.
@@ -654,10 +730,46 @@ pub struct SolveBlock {
 pub struct IncludeWorksheet {
     /// Safe relative path to the included `.mcrab` file.
     pub path: String,
+    /// Definitions kept in this worksheet, used instead of the file.
+    pub copy: Option<IncludeCopy>,
 }
 
-/// Maximum number of named rows in a ComboBox or options in a RadioButton.
+/// What an included worksheet defined when its copy was made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IncludeCopy {
+    /// The definitions in calculation order.
+    pub definitions: Vec<Statement>,
+    /// The file and all files that it includes.
+    pub files: Vec<IncludedFile>,
+}
+
+/// A file that a copy was made from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncludedFile {
+    /// Path relative to the folder of the worksheet, with `/` between parts.
+    pub path: String,
+    /// Fingerprint of the content, to notice changes.
+    pub hash: u64,
+}
+
+impl IncludedFile {
+    /// Remember a file with this content.
+    pub fn new(path: String, content: &[u8]) -> Self {
+        // FNV-1a; it has to stay the same because worksheets store it.
+        let hash = content
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        Self { path, hash }
+    }
+}
+
+/// Maximum number of rows a control offers to choose.
 pub const MAX_CONTROL_ROWS: usize = 512;
+
+/// Maximum number of value columns of a control with choices.
+pub const MAX_CONTROL_COLUMNS: usize = 32;
 
 /// Maximum UTF-8 byte length of a control variable label.
 pub const MAX_CONTROL_LABEL_LEN: usize = 256;
@@ -694,54 +806,33 @@ impl SliderOrientation {
     }
 }
 
-/// One named row of a ComboBox control (label plus numeric value and unit).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ComboRow {
-    /// Display label shown in the dropdown.
-    pub label: String,
-    /// Numeric value bound to the worksheet variable when selected.
-    pub value: f64,
-    /// Optional engineering unit multiplied onto the numeric value.
+/// How a control offers its choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChoiceStyle {
+    /// Only the chosen row is visible; a click opens the others.
+    DropDown,
+    /// Several rows are visible in a box that scrolls.
+    List,
+    /// All rows are visible with a round button each.
+    Radio,
+}
+
+/// One value column of a control with choices.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChoiceColumn {
+    /// Heading of the column, or empty.
+    pub title: String,
+    /// Optional engineering unit of every value in the column.
     pub unit: Option<String>,
 }
 
-impl ComboRow {
-    /// Construct a named row with an optional unit.
-    pub fn new(label: impl Into<String>, value: f64, unit: Option<&str>) -> Self {
-        Self {
-            label: label.into(),
-            value,
-            unit: unit
-                .map(str::trim)
-                .filter(|unit| !unit.is_empty())
-                .map(str::to_string),
-        }
-    }
-}
-
-/// One radio option in a RadioButton group.
+/// One row a control offers to choose.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RadioOption {
-    /// Display label shown beside the radio button.
+pub struct ChoiceRow {
+    /// Text shown for the row.
     pub label: String,
-    /// Numeric value bound to the worksheet variable when selected.
-    pub value: f64,
-    /// Optional engineering unit multiplied onto the numeric value.
-    pub unit: Option<String>,
-}
-
-impl RadioOption {
-    /// Construct a labelled option with an optional unit.
-    pub fn new(label: impl Into<String>, value: f64, unit: Option<&str>) -> Self {
-        Self {
-            label: label.into(),
-            value,
-            unit: unit
-                .map(str::trim)
-                .filter(|unit| !unit.is_empty())
-                .map(str::to_string),
-        }
-    }
+    /// One value for each column; `None` where nothing was entered.
+    pub values: Vec<Option<f64>>,
 }
 
 /// Interactive input-control payload bound to a worksheet variable.
@@ -763,57 +854,116 @@ pub enum ControlKind {
         /// Optional engineering unit symbol.
         unit: Option<String>,
     },
-    /// Boolean checkbox (true/false or 1/0).
+    /// Check box that gives one of two values.
     CheckBox {
         /// Current checked state.
         checked: bool,
-        /// Bind as numeric `1`/`0` instead of boolean `true`/`false`.
+        /// Give the numbers `on` and `off` instead of `true` and `false`.
         as_number: bool,
+        /// Number while the box is checked.
+        on: f64,
+        /// Number while the box is not checked.
+        off: f64,
+        /// Optional engineering unit symbol of both numbers.
+        unit: Option<String>,
     },
-    /// Named dropdown with numeric values and optional units.
-    ComboBox {
-        /// Named rows offered by the dropdown.
-        rows: Vec<ComboRow>,
+    /// Drop-down, list box or radio buttons: a table to choose one row of.
+    Choice {
+        /// Presentation of the rows.
+        style: ChoiceStyle,
+        /// Value columns, at least one.
+        columns: Vec<ChoiceColumn>,
+        /// Rows, at least one.
+        rows: Vec<ChoiceRow>,
         /// Currently selected row index.
         selected: usize,
     },
-    /// Numeric text input bound to a worksheet variable.
+    /// Push button. Every press switches its value between 0 and 1, so that
+    /// everything that depends on it is calculated again.
+    Button {
+        /// The value is 1.
+        pressed: bool,
+    },
+    /// Field to type a value into.
     TextBox {
         /// Text currently shown in the input field.
         text: String,
+        /// Give the text itself instead of the number it spells.
+        as_text: bool,
         /// Optional engineering unit symbol.
         unit: Option<String>,
-    },
-    /// Mutually exclusive radio-button group.
-    RadioButton {
-        /// Selectable options.
-        options: Vec<RadioOption>,
-        /// Currently selected option index.
-        selected: usize,
     },
 }
 
 /// Interactive worksheet input control bound to a worksheet variable.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControlRegion {
-    /// Worksheet variable defined by this control (valid identifier).
+    /// Worksheet variable defined by this control: a valid identifier, or
+    /// empty while the control has no name and defines nothing.
     pub variable: String,
-    /// Human-readable control label.
+    /// Text beside the control, or empty.
     pub label: String,
+    /// The `name :=` in front of the control is not shown.
+    pub hide_name: bool,
     /// Control presentation and current value.
     pub kind: ControlKind,
 }
 
+impl ControlKind {
+    /// Choices with one value each, all in the same unit.
+    pub fn choice(
+        style: ChoiceStyle,
+        unit: Option<&str>,
+        rows: &[(&str, f64)],
+        selected: usize,
+    ) -> Self {
+        Self::Choice {
+            style,
+            columns: vec![ChoiceColumn {
+                title: String::new(),
+                unit: unit.map(str::to_string),
+            }],
+            rows: (rows.iter())
+                .map(|(label, value)| ChoiceRow {
+                    label: (*label).to_string(),
+                    values: vec![Some(*value)],
+                })
+                .collect(),
+            selected,
+        }
+    }
+}
+
 impl ControlRegion {
+    /// Unit shown behind the value of a slider or an input field.
+    pub fn shown_unit(&self) -> Option<&str> {
+        match &self.kind {
+            ControlKind::Slider { unit, .. }
+            | ControlKind::TextBox {
+                unit,
+                as_text: false,
+                ..
+            } => unit
+                .as_deref()
+                .map(str::trim)
+                .filter(|unit| !unit.is_empty()),
+            _ => None,
+        }
+    }
+
     /// Canonical control kind token (`slider`, `checkbox`, `combobox`,
-    /// `textbox`, or `radiobutton`).
+    /// `listbox`, `radiobutton`, `button` or `textbox`).
     pub fn control_kind_name(&self) -> &'static str {
         match self.kind {
             ControlKind::Slider { .. } => "slider",
             ControlKind::CheckBox { .. } => "checkbox",
-            ControlKind::ComboBox { .. } => "combobox",
+            ControlKind::Choice { style, .. } => match style {
+                ChoiceStyle::DropDown => "combobox",
+                ChoiceStyle::List => "listbox",
+                ChoiceStyle::Radio => "radiobutton",
+            },
+            ControlKind::Button { .. } => "button",
             ControlKind::TextBox { .. } => "textbox",
-            ControlKind::RadioButton { .. } => "radiobutton",
         }
     }
 
@@ -830,32 +980,46 @@ impl ControlRegion {
                 let clamped = value.clamp(*min, *max);
                 format_with_unit(clamped, unit.as_deref())
             }
-            ControlKind::CheckBox { checked, as_number } => {
+            ControlKind::CheckBox {
+                checked,
+                as_number,
+                on,
+                off,
+                unit,
+            } => {
                 if *as_number {
-                    if *checked { "1" } else { "0" }.to_string()
+                    format_with_unit(if *checked { *on } else { *off }, unit.as_deref())
                 } else if *checked {
                     "true".to_string()
                 } else {
                     "false".to_string()
                 }
             }
-            ControlKind::ComboBox { rows, selected } => rows
+            ControlKind::Button { pressed } => if *pressed { "1" } else { "0" }.to_string(),
+            ControlKind::Choice { rows, selected, .. } => rows
                 .get(*selected)
                 .map_or_else(|| "(none)".to_string(), |row| row.label.clone()),
-            ControlKind::TextBox { text, .. } => text.clone(),
-            ControlKind::RadioButton { options, selected } => options
-                .get(*selected)
-                .map_or_else(|| "(none)".to_string(), |option| option.label.clone()),
+            ControlKind::TextBox {
+                text,
+                unit,
+                as_text,
+            } => match unit.as_deref().filter(|_| !as_text) {
+                Some(unit) => format!("{text} {unit}"),
+                None => text.clone(),
+            },
         }
     }
 
     /// Build the worksheet definition source and AST that binds this control's
     /// variable when evaluated in reading order.
     ///
-    /// Returns a diagnostic when the control carries an invalid unit, a
-    /// non-finite value, an out-of-range selection, or unparseable TextBox
+    /// Returns a diagnostic when the control has no name or carries an invalid
+    /// unit, a non-finite value, an out-of-range selection, or unparseable TextBox
     /// text.
     pub fn definition_statement(&self) -> Result<(String, Statement), String> {
+        if self.variable.is_empty() {
+            return Err("the control has no name".into());
+        }
         let (expr, value_text) = match &self.kind {
             ControlKind::Slider {
                 min,
@@ -872,12 +1036,15 @@ impl ControlRegion {
                 }
                 numeric_expr(value.clamp(*min, *max), unit.as_deref())?
             }
-            ControlKind::CheckBox { checked, as_number } => {
+            ControlKind::CheckBox {
+                checked,
+                as_number,
+                on,
+                off,
+                unit,
+            } => {
                 if *as_number {
-                    (
-                        Expr::Number(if *checked { 1.0 } else { 0.0 }),
-                        if *checked { "1" } else { "0" }.to_string(),
-                    )
+                    numeric_expr(if *checked { *on } else { *off }, unit.as_deref())?
                 } else {
                     (
                         Expr::Bool(*checked),
@@ -885,13 +1052,26 @@ impl ControlRegion {
                     )
                 }
             }
-            ControlKind::ComboBox { rows, selected } => {
+            ControlKind::Button { pressed } => {
+                numeric_expr(if *pressed { 1.0 } else { 0.0 }, None)?
+            }
+            ControlKind::Choice {
+                columns,
+                rows,
+                selected,
+                ..
+            } => {
                 let row = rows
                     .get(*selected)
-                    .ok_or_else(|| "combobox selection is out of range".to_string())?;
-                numeric_expr(row.value, row.unit.as_deref())?
+                    .ok_or_else(|| "no row is chosen".to_string())?;
+                choice_expr(columns, row)?
             }
-            ControlKind::TextBox { text, unit } => {
+            ControlKind::TextBox {
+                text,
+                as_text: true,
+                ..
+            } => text_expr(text),
+            ControlKind::TextBox { text, unit, .. } => {
                 let trimmed = text.trim();
                 let value: f64 = trimmed
                     .parse()
@@ -900,12 +1080,6 @@ impl ControlRegion {
                     return Err("text box value must be finite".into());
                 }
                 numeric_expr(value, unit.as_deref())?
-            }
-            ControlKind::RadioButton { options, selected } => {
-                let option = options
-                    .get(*selected)
-                    .ok_or_else(|| "radio button selection is out of range".to_string())?;
-                numeric_expr(option.value, option.unit.as_deref())?
             }
         };
         let source = format!("{} := {value_text}", self.variable);
@@ -935,6 +1109,28 @@ pub fn validate_control_unit_symbol(spec: &str) -> Result<String, String> {
     }
     let _ = unit_spec_expr(trimmed)?;
     Ok(trimmed.to_string())
+}
+
+/// `value` given in the unit `from`, expressed in the unit `to`.
+fn convert_control_value(value: f64, from: Option<&str>, to: Option<&str>) -> Result<f64, String> {
+    let ratio = Expr::Binary {
+        op: BinOp::Div,
+        lhs: Box::new(numeric_expr(value, from)?.0),
+        rhs: Box::new(numeric_expr(1.0, to)?.0),
+    };
+    match mathcrab_core::Environment::new().eval(&ratio) {
+        Ok(mathcrab_core::Value::Number(number)) if number.re().is_finite() => {
+            // Without the noise of the conversion.
+            let value = number.re();
+            Ok(format!("{value:.12e}").parse().unwrap_or(value))
+        }
+        _ => Err("the values of a column need units of the same kind".into()),
+    }
+}
+
+/// Expression for a control unit specification, for typesetting it.
+pub fn control_unit_expr(spec: &str) -> Option<Expr> {
+    unit_spec_expr(spec.trim()).ok()
 }
 
 fn unit_spec_expr(spec: &str) -> Result<Expr, String> {
@@ -1008,6 +1204,35 @@ fn unit_factor_expr(factor: &str, spec: &str) -> Result<Expr, String> {
             rhs: Box::new(Expr::Number(f64::from(exponent))),
         }),
         None => Ok(base),
+    }
+}
+
+fn text_expr(text: &str) -> (Expr, String) {
+    let quoted = text.replace('\\', "\\\\").replace('"', "\\\"");
+    (Expr::String(text.to_string()), format!("\"{quoted}\""))
+}
+
+/// Value of a chosen row: its number, a vector if there are several columns,
+/// or its text if there is one column and it is empty.
+fn choice_expr(columns: &[ChoiceColumn], row: &ChoiceRow) -> Result<(Expr, String), String> {
+    if let ([_], [None]) = (columns, row.values.as_slice()) {
+        return Ok(text_expr(&row.label));
+    }
+    let mut cells = Vec::with_capacity(columns.len());
+    let mut texts = Vec::with_capacity(columns.len());
+    for (column, value) in columns.iter().zip(&row.values) {
+        let value = value.ok_or_else(|| format!("“{}” has an empty value", row.label))?;
+        let (cell, text) = numeric_expr(value, column.unit.as_deref())?;
+        cells.push(cell);
+        texts.push(text);
+    }
+    match (cells.pop(), cells.is_empty()) {
+        (Some(cell), true) => Ok((cell, texts.concat())),
+        (Some(cell), false) => {
+            cells.push(cell);
+            Ok((Expr::Vector(cells), format!("[{}]", texts.join("; "))))
+        }
+        (None, _) => Err("the control has no value column".into()),
     }
 }
 
@@ -1174,15 +1399,21 @@ impl PlotRegion {
     }
 
     /// Create an empty XY plot with Mathcad Prime defaults: linear X range
-    /// `-10..10`, auto-ranged Y, a single empty trace slot and axis labels.
+    /// `-10..10`, auto-ranged Y, a single empty trace slot, axis labels and axes through
+    /// zero.
     pub fn xy() -> Self {
         let mut plot = Plot::xy();
         plot.x_axes = vec![
             AxisSpec::new()
                 .with_range(DEFAULT_XY_AXIS_RANGE.0, DEFAULT_XY_AXIS_RANGE.1)
-                .with_label("x"),
+                .with_label("x")
+                .with_style(AxisStyle::Crossed),
         ];
-        plot.y_axes = vec![AxisSpec::new().with_label("y")];
+        plot.y_axes = vec![
+            AxisSpec::new()
+                .with_label("y")
+                .with_style(AxisStyle::Crossed),
+        ];
         Self::new(plot)
     }
 
@@ -1255,8 +1486,6 @@ pub enum RegionKind {
     RichText(RichTextDocument),
     /// Full-width collapsible area containing child regions.
     Area(Area),
-    /// Forced page break at [`Region::pos`]` .y`.
-    PageBreak,
     /// Embedded or path-referenced image.
     Image(ImageContent),
     /// Input table defining column vectors in reading order.
@@ -1292,6 +1521,11 @@ pub struct Region {
     pub display_unit: Option<String>,
     /// Optional per-region result-format override.
     pub result_format: Option<ResultFormatOverride>,
+    /// Formatting of this region's math where it differs from
+    /// [`Worksheet::math_format`].
+    pub math_format: MathFormat,
+    /// Name that links lead to (Mathcad `tag`), see [`Worksheet::set_tag`].
+    pub tag: Option<String>,
 }
 
 /// One math-bearing item in worksheet reading or evaluation order.
@@ -1412,6 +1646,28 @@ fn is_valid_page(page: Page) -> bool {
         && page.height <= mcrab::MAX_PAGE_DIMENSION_PT
 }
 
+impl Region {
+    /// Regions directly inside this one.
+    fn nested(&self) -> Vec<&Region> {
+        match &self.kind {
+            RegionKind::Area(area) => area.children.iter().collect(),
+            RegionKind::SolveBlock(block) => block.children.iter().map(|c| &c.region).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether `id` is this region or one at any depth inside it.
+    pub fn contains(&self, id: u64) -> bool {
+        self.id == id || self.nested().into_iter().any(|region| region.contains(id))
+    }
+
+    /// Ids of this region and of all regions inside it.
+    pub fn ids(&self) -> Vec<u64> {
+        let nested = self.nested().into_iter().flat_map(Region::ids);
+        std::iter::once(self.id).chain(nested).collect()
+    }
+}
+
 fn assign_nested_region_ids(kind: &mut RegionKind, next_id: &mut u64) -> Option<()> {
     match kind {
         RegionKind::RichText(document) => {
@@ -1427,6 +1683,7 @@ fn assign_nested_region_ids(kind: &mut RegionKind, next_id: &mut u64) -> Option<
         RegionKind::Area(area) => {
             for child in &mut area.children {
                 child.id = *next_id;
+                child.tag = None;
                 *next_id = next_id.checked_add(1)?;
                 assign_nested_region_ids(&mut child.kind, next_id)?;
             }
@@ -1434,6 +1691,7 @@ fn assign_nested_region_ids(kind: &mut RegionKind, next_id: &mut u64) -> Option<
         RegionKind::SolveBlock(block) => {
             for child in &mut block.children {
                 child.region.id = *next_id;
+                child.region.tag = None;
                 *next_id = next_id.checked_add(1)?;
                 assign_nested_region_ids(&mut child.region.kind, next_id)?;
             }
@@ -1472,6 +1730,19 @@ pub struct Worksheet {
     /// Margins stored with the document; `None` (omitted from canonical
     /// output) means the consumer's page setup applies.
     pub page_margins: Option<PageMargins>,
+    /// Whether the blocks have already been checked against the margins. A
+    /// file without this mark may have blocks in its margins; its margins are
+    /// made smaller when it is opened instead of moving them.
+    pub margins_fitted: bool,
+    /// Look of new text blocks; omitted from canonical output when default.
+    pub text_defaults: TextDefaults,
+    /// Named looks of paragraphs that the worksheet changes or adds. Use
+    /// [`Worksheet::set_text_style`] to change the text along with a style.
+    pub text_styles: TextStyles,
+    /// Look of all math; omitted from canonical output when default.
+    pub math_format: MathFormat,
+    /// Spell check of the text; omitted from canonical output when default.
+    pub spelling: SpellingSettings,
     /// Free-form provenance/annotation map; omitted from canonical output when empty.
     pub metadata: Metadata,
     pub(crate) region_sizes: BTreeMap<u64, Size>,
@@ -1487,10 +1758,15 @@ impl Default for Worksheet {
             pages: vec![Page::default()],
             settings: Settings::default(),
             calculation: CalculationSettings::default(),
-            result_format: ResultFormat::default(),
+            result_format: ResultFormat::for_new_worksheets(),
             header_footer: HeaderFooterSet::default(),
             page_presentation: PagePresentation::default(),
             page_margins: None,
+            margins_fitted: false,
+            text_defaults: TextDefaults::default(),
+            spelling: SpellingSettings::default(),
+            text_styles: TextStyles::default(),
+            math_format: MathFormat::default(),
             metadata: Metadata::new(),
             region_sizes: BTreeMap::new(),
             region_pages: BTreeMap::new(),
@@ -1510,6 +1786,10 @@ impl PartialEq for Worksheet {
             && self.header_footer == other.header_footer
             && self.page_presentation == other.page_presentation
             && self.page_margins == other.page_margins
+            && self.text_defaults == other.text_defaults
+            && self.text_styles == other.text_styles
+            && self.math_format == other.math_format
+            && self.spelling == other.spelling
             && self.metadata == other.metadata
             && self.region_sizes == other.region_sizes
             && self.region_pages == other.region_pages
@@ -1547,6 +1827,8 @@ impl Worksheet {
             optimize: false,
             display_unit: None,
             result_format: None,
+            math_format: MathFormat::default(),
+            tag: None,
         });
         id
     }
@@ -1644,8 +1926,10 @@ impl Worksheet {
     pub fn remove_region(&mut self, id: u64) -> Option<Region> {
         let index = self.regions.iter().position(|region| region.id == id)?;
         let region = self.regions.remove(index);
-        self.region_sizes.remove(&id);
         self.region_pages.remove(&id);
+        for id in region.ids() {
+            self.region_sizes.remove(&id);
+        }
         Some(region)
     }
 
@@ -1654,7 +1938,8 @@ impl Worksheet {
     /// The copy preserves content kind, position, explicit size, and page,
     /// and receives a fresh monotonically allocated id. Nested area/
     /// solve-block children and inline embedded math nodes are assigned fresh
-    /// ids from the same monotonically allocated id space. Returns `None` if
+    /// ids from the same monotonically allocated id space. Tags stay with the
+    /// original. Returns `None` if
     /// no region with `id` exists or the id counter cannot allocate another id.
     pub fn duplicate_region(&mut self, id: u64) -> Option<u64> {
         let index = self.regions.iter().position(|region| region.id == id)?;
@@ -1663,7 +1948,7 @@ impl Worksheet {
         let source = self.regions[index].clone();
         let mut kind = source.kind.clone();
         assign_nested_region_ids(&mut kind, &mut next_id)?;
-        let size = self.region_sizes.get(&id).copied();
+        let old_ids = source.ids();
         let page = self.region_pages.get(&id).copied().unwrap_or(0);
         self.regions.push(Region {
             id: new_id,
@@ -1674,9 +1959,14 @@ impl Worksheet {
             optimize: source.optimize,
             display_unit: source.display_unit,
             result_format: source.result_format,
+            math_format: source.math_format,
+            tag: None,
         });
-        if let Some(size) = size {
-            self.region_sizes.insert(new_id, size);
+        let new_ids = self.regions.last().map(Region::ids).unwrap_or_default();
+        for (old, new) in old_ids.into_iter().zip(new_ids) {
+            if let Some(size) = self.region_sizes.get(&old).copied() {
+                self.region_sizes.insert(new, size);
+            }
         }
         if page != 0 {
             self.region_pages.insert(new_id, page);
@@ -1793,6 +2083,30 @@ impl Worksheet {
         Some(index)
     }
 
+    /// Insert a page at zero-based `index`, moving it and all later pages with
+    /// their regions one page on.
+    ///
+    /// Returns `None` without modifying the worksheet for an invalid page or an
+    /// index past the end.
+    pub fn insert_page(&mut self, index: usize, page: Page) -> Option<usize> {
+        if !is_valid_page(page) || index > self.pages.len() {
+            return None;
+        }
+        if index == 0 {
+            // Regions of the first page have no entry.
+            for region in &self.regions {
+                self.region_pages.entry(region.id).or_insert(0);
+            }
+        }
+        for at in self.region_pages.values_mut() {
+            if *at >= index {
+                *at += 1;
+            }
+        }
+        self.pages.insert(index, page);
+        Some(index)
+    }
+
     /// Remove the page at zero-based `index`.
     ///
     /// Returns `false` without modifying the worksheet when `index` is out of
@@ -1830,13 +2144,22 @@ impl Worksheet {
         self.region_sizes.get(&id).copied()
     }
 
-    /// Set or clear the optional explicit size of an existing region.
+    /// Explicit sizes of a region and of everything inside it. They are
+    /// forgotten with [`Self::remove_region`], so take them along when a
+    /// region is only moved to another place in the worksheet.
+    pub fn sizes_within(&self, region: &Region) -> Vec<(u64, Size)> {
+        let sized = |id| Some((id, self.region_size(id)?));
+        region.ids().into_iter().filter_map(sized).collect()
+    }
+
+    /// Set or clear the optional explicit size of an existing region, which
+    /// may be inside an area.
     ///
     /// Returns `false` if no region with `id` exists. Values are stored as
     /// given for source compatibility; `.mcrab` serialization validates that
     /// explicit sizes are finite and strictly positive.
     pub fn set_region_size(&mut self, id: u64, size: Option<Size>) -> bool {
-        if !self.regions.iter().any(|region| region.id == id) {
+        if !self.regions.iter().any(|region| region.contains(id)) {
             return false;
         }
         match size {
@@ -2044,6 +2367,8 @@ mod tests {
                 optimize: false,
                 display_unit: None,
                 result_format: None,
+                math_format: MathFormat::default(),
+                tag: None,
             })
         );
         assert_eq!(ws.remove_region(first), None);

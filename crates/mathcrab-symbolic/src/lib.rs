@@ -31,6 +31,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod analysis;
 pub mod assume;
 pub mod calculus;
 pub mod canonical;
@@ -52,15 +53,17 @@ mod roots;
 mod sampling;
 pub mod series;
 pub mod solve;
+mod special;
 pub mod transform;
 pub mod units_bridge;
 mod util;
 
+pub use analysis::{AnalysisInterval, Extremum, ExtremumScope};
 pub use assume::{
-    AssumptionPredicate, AssumptionSet, Condition, Domain, Sign, SymbolAssumptions,
-    parse_assumption_predicate, parse_assumption_predicates,
+    AssumptionPredicate, AssumptionSet, Condition, Domain, Parity, Relation, Sign,
+    SymbolAssumptions, parse_assumption_predicate, parse_assumption_predicates,
 };
-pub use calculus::CalculusResult;
+pub use calculus::{CalculusResult, DIVERGENT_INTEGRAL};
 pub use canonical::{normalize, normalize_with_budget};
 pub use command::{
     CombineKind, CommandResult, ExplicitResult, ExplicitStep, LimitDirection, LimitResult,
@@ -86,7 +89,8 @@ pub use render::{
 };
 pub use rewrite::{RewriteResult, RewriteRule, RuleContext};
 pub use solve::{SolveModifier, SolveSystemResult};
-pub use transform::{RewriteTarget, TransformKind};
+pub use special::is_known_function;
+pub use transform::{FourierFactors, RewriteTarget, TransformKind};
 pub use units_bridge::{
     format_dimension_unit, parse_unit_literal, unit_dimension, unit_limit_observed,
 };

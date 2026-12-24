@@ -445,6 +445,14 @@ pub(crate) fn polynomial_coeffs(
     }
 }
 
+/// Factors of a product with nested products opened up, or the expression.
+pub(crate) fn flat_factors(expr: &SymbolicExpr) -> Vec<&SymbolicExpr> {
+    match expr {
+        SymbolicExpr::Mul(factors) => factors.iter().flat_map(flat_factors).collect(),
+        other => vec![other],
+    }
+}
+
 /// True when `expr` is the symbol `infinity`, `inf` or `oo`.
 pub(crate) fn infinity_symbol(expr: &SymbolicExpr) -> Option<i8> {
     match expr {

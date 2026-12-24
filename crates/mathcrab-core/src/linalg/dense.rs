@@ -396,15 +396,36 @@ pub(super) fn determinant<T: Scalar>(n: usize, data: &[T]) -> Result<T, ValueErr
     Ok(det)
 }
 
+/// How much `inverse` magnifies rounding errors in the rows of `a`. Scaling a
+/// row, as another unit does, leaves it unchanged.
+pub(super) fn condition<T: Scalar>(n: usize, a: &[T], inverse: &[T]) -> f64 {
+    let sums: Vec<f64> = a
+        .chunks_exact(n)
+        .map(|row| row.iter().map(|value| value.abs()).sum())
+        .collect();
+    let growth = |row: &[T]| row.iter().zip(&sums).map(|(v, sum)| v.abs() * sum).sum();
+    inverse.chunks_exact(n).map(growth).fold(0.0, f64::max)
+}
+
 /// LU factors of a matrix that is regular to working precision.
+///
+/// A pivot counts as zero when it is no larger than the rounding error of the
+/// terms that cancelled in it. Large and small rows or columns, as units bring
+/// them about, are therefore no reason to refuse a matrix.
 fn regular_factors<T: Scalar>(n: usize, a: &[T]) -> Result<(Vec<T>, Vec<usize>), ValueError> {
     if !all_finite(a) {
         return Err(ValueError::NonFiniteResult);
     }
-    let tol = max_abs(a) * 1e-14 * n.max(1) as f64;
     let mut m = a.to_vec();
-    let pivots = eliminate(&mut m, n, n, tol);
-    if !pivots.regular {
+    let pivots = eliminate(&mut m, n, n, 0.0);
+    let cancelled = |k: usize| {
+        let pivot = m[k * n + k].abs();
+        let terms: f64 = (0..k)
+            .map(|j| m[k * n + j].abs() * m[j * n + k].abs())
+            .sum();
+        pivot <= (terms + pivot) * f64::EPSILON * n as f64
+    };
+    if !pivots.regular || (0..n).any(cancelled) {
         return Err(invalid_argument("matrix is singular"));
     }
     Ok((m, pivots.order))

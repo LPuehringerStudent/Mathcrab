@@ -8,9 +8,12 @@
 //! - Nonlinear equation and optimization solve blocks (`Find`, `Minerr`,
 //!   `Minimize`, `Maximize`) via Levenberg-Marquardt, BFGS, and penalized
 //!   constrained optimization.
-//! - Initial value problem solvers (`rkfixed`, `Rkadapt`, `Adams`, `Radau`,
-//!   `Stiffb`), boundary value shooting (`sbval`), and the interpolated callable
-//!   returned by `Odesolve`.
+//! - Initial value problem solvers (`rkfixed`, `Rkadapt`, `Bulstoer`, `Adams`,
+//!   `BDF`, `AdamsBDF`, `Radau`, `Stiffb`, `Stiffr`, `statespace`), boundary
+//!   value shooting (`sbval`, `bvalfit`), and the interpolated callable returned
+//!   by `Odesolve`.
+//! - Partial differential equations in one space dimension (`numol`).
+//! - Poisson's equation on a square grid (`relax`, `multigrid`).
 //!
 //! Every iterative kernel has deterministic iteration caps and reports explicit
 //! non-convergence diagnostics instead of hanging.
@@ -21,21 +24,29 @@ use crate::error::ValueError;
 use crate::numeric::Number;
 use crate::value::Value;
 
+mod banded;
 pub mod ode;
+pub mod pde;
+pub mod poisson;
 pub mod polyroots;
 pub mod root;
 pub mod solve_block;
 
 pub(crate) use ode::{
-    Derivative, StateMetas, adams_with, odesolve_with, radau_with, rkadapt_with, rkfixed_with,
-    store_derivative,
+    Derivative, SOLUTION_LOOKUP, StateMetas, interpolate_field, odesolve_with, shoot,
+    solution_field, solution_function, solve_ode_with, store_derivative,
 };
 pub use ode::{
-    OdeMethod, adams_value, interpolate_solution, odesolve_function, radau_value, rkadapt_value,
-    rkfixed_value, sbval_value, stiffb_value,
+    JacobianFunction, OdeExtras, OdeMethod, bvalfit_value, interpolate_solution, odesolve_function,
+    radau_value, rkadapt_value, rkfixed_value, sbval_value, solve_ode, statespace_value,
+    stiffb_value, stiffr_value,
 };
+pub(crate) use pde::{Edge, LineProblem, MIN_SPACE_POINTS, parse_interval};
+pub use pde::{PdeGrid, numol_value};
+pub use poisson::{multigrid, relax};
 pub use polyroots::polyroots;
 pub use root::{root_bracketed, root_guess_or_bracket, root_unbracketed};
+pub(crate) use solve_block::solve_linear;
 pub use solve_block::{
     SolveBlockSpec, SolveCall, SolveConstraint, SolveConstraintKind, SolveGuess, SolveResult,
     solve_block,

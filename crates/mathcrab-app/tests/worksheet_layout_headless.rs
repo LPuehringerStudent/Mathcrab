@@ -66,8 +66,10 @@ fn click_canvas_at(harness: &mut Harness<'static, MathcrabApp>, pos: egui::Pos2)
 
 const EMPTY_PAGE_SPOT: egui::Pos2 = egui::pos2(350.0, 480.0);
 
-fn is_on_grid(value: f32) -> bool {
-    (value / GRID_PT - (value / GRID_PT).round()).abs() < 1e-4
+/// Whether a coordinate is a whole number of squares from the grid's corner.
+fn is_on_grid(value: f32, origin: f32) -> bool {
+    let cells = (value - origin) / GRID_PT;
+    (cells - cells.round()).abs() < 1e-4
 }
 
 #[test]
@@ -82,8 +84,9 @@ fn clicking_empty_page_sets_a_snapped_insertion_point_and_typing_starts_math() {
         .insertion_point()
         .expect("click on empty page sets an insertion point");
     assert_eq!(point.page, 0);
+    let origin = harness.state().page_grid(0).origin;
     assert!(
-        is_on_grid(point.pos.x) && is_on_grid(point.pos.y),
+        is_on_grid(point.pos.x, origin.x) && is_on_grid(point.pos.y, origin.y),
         "{point:?}"
     );
     assert!(harness.state().sheet().regions.is_empty(), "no region yet");
