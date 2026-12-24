@@ -3,8 +3,8 @@
 //! This crate implements the file-reading and file-writing functions used by
 //! Mathcad-style worksheets (`READCSV`, `WRITECSV`, `READPRN`, `WRITEPRN`,
 //! `APPENDPRN`, `READTEXT`, `WRITETEXT`, `READBIN`, `WRITEBIN`, `READEXCEL`,
-//! `WRITEEXCEL`, `READFILE`, `WRITEFILE`, `READWAV`, `WRITEWAV`, `READ_IMAGE`, `READRGB`, `WRITERGB`) without depending on
-//! `mathcrab-core` GUI code or any `unsafe`.
+//! `WRITEEXCEL`, `READFILE`, `WRITEFILE`, `READWAV`, `WRITEWAV`, `READ_IMAGE`,
+//! `WRITEBMP`, `READRGB`, `WRITERGB`) without depending on `mathcrab-core`, GUI code or any `unsafe`.
 //!
 //! Every operation takes an explicit [`IoPolicy`] that defines the base
 //! worksheet directory, optional read-only mode, sandbox confinement, and a
@@ -52,7 +52,7 @@ pub use binary::{
 pub use csv::{CsvReadOptions, CsvWriteOptions, EmptyCellMode, read_csv, write_csv};
 pub use error::IoError;
 pub use image_io::{
-    GrayImage, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS, RgbMatrices, read_image, read_rgb, write_bmp,
+    GrayImage, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS, RgbImage, read_image, read_rgb, write_gray,
     write_rgb,
 };
 pub use matrix::{CellValue, MAX_MATRIX_CELLS, Matrix};

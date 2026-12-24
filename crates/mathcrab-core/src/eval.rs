@@ -2141,7 +2141,11 @@ impl Environment {
             "readcsv" | "writecsv" | "readprn" | "writeprn" | "appendprn" | "readtext"
             | "writetext" | "readexcel" | "writeexcel" | "read_image" | "readimage"
             | "readfile" | "writefile" | "readbin" | "writebin" | "getwavinfo" | "readwav"
-            | "writewav" => self.eval_io_builtin(original, name, args),
+            | "writewav" | "readbmp" | "writebmp" | "readrgb" | "writergb" | "read_red"
+            | "read_green" | "read_blue" | "read_hls" | "write_hls" | "read_hsv" | "write_hsv"
+            | "read_hls_sat" | "read_hsv_sat" | "read_hue" | "read_light" | "read_value" => {
+                self.eval_io_builtin(original, name, args)
+            }
             "createmesh" | "create_mesh" | "createmesh3" | "mc_createmesh" => {
                 self.eval_create_mesh_builtin(args, ctx)
             }
@@ -2191,7 +2195,8 @@ impl Environment {
         }
     }
 
-    /// Design of experiments. Some of its functions call one of the worksheet.
+    /// Design of experiments and image processing. Some of their functions call
+    /// one of the worksheet.
     #[inline(never)]
     fn eval_experiment_builtin(
         &self,
@@ -2202,7 +2207,10 @@ impl Environment {
     ) -> Option<Result<Value, ValueError>> {
         let ctx = ctx.scalar();
         let call = |function: &Value, params| self.call_argument(function, params, &ctx);
-        crate::stdlib::doe::dispatch(original, name, args, self.rng_state(), &call)
+        crate::stdlib::doe::dispatch(original, name, args, self.rng_state(), &call).or_else(|| {
+            let rng = self.rng_state();
+            crate::stdlib::image::dispatch(name, args, self.origin, rng, &call)
+        })
     }
 
     #[inline(never)]
@@ -2381,15 +2389,6 @@ impl Environment {
                 let sheets = [ExcelSheet::new(sheet_name, matrix)];
                 mathcrab_io::write_excel(policy, path, &sheets).map_err(io_error)?;
                 Ok(args[1].clone())
-            }
-            "read_image" | "readimage" => {
-                if args.len() != 1 {
-                    return Err(wrong_arity(original, "1", args.len()));
-                }
-                let path = io_string_arg(original, &args[0])?;
-                let image = mathcrab_io::read_image(policy, path).map_err(io_error)?;
-                let matrix = image.to_matrix().map_err(io_error)?;
-                io_matrix_to_value(&matrix)
             }
             _ => crate::files::dispatch(policy, name, &crate::stdlib::columns_as_vectors(args))
                 .unwrap_or_else(|| Err(ValueError::UnknownFunction(original.to_string()))),
@@ -6564,7 +6563,7 @@ mod tests {
         // Small grayscale BMP reads as a 0..=255 matrix via READ_IMAGE.
         let image_policy = IoPolicy::new(&dir);
         let gray = mathcrab_io::GrayImage::new(2, 2, vec![10, 20, 30, 40]).unwrap();
-        mathcrab_io::write_bmp(&image_policy, "dot.bmp", &gray).unwrap();
+        mathcrab_io::write_gray(&image_policy, "dot.bmp", &gray).unwrap();
         let read_image = Expr::Call {
             name: "READ_IMAGE".into(),
             args: vec![Expr::String("dot.bmp".into())],

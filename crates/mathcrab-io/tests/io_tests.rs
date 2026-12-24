@@ -4,8 +4,8 @@ use std::fs;
 
 use common::TempDir;
 use mathcrab_io::{
-    CellValue, GrayImage, IoError, IoPolicy, Matrix, PrnWriteOptions, RgbMatrices, append_prn,
-    read_csv, read_prn, read_text, write_bmp, write_csv, write_prn, write_rgb, write_text,
+    CellValue, GrayImage, IoError, IoPolicy, Matrix, PrnWriteOptions, RgbImage, append_prn,
+    read_csv, read_prn, read_text, write_csv, write_gray, write_prn, write_rgb, write_text,
 };
 
 fn temp_policy(label: &str) -> (TempDir, IoPolicy) {
@@ -456,31 +456,19 @@ fn image_gray_and_rgb_roundtrip_bmp_and_png() {
     assert_eq!(gray.height, 2);
     assert_eq!(gray.pixels, vec![0, 255, 64, 128]);
 
-    write_bmp(&policy, "gray.bmp", &gray).unwrap();
+    write_gray(&policy, "gray.bmp", &gray).unwrap();
     let reread = mathcrab_io::read_image(&policy, "gray.bmp").unwrap();
     assert_eq!(reread, gray);
 
-    let raw = gray_matrix.to_numeric_rows().unwrap();
-    let red = Matrix::from_numeric_rows(&raw).unwrap();
-    let green_raw: Vec<Vec<f64>> = raw
-        .iter()
-        .map(|row| row.iter().map(|v| 255.0 - v).collect())
-        .collect();
-    let green = Matrix::from_numeric_rows(&green_raw).unwrap();
-    let blue_raw: Vec<Vec<f64>> = raw
-        .iter()
-        .map(|row| row.iter().map(|v| (v / 2.0).floor()).collect())
-        .collect();
-    let blue = Matrix::from_numeric_rows(&blue_raw).unwrap();
-    let rgb = RgbMatrices::new(red.clone(), green.clone(), blue.clone()).unwrap();
-
-    write_rgb(&policy, "color.png", &rgb).unwrap();
-    let loaded = mathcrab_io::read_rgb(&policy, "color.png").unwrap();
-    assert_eq!(loaded, rgb);
-
-    write_rgb(&policy, "color.bmp", &rgb).unwrap();
-    let loaded_bmp = mathcrab_io::read_rgb(&policy, "color.bmp").unwrap();
-    assert_eq!(loaded_bmp, rgb);
+    let rgb = RgbImage::new(2, 2, (0..12).map(|index| index * 20).collect()).unwrap();
+    for name in ["color.png", "color.bmp", "color.tif", "color.ppm"] {
+        write_rgb(&policy, name, &rgb).unwrap();
+        assert_eq!(mathcrab_io::read_rgb(&policy, name).unwrap(), rgb, "{name}");
+    }
+    for name in ["gray.png", "gray.tif", "gray.ppm", "gray.pgm"] {
+        write_gray(&policy, name, &gray).unwrap();
+        assert_eq!(mathcrab_io::read_image(&policy, name).unwrap(), gray);
+    }
 
     // Deterministic encoders: writing twice yields identical bytes.
     write_rgb(&policy, "color2.png", &rgb).unwrap();
@@ -488,7 +476,7 @@ fn image_gray_and_rgb_roundtrip_bmp_and_png() {
         fs::read(dir.path().join("color.png")).unwrap(),
         fs::read(dir.path().join("color2.png")).unwrap()
     );
-    write_bmp(&policy, "gray2.bmp", &gray).unwrap();
+    write_gray(&policy, "gray2.bmp", &gray).unwrap();
     assert_eq!(
         fs::read(dir.path().join("gray.bmp")).unwrap(),
         fs::read(dir.path().join("gray2.bmp")).unwrap()
@@ -502,21 +490,19 @@ fn image_rejects_bad_data_formats_and_dimensions() {
     let error = mathcrab_io::read_image(&policy, "junk.png").unwrap_err();
     assert!(matches!(error, IoError::InvalidData(_)), "{error}");
 
-    // JPEG magic bytes are detected but codec is not enabled.
+    // The start of a JPEG file, and a format that is known but not read.
     fs::write(
         dir.path().join("photo.jpg"),
         [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10],
     )
     .unwrap();
     let error = mathcrab_io::read_rgb(&policy, "photo.jpg").unwrap_err();
+    assert!(matches!(error, IoError::InvalidData(_)), "{error}");
+    fs::write(dir.path().join("x.webp"), b"RIFF\x10\0\0\0WEBPVP8 ").unwrap();
+    let error = mathcrab_io::read_rgb(&policy, "x.webp").unwrap_err();
     assert!(matches!(error, IoError::UnsupportedFormat(_)), "{error}");
 
-    let matrix = Matrix::from_rows(vec![vec![CellValue::Number(10.0)]]).unwrap();
-    let rgb = RgbMatrices {
-        red: matrix.clone(),
-        green: matrix.clone(),
-        blue: matrix,
-    };
+    let rgb = RgbImage::new(1, 1, vec![10, 10, 10]).unwrap();
     let error = write_rgb(&policy, "out.gif", &rgb).unwrap_err();
     assert!(matches!(error, IoError::UnsupportedFormat(_)), "{error}");
     let error = write_rgb(&policy, "noext", &rgb).unwrap_err();
@@ -539,12 +525,7 @@ fn image_rejects_bad_data_formats_and_dimensions() {
     let error = GrayImage::from_matrix(&tall).unwrap_err();
     assert!(matches!(error, IoError::InvalidRange(_)), "{error}");
 
-    let mismatched = RgbMatrices::new(
-        Matrix::new(1, 2).unwrap(),
-        Matrix::new(2, 1).unwrap(),
-        Matrix::new(1, 2).unwrap(),
-    )
-    .unwrap_err();
+    let mismatched = RgbImage::new(1, 2, vec![0; 5]).unwrap_err();
     assert!(matches!(mismatched, IoError::InvalidData(_)));
 
     assert!(GrayImage::new(0, 1, vec![]).is_err());
@@ -553,7 +534,7 @@ fn image_rejects_bad_data_formats_and_dimensions() {
     // Read-only image writes fail with ReadOnly.
     let read_only = policy.clone().with_read_only(true);
     let gray = GrayImage::new(1, 1, vec![0]).unwrap();
-    let error = write_bmp(&read_only, "ro.bmp", &gray).unwrap_err();
+    let error = write_gray(&read_only, "ro.bmp", &gray).unwrap_err();
     assert!(matches!(error, IoError::ReadOnly { .. }), "{error}");
 }
 
