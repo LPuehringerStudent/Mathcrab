@@ -10,18 +10,22 @@ use mathcrab_parser::parse_statement;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
+/// `500 N · 3 m`.
+const MOMENT: &str = r#"<ml:apply><ml:mult/>
+    <ml:apply><ml:scale/><ml:real>500</ml:real><ml:id labels="UNIT">N</ml:id></ml:apply>
+    <ml:apply><ml:scale/><ml:real>3</ml:real><ml:id labels="UNIT">m</ml:id></ml:apply>
+  </ml:apply>"#;
+
 /// The worksheet of one `500 N · 3 m =` with this unit element.
 fn import(unit: &str) -> Worksheet {
+    import_math(&format!("<ml:eval>{MOMENT}{unit}</ml:eval>"))
+}
+
+fn import_math(math: &str) -> Worksheet {
     let regions = format!(
         r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet50"
     xmlns:ml="http://schemas.mathsoft.com/math50"><regions>
-  <region region-id="1" top="10" left="10"><math><ml:eval>
-    <ml:apply><ml:mult/>
-      <ml:apply><ml:scale/><ml:real>500</ml:real><ml:id labels="UNIT">N</ml:id></ml:apply>
-      <ml:apply><ml:scale/><ml:real>3</ml:real><ml:id labels="UNIT">m</ml:id></ml:apply>
-    </ml:apply>
-    {unit}
-  </ml:eval></math></region>
+  <region region-id="1" top="10" left="10"><math>{math}</math></region>
 </regions></worksheet>"#
     );
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
@@ -77,4 +81,23 @@ fn unit_expressions_as_text() {
     for source in ["m + s", "2 * m", "m^0.5", "m^x"] {
         assert_eq!(text(source), None, "{source}");
     }
+}
+
+#[test]
+fn prime_files_keep_the_value_behind_a_definition() {
+    use mathcrab_core::Statement;
+    use mathcrab_document::RegionKind;
+
+    let worksheet = import_math(&format!(
+        r#"<ml:define><ml:id labels="VARIABLE">M</ml:id><ml:eval>{MOMENT}{KN_M}</ml:eval></ml:define>"#
+    ));
+    let RegionKind::Math(statement) = &worksheet.regions()[0].kind else {
+        panic!("expected math");
+    };
+    assert!(matches!(statement, Statement::ShownDefinition { .. }));
+    let unit = statement.chained_numeric().unwrap().unit_text();
+    assert_eq!(unit.as_deref(), Some("kN·m"));
+    let saved = to_mcrab_string(&worksheet).unwrap();
+    assert_eq!(from_mcrab_str(&saved).unwrap(), worksheet);
+    assert!(worksheet_to_html(&worksheet).contains("= 1.5 kN·m"));
 }

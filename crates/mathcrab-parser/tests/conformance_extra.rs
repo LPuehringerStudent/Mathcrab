@@ -1200,9 +1200,6 @@ fn non_identifier_definition_headers_are_parse_errors() {
 #[test]
 fn function_definition_trailing_and_extra_equals_errors() {
     for bad in [
-        "x := 1 =",
-        "x := 1 = 2",
-        "x := y = 1",
         "x = = 1",
         "f(x) := x = 1",
         "f(x) := x]",
@@ -1460,7 +1457,8 @@ fn all_error_categories_return_nonempty_messages_and_positions() {
         ("trailing input", "1 )"),
         ("trailing input", "1; 2"),
         ("trailing input", "x = 1"),
-        ("extra =", "x := 1 ="),
+        ("no unit", "x := 1 = 2"),
+        ("no unit", "x := 1 = 2*m"),
         ("extra =", "f(x) := x ="),
         ("empty input", ""),
         ("empty input", "   "),
@@ -1633,7 +1631,9 @@ fn format_statement(statement: &Statement) -> String {
             format!("{name}({}) := {}", params.join(", "), format_expr(body))
         }
         Statement::GlobalDefine { name, expr } => format!("{name} ≡ {}", format_expr(expr)),
-        Statement::SymbolicChain { .. } => format!("{statement:?}"),
+        Statement::SymbolicChain { .. } | Statement::ShownDefinition { .. } => {
+            format!("{statement:?}")
+        }
         Statement::SymbolicEval {
             expr,
             keywords,

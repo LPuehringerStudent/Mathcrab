@@ -63,7 +63,7 @@ use mathcrab_core::program::{ConditionalBranch, ProgramStep};
 use mathcrab_core::{
     BinOp, CompareOp, Expr, IntegralAlgorithm, IterationBounds, LimitDirection, LogicalOp,
     NameLabel, NumericEval, Statement, SymbolicKeyword, SymbolicSpec, is_affine_unit,
-    is_reserved_name, is_valid_identifier,
+    is_reserved_name, is_valid_identifier, unit_text,
 };
 
 use lexer::{Tok, lex, string_text};
@@ -1630,7 +1630,8 @@ fn parse_tokens(src: &str) -> Result<Statement, ParseError> {
 }
 
 impl Parser<'_> {
-    /// Parse the optional `→ keywords [= [unit]]` behind a statement.
+    /// Parse the optional `→ keywords [= [unit]]` behind a statement, or the
+    /// `= [unit]` behind a definition.
     fn finish_statement(&mut self, mut base: Statement) -> Result<Statement, ParseError> {
         let mut chain = None;
         if self.eat_tok(&Tok::SymbolicArrow) {
@@ -1659,6 +1660,20 @@ impl Parser<'_> {
                 hide_keywords,
             };
             chain = Some((symbolic, numeric));
+        }
+        // `a := 2 + 3 = mm` shows the value it defines.
+        let shows_value = chain.is_none()
+            && matches!(
+                base,
+                Statement::Define { .. } | Statement::GlobalDefine { .. }
+            )
+            && self.eat_op('=');
+        if shows_value {
+            let unit = self.peek().is_some().then(|| self.expr()).transpose()?;
+            if unit.as_ref().is_some_and(|unit| unit_text(unit).is_none()) {
+                return self.err("expected a unit behind the equals sign");
+            }
+            base = base.with_shown_value(NumericEval { unit });
         }
         if self.i != self.toks.len() {
             return self.err("unexpected input after expression");

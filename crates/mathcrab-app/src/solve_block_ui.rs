@@ -249,7 +249,8 @@ fn parse_constraint(region: &Region) -> Result<ParsedConstraint, String> {
         | Statement::GlobalDefine { .. }
         | Statement::DefineFunction { .. }
         | Statement::SymbolicEval { .. }
-        | Statement::SymbolicChain { .. } => {
+        | Statement::SymbolicChain { .. }
+        | Statement::ShownDefinition { .. } => {
             return Err(format!(
                 "constraint region {} must be an equation or inequality",
                 region.id
@@ -477,7 +478,8 @@ pub fn evaluate_solve_block(
                     }
                     Statement::Evaluate(_)
                     | Statement::SymbolicEval { .. }
-                    | Statement::SymbolicChain { .. } => {
+                    | Statement::SymbolicChain { .. }
+                    | Statement::ShownDefinition { .. } => {
                         return Err(format!(
                             "guess region {} must define a variable (`x := value`)",
                             child.region.id

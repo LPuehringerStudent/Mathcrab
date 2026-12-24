@@ -190,6 +190,7 @@ impl SymbolicSeeds {
                 let resolved = self.resolve(statement);
                 self.define_resolved(statement, &resolved);
             }
+            Statement::ShownDefinition { base, .. } => self.define(base),
             Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {
                 for name in statement.cleared_names() {
                     let name = NameLabel::base(name);

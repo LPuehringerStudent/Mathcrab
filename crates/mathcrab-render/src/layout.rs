@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IterationBounds,
-    LimitDirection, LogicalOp, NameLabel, ProgramStep, Statement, SymbolicKeyword,
+    LimitDirection, LogicalOp, NameLabel, NumericEval, ProgramStep, Statement, SymbolicKeyword,
 };
 
 use crate::geometry::{Baseline, Height, Metrics, Width};
@@ -313,6 +313,18 @@ pub fn layout_statement_with_options(
 ) -> LayoutBox {
     let style = style.normalized();
     let op_gap = Width(style.em(style.operator_gap));
+    let push_numeric_tail = |items: &mut Vec<LayoutBox>, numeric: &NumericEval| {
+        items.push(text_box(
+            "=",
+            style.font_size,
+            TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
+            shaper,
+            None,
+        ));
+        if let Some(unit) = &numeric.unit {
+            items.push(layout_expr(unit, &style, shaper, &options, 0));
+        }
+    };
     match stmt {
         Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
             // A defined name is never a unit, even when it shadows one.
@@ -420,22 +432,21 @@ pub fn layout_statement_with_options(
                 *last = arrow;
             }
             if let Some(numeric) = numeric {
-                items.push(text_box(
-                    "=",
-                    style.font_size,
-                    TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
-                    shaper,
-                    None,
-                ));
-                if let Some(unit) = &numeric.unit {
-                    items.push(layout_expr(unit, &style, shaper, &options, 0));
-                }
+                push_numeric_tail(&mut items, numeric);
             }
             if items.len() == 1 {
                 items.remove(0)
             } else {
                 row_box(items, op_gap)
             }
+        }
+        Statement::ShownDefinition { base, numeric } => {
+            let mut items = match layout_statement_with_options(base, &style, shaper, options) {
+                LayoutBox::Row(row) => row.children,
+                other => vec![other],
+            };
+            push_numeric_tail(&mut items, numeric);
+            row_box(items, op_gap)
         }
         Statement::Evaluate(expr) => layout_expr(expr, &style, shaper, &options, 0),
     }
