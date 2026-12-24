@@ -618,13 +618,13 @@ fn eval_outcome_predicates_and_staged_evaluation_states() {
         other => panic!("expected error on Value::Error definition, got {other:?}"),
     }
 
-    // Value::Undefined formats as "undefined".
+    // A missing value is shown as `NaN`.
     match &displays[4].kind {
         RegionDisplayKind::Math {
             outcome: Some(outcome),
             ..
         } => {
-            assert_eq!(outcome, &EvalOutcome::Value("undefined".into()));
+            assert_eq!(outcome, &EvalOutcome::Value("NaN".into()));
         }
         other => panic!("expected undefined outcome, got {other:?}"),
     }

@@ -1456,7 +1456,7 @@ fn base_outcome_with_format(
     match result {
         Ok(value) => match value {
             Value::Error(error) => (Some(EvalOutcome::Error(format!("error: {error}"))), None),
-            Value::Undefined => (Some(EvalOutcome::Value("undefined".to_string())), None),
+            Value::Undefined => (Some(EvalOutcome::Value("NaN".to_string())), None),
             _ if shows_result => {
                 match format_region_value(value, display_unit, unit_system, format) {
                     Ok((text, grid)) => (Some(EvalOutcome::Value(text)), grid),

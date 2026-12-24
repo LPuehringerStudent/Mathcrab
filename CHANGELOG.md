@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the values of the listed ones in place without calculating:
   `a·b → explicit, a, b` is `30.7·5.9`. A decimal number gives a decimal result,
   and `factor` splits a number into its primes.
+- Arrays can hold other arrays: `n := [[1; 2]; 3]`, or `q[i] ← identity(i)` in a
+  program. New worksheets show the inner arrays in full; Results > Expand nested
+  arrays switches between that and their size, such as `[2×1]`.
+- `NaN` (or `undefined`) stands for a missing value. Calculations with it give
+  `NaN`, `IsNaN` finds it, and plots leave a gap.
 - `clear.sym` removes the symbolic value of a variable and keeps the number
   (#214).
 - Symbolic keywords `cauchy` (principal value of an integral), `decomp` (names
@@ -319,6 +324,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- A vector written as a one-column matrix takes a single index: `v := [1; 2; 3]`,
+  `v[1]`.
 - `(-x)^2 →` lost its parentheses and gave `-x^2`, and `atan2` had its arguments
   swapped in symbolic results (#215).
 - Integrals over a pole no longer give a finite value (#215).

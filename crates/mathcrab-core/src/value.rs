@@ -165,19 +165,20 @@ fn validate_number(number: Number) -> Result<Number, ValueError> {
     }
 }
 
-/// Two-dimensional row-major matrix of scalar values.
+/// Two-dimensional row-major matrix. Its elements are scalars, missing values
+/// or other arrays.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Matrix {
     /// Number of rows; non-zero.
     pub rows: usize,
     /// Number of columns; non-zero.
     pub cols: usize,
-    /// Row-major scalar elements, length `rows * cols`.
+    /// Row-major elements, length `rows * cols`.
     pub data: Vec<Value>,
 }
 
 impl Matrix {
-    /// Validate shape and scalar element kinds.
+    /// Validate the shape and the kinds of the elements.
     pub fn new(rows: usize, cols: usize, data: Vec<Value>) -> Result<Self, ValueError> {
         if rows == 0 || cols == 0 {
             return Err(ValueError::InvalidArgument(
@@ -192,12 +193,26 @@ impl Matrix {
                 cols
             )));
         }
-        if data.iter().any(|v| !is_scalar_element(v)) {
+        if !data.iter().all(is_array_element) {
             return Err(ValueError::InvalidArgument(
-                "matrix elements must be numbers, quantities, booleans or strings".into(),
+                "matrix elements must be numbers, quantities, booleans, strings or arrays".into(),
             ));
         }
         Ok(Self { rows, cols, data })
+    }
+}
+
+/// Whether an array can hold `value`: a scalar, the missing value `NaN` or
+/// another array.
+pub(crate) fn is_array_element(value: &Value) -> bool {
+    match value {
+        Value::Undefined => true,
+        Value::Vector(items) => items.iter().all(is_array_element),
+        Value::Matrix(matrix) => {
+            matrix.data.len() == matrix.rows * matrix.cols
+                && matrix.data.iter().all(is_array_element)
+        }
+        scalar => is_scalar_element(scalar),
     }
 }
 
@@ -537,9 +552,9 @@ impl Value {
 
     /// Construct a validated vector of scalar elements.
     pub fn vector(data: Vec<Value>) -> Result<Self, ValueError> {
-        if data.iter().any(|v| !is_scalar_element(v)) {
+        if !data.iter().all(is_array_element) {
             return Err(ValueError::InvalidArgument(
-                "vector elements must be numbers, quantities, booleans or strings".into(),
+                "vector elements must be numbers, quantities, booleans, strings or arrays".into(),
             ));
         }
         Ok(Self::Vector(data))
@@ -715,7 +730,7 @@ pub fn format_value(value: &Value, opts: &FormatOptions) -> String {
             }
         }
         Value::Error(err) => format!("error: {err}"),
-        Value::Undefined => "undefined".to_string(),
+        Value::Undefined => "NaN".to_string(),
     }
 }
 

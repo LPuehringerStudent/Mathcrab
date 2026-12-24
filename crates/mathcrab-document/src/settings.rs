@@ -666,6 +666,18 @@ impl Default for ResultFormat {
 }
 
 impl ResultFormat {
+    /// Format of worksheets that don't come from Mathcad: like the default,
+    /// but arrays inside arrays are shown in full.
+    pub fn for_new_worksheets() -> Self {
+        Self {
+            matrix: MatrixFormat {
+                expand_nested_arrays: true,
+                ..MatrixFormat::default()
+            },
+            ..Self::default()
+        }
+    }
+
     /// Validate precision, thresholds, and matrix viewport bounds.
     pub fn validate(&self) -> Result<(), SettingsError> {
         if !(MIN_PRECISION..=MAX_PRECISION).contains(&self.precision) {

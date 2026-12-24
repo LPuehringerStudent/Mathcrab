@@ -376,6 +376,7 @@ fn read_mcdx_impl<R: Read + Seek>(reader: R, lenient: bool) -> Result<ImportRepo
         )));
     }
     let mut worksheet = Worksheet::new("");
+    worksheet.result_format = ResultFormat::default();
     let mut warnings = Vec::new();
     let mut regions_found = false;
     for child in root.children() {

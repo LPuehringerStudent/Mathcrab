@@ -173,6 +173,6 @@ fn kind_phrase(kind: ValueKind) -> &'static str {
         ValueKind::Range => "a range",
         ValueKind::Function => "a function",
         ValueKind::Error => "an error",
-        ValueKind::Undefined => "an undefined value",
+        ValueKind::Undefined => "a missing value (NaN)",
     }
 }

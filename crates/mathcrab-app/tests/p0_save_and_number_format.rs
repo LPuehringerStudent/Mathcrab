@@ -68,7 +68,7 @@ fn matrix_cells_use_worksheet_and_region_result_format() {
         Position::default(),
         RegionKind::Math(Statement::Evaluate(matrix.clone())),
     );
-    assert_eq!(ws.result_format, ResultFormat::default());
+    assert_eq!(ws.result_format, ResultFormat::for_new_worksheets());
     let regions = evaluate_worksheet(&ws);
     assert_eq!(
         outcome_text(&regions, id),

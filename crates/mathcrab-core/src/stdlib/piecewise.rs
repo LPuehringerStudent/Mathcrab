@@ -14,7 +14,7 @@ pub(crate) fn dispatch(name: &str, args: &[Value]) -> Option<Result<Value, Value
         "Δ" => builtin_dirac(args),
         "isnan" => builtin_is_type(args, "IsNaN", |v| match v {
             Value::Number(n) => n.re().is_nan() || n.im().is_nan(),
-            _ => false,
+            _ => matches!(v, Value::Undefined),
         }),
         "isscalar" => builtin_is_type(args, "IsScalar", |v| {
             matches!(v, Value::Number(_) | Value::Quantity(_))

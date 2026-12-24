@@ -360,6 +360,8 @@ pub fn is_builtin_constant_or_unit(name: &str) -> bool {
             | "j"
             | "γ"
             | "Catalan"
+            | "NaN"
+            | "undefined"
             | "∞"
             | "infinity"
             | "ORIGIN"

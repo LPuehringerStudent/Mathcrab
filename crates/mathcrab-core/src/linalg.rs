@@ -647,9 +647,11 @@ pub fn augment(values: &[Value]) -> Result<Value, ValueError> {
                 blocks.push((matrix.rows, matrix.cols, matrix.data.clone()));
             }
             Value::Vector(items) => blocks.push((items.len(), 1, items.clone())),
-            Value::Number(_) | Value::Quantity(_) | Value::Bool(_) | Value::String(_) => {
-                blocks.push((1, 1, vec![value.clone()]))
-            }
+            Value::Number(_)
+            | Value::Quantity(_)
+            | Value::Bool(_)
+            | Value::String(_)
+            | Value::Undefined => blocks.push((1, 1, vec![value.clone()])),
             other => {
                 return Err(ValueError::TypeMismatch {
                     expected: "a scalar, string, vector or matrix",
@@ -693,9 +695,11 @@ pub fn stack(values: &[Value]) -> Result<Value, ValueError> {
                 blocks.push((matrix.rows, matrix.cols, matrix.data.clone()));
             }
             Value::Vector(items) => blocks.push((items.len(), 1, items.clone())),
-            Value::Number(_) | Value::Quantity(_) | Value::Bool(_) | Value::String(_) => {
-                blocks.push((1, 1, vec![value.clone()]))
-            }
+            Value::Number(_)
+            | Value::Quantity(_)
+            | Value::Bool(_)
+            | Value::String(_)
+            | Value::Undefined => blocks.push((1, 1, vec![value.clone()])),
             other => {
                 return Err(ValueError::TypeMismatch {
                     expected: "a scalar, string, vector or matrix",

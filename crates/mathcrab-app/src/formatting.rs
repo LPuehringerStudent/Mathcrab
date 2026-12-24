@@ -7,6 +7,8 @@
 //! `notes/result-formatting.md`, and implements the per-region
 //! [`ResultFormatOverride`] schema from `mathcrab-document`.
 
+use std::collections::BTreeMap;
+
 use crate::struct_editor::structured_unit_layout;
 use mathcrab_core::{
     BinOp, ComplexForm, Expr, FormatOptions, NameLabel, Number, Value, format_value,
@@ -192,7 +194,7 @@ pub fn auto_label(text: &str, context: LabelContext<'_>) -> IdentifierLabel {
         LabelContext::Constant => IdentifierLabel::Constant,
         LabelContext::Function => IdentifierLabel::Function,
         LabelContext::Identifier(_) => {
-            if matches!(trimmed, "π" | "pi" | "e" | "∞") {
+            if matches!(trimmed, "π" | "pi" | "e" | "∞" | "NaN" | "undefined") {
                 IdentifierLabel::Constant
             } else {
                 IdentifierLabel::Variable
@@ -928,6 +930,8 @@ pub struct FormattedMatrix {
     pub total_cols: usize,
     /// Whether nested arrays should expand.
     pub expand_nested_arrays: bool,
+    /// Grids of the visible cells that are arrays, by position in `cells`.
+    pub nested: BTreeMap<usize, FormattedMatrix>,
     /// True when the source value was a 1D vector.
     pub is_vector: bool,
 }
@@ -1008,7 +1012,16 @@ impl FormattedMatrix {
             let mut row_boxes = Vec::with_capacity(self.cols);
             for col in 0..self.cols {
                 let cell = self.cell(row, col).unwrap_or("");
-                row_boxes.push(formatted_result_layout(cell, style, shaper));
+                row_boxes.push(match self.nested.get(&(row * self.cols + col)) {
+                    Some(grid) if self.expand_nested_arrays => grid.to_layout(style, shaper),
+                    Some(grid) => text_box(
+                        &format!("[{}×{}]", grid.total_rows, grid.total_cols),
+                        style.font_size,
+                        TextStyle::NORMAL,
+                        shaper,
+                    ),
+                    None => formatted_result_layout(cell, style, shaper),
+                });
             }
             rows.push(row_boxes);
         }
@@ -1287,11 +1300,25 @@ fn formatted_matrix_from_values(
         (0, 0, rows, cols)
     };
     let mut cells = Vec::with_capacity(visible_rows * visible_cols);
+    let mut nested = BTreeMap::new();
+    // The visible part that was chosen belongs to the outer array.
+    let mut nested_format = *format;
+    nested_format.matrix.offset = TableCoordinate::default();
+    nested_format.matrix.size = TableSize::default();
     for row in 0..visible_rows {
         for col in 0..visible_cols {
             let source_row = row_start + row;
             let source_col = col_start + col;
             let value = data.get(source_row * cols + source_col);
+            if let Some(value) = value
+                && let Some(grid) =
+                    FormattedMatrix::from_value_with_unit(value, &nested_format, display_unit)
+            {
+                let text = grid.flat_text();
+                nested.insert(cells.len(), grid);
+                cells.push(text);
+                continue;
+            }
             let text = match value {
                 Some(Value::Quantity(quantity)) => {
                     let cell_format = *format;
@@ -1320,6 +1347,7 @@ fn formatted_matrix_from_values(
         total_rows,
         total_cols,
         expand_nested_arrays: format_matrix.expand_nested_arrays,
+        nested,
         is_vector: cols == 1 && total_rows > 1,
     }
 }
@@ -2657,7 +2685,7 @@ mod tests {
             Some(Radix::Hexadecimal)
         );
         assert_eq!(region.result_format.as_ref().unwrap().precision, Some(2));
-        assert_eq!(ws.result_format, ResultFormat::default());
+        assert_eq!(ws.result_format, ResultFormat::for_new_worksheets());
         let effective = effective_result_format(&ws, Some(id));
         assert_eq!(effective.radix, Radix::Hexadecimal);
         assert_eq!(effective.precision, 2);
@@ -2804,6 +2832,20 @@ mod tests {
         };
         let grid = FormattedMatrix::from_value(&matrix, &override_fmt).unwrap();
         assert_eq!(grid.flat_text(), "[0.3, 2207; 735.8, 2]");
+    }
+
+    #[test]
+    fn inner_arrays_are_drawn_in_full_or_as_their_size() {
+        let inner = Value::vector(vec![Value::Number(Number::Real(1.0)); 2]).unwrap();
+        let outer = Value::vector(vec![inner, Value::Undefined]).unwrap();
+        let shaper = mathcrab_render::DeterministicShaper::default();
+        let layout = |format: &ResultFormat| {
+            let grid = FormattedMatrix::from_value(&outer, format).unwrap();
+            assert_eq!(grid.flat_text(), "[[1; 1]; NaN]");
+            format!("{:?}", grid.to_layout(&LayoutStyle::default(), &shaper))
+        };
+        assert!(layout(&ResultFormat::default()).contains("[2×1]"));
+        assert!(!layout(&ResultFormat::for_new_worksheets()).contains("[2×1]"));
     }
 
     #[test]

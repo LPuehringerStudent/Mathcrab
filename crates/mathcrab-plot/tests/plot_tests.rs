@@ -246,6 +246,16 @@ fn dimension_mismatch_and_unit_errors_fail_closed() {
 }
 
 #[test]
+fn missing_values_leave_a_gap() {
+    let mut plot = Plot::xy();
+    plot.add_trace(TraceSpec::xy("[1; 2; 3; 4; 5]", "[1; 2; NaN; 4; 5]"));
+    let evaluated = evaluate_plot_default(&plot).unwrap();
+    let segments = &evaluated.traces[0].segments;
+    assert_eq!(segments.len(), 2);
+    assert!(segments.iter().all(|segment| segment.len() == 2));
+}
+
+#[test]
 fn discontinuities_and_domain_gaps_split_segments() {
     let mut plot = Plot::xy().with_x_axis(AxisSpec::new().with_range(-1.0, 1.0));
     plot.add_trace(TraceSpec::function("1/x"));

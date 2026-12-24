@@ -1709,7 +1709,7 @@ impl Default for Worksheet {
             pages: vec![Page::default()],
             settings: Settings::default(),
             calculation: CalculationSettings::default(),
-            result_format: ResultFormat::default(),
+            result_format: ResultFormat::for_new_worksheets(),
             header_footer: HeaderFooterSet::default(),
             page_presentation: PagePresentation::default(),
             page_margins: None,
