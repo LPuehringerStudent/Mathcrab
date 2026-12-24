@@ -783,12 +783,18 @@ pub enum ControlKind {
         /// Optional engineering unit symbol.
         unit: Option<String>,
     },
-    /// Boolean checkbox (true/false or 1/0).
+    /// Check box that gives one of two values.
     CheckBox {
         /// Current checked state.
         checked: bool,
-        /// Bind as numeric `1`/`0` instead of boolean `true`/`false`.
+        /// Give the numbers `on` and `off` instead of `true` and `false`.
         as_number: bool,
+        /// Number while the box is checked.
+        on: f64,
+        /// Number while the box is not checked.
+        off: f64,
+        /// Optional engineering unit symbol of both numbers.
+        unit: Option<String>,
     },
     /// Named dropdown with numeric values and optional units.
     ComboBox {
@@ -797,10 +803,12 @@ pub enum ControlKind {
         /// Currently selected row index.
         selected: usize,
     },
-    /// Numeric text input bound to a worksheet variable.
+    /// Field to type a value into.
     TextBox {
         /// Text currently shown in the input field.
         text: String,
+        /// Give the text itself instead of the number it spells.
+        as_text: bool,
         /// Optional engineering unit symbol.
         unit: Option<String>,
     },
@@ -816,15 +824,34 @@ pub enum ControlKind {
 /// Interactive worksheet input control bound to a worksheet variable.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControlRegion {
-    /// Worksheet variable defined by this control (valid identifier).
+    /// Worksheet variable defined by this control: a valid identifier, or
+    /// empty while the control has no name and defines nothing.
     pub variable: String,
-    /// Human-readable control label.
+    /// Text beside the control, or empty.
     pub label: String,
+    /// The `name :=` in front of the control is not shown.
+    pub hide_name: bool,
     /// Control presentation and current value.
     pub kind: ControlKind,
 }
 
 impl ControlRegion {
+    /// Unit shown behind the value of a slider or an input field.
+    pub fn shown_unit(&self) -> Option<&str> {
+        match &self.kind {
+            ControlKind::Slider { unit, .. }
+            | ControlKind::TextBox {
+                unit,
+                as_text: false,
+                ..
+            } => unit
+                .as_deref()
+                .map(str::trim)
+                .filter(|unit| !unit.is_empty()),
+            _ => None,
+        }
+    }
+
     /// Canonical control kind token (`slider`, `checkbox`, `combobox`,
     /// `textbox`, or `radiobutton`).
     pub fn control_kind_name(&self) -> &'static str {
@@ -850,9 +877,15 @@ impl ControlRegion {
                 let clamped = value.clamp(*min, *max);
                 format_with_unit(clamped, unit.as_deref())
             }
-            ControlKind::CheckBox { checked, as_number } => {
+            ControlKind::CheckBox {
+                checked,
+                as_number,
+                on,
+                off,
+                unit,
+            } => {
                 if *as_number {
-                    if *checked { "1" } else { "0" }.to_string()
+                    format_with_unit(if *checked { *on } else { *off }, unit.as_deref())
                 } else if *checked {
                     "true".to_string()
                 } else {
@@ -862,7 +895,14 @@ impl ControlRegion {
             ControlKind::ComboBox { rows, selected } => rows
                 .get(*selected)
                 .map_or_else(|| "(none)".to_string(), |row| row.label.clone()),
-            ControlKind::TextBox { text, .. } => text.clone(),
+            ControlKind::TextBox {
+                text,
+                unit,
+                as_text,
+            } => match unit.as_deref().filter(|_| !as_text) {
+                Some(unit) => format!("{text} {unit}"),
+                None => text.clone(),
+            },
             ControlKind::RadioButton { options, selected } => options
                 .get(*selected)
                 .map_or_else(|| "(none)".to_string(), |option| option.label.clone()),
@@ -872,10 +912,13 @@ impl ControlRegion {
     /// Build the worksheet definition source and AST that binds this control's
     /// variable when evaluated in reading order.
     ///
-    /// Returns a diagnostic when the control carries an invalid unit, a
-    /// non-finite value, an out-of-range selection, or unparseable TextBox
+    /// Returns a diagnostic when the control has no name or carries an invalid
+    /// unit, a non-finite value, an out-of-range selection, or unparseable TextBox
     /// text.
     pub fn definition_statement(&self) -> Result<(String, Statement), String> {
+        if self.variable.is_empty() {
+            return Err("the control has no name".into());
+        }
         let (expr, value_text) = match &self.kind {
             ControlKind::Slider {
                 min,
@@ -892,12 +935,15 @@ impl ControlRegion {
                 }
                 numeric_expr(value.clamp(*min, *max), unit.as_deref())?
             }
-            ControlKind::CheckBox { checked, as_number } => {
+            ControlKind::CheckBox {
+                checked,
+                as_number,
+                on,
+                off,
+                unit,
+            } => {
                 if *as_number {
-                    (
-                        Expr::Number(if *checked { 1.0 } else { 0.0 }),
-                        if *checked { "1" } else { "0" }.to_string(),
-                    )
+                    numeric_expr(if *checked { *on } else { *off }, unit.as_deref())?
                 } else {
                     (
                         Expr::Bool(*checked),
@@ -911,7 +957,15 @@ impl ControlRegion {
                     .ok_or_else(|| "combobox selection is out of range".to_string())?;
                 numeric_expr(row.value, row.unit.as_deref())?
             }
-            ControlKind::TextBox { text, unit } => {
+            ControlKind::TextBox {
+                text,
+                as_text: true,
+                ..
+            } => {
+                let quoted = text.replace('\\', "\\\\").replace('"', "\\\"");
+                (Expr::String(text.clone()), format!("\"{quoted}\""))
+            }
+            ControlKind::TextBox { text, unit, .. } => {
                 let trimmed = text.trim();
                 let value: f64 = trimmed
                     .parse()
@@ -955,6 +1009,11 @@ pub fn validate_control_unit_symbol(spec: &str) -> Result<String, String> {
     }
     let _ = unit_spec_expr(trimmed)?;
     Ok(trimmed.to_string())
+}
+
+/// Expression for a control unit specification, for typesetting it.
+pub fn control_unit_expr(spec: &str) -> Option<Expr> {
+    unit_spec_expr(spec.trim()).ok()
 }
 
 fn unit_spec_expr(spec: &str) -> Result<Expr, String> {

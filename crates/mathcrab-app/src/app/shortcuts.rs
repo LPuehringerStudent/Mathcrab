@@ -669,6 +669,7 @@ mod tests {
                 show_border: false,
                 area: None,
                 symbolic: None,
+                control: Some(false),
                 in_matrix: true,
                 grid: true,
             };

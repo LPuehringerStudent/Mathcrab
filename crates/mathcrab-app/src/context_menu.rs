@@ -55,6 +55,8 @@ pub struct ContextInfo {
     pub area: Option<AreaState>,
     /// The block is a symbolic result.
     pub symbolic: Option<SymbolicState>,
+    /// The block is an input control; whether its name is hidden.
+    pub control: Option<bool>,
     /// The math cursor is in a matrix.
     pub in_matrix: bool,
     /// The page grid is shown.
@@ -271,6 +273,22 @@ fn block_groups(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
     if let Some(area) = info.area {
         return vec![edit, area_entries(area)];
     }
+    let control = info.control.map(|hidden| {
+        vec![
+            entry(
+                Icon::Preferences,
+                "Settings…",
+                "",
+                RibbonAction::EditControl,
+            ),
+            entry(
+                Icon::Label,
+                either(hidden, "Show left side", "Hide left side"),
+                "",
+                RibbonAction::ToggleControlName,
+            ),
+        ]
+    });
     let mut block = Vec::new();
     if info.calculates {
         block.push(entry(
@@ -288,6 +306,7 @@ fn block_groups(info: &ContextInfo) -> Vec<Vec<ContextEntry>> {
     ));
     vec![
         edit,
+        control.unwrap_or_default(),
         info.symbolic.map(symbolic_entries).unwrap_or_default(),
         block,
     ]

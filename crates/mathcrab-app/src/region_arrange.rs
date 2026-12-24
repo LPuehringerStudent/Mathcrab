@@ -116,14 +116,7 @@ pub fn default_bounds_map(worksheet: &Worksheet) -> BTreeMap<u64, DisplaySize> {
                 height: 38.0,
             },
             RegionKind::Control(control) => {
-                let (width, height) = crate::controls::control_size(control);
-                worksheet
-                    .region_size(region.id)
-                    .map(|size| DisplaySize {
-                        width: size.width.max(40.0),
-                        height: size.height.max(20.0),
-                    })
-                    .unwrap_or(DisplaySize { width, height })
+                crate::document_regions::control_bounds(worksheet, region.id, control)
             }
             RegionKind::Area(_) => DisplaySize {
                 width: 468.0,

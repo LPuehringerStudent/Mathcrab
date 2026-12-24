@@ -500,9 +500,20 @@ pub fn resize_region_by(
     if !dw.is_finite() || !dh.is_finite() || worksheet.region(id).is_none() {
         return false;
     }
-    let base = worksheet.region_size(id).unwrap_or(Size {
-        width: (current_bounds.width - 2.0 * REGION_PADDING).max(MIN_CONTENT_WIDTH),
-        height: (current_bounds.height - 2.0 * REGION_PADDING).max(MIN_CONTENT_HEIGHT),
+    let whole_block = matches!(
+        worksheet.region(id).map(|region| &region.kind),
+        Some(RegionKind::Control(_))
+    );
+    let base = worksheet.region_size(id).unwrap_or(if whole_block {
+        Size {
+            width: current_bounds.width,
+            height: current_bounds.height,
+        }
+    } else {
+        Size {
+            width: (current_bounds.width - 2.0 * REGION_PADDING).max(MIN_CONTENT_WIDTH),
+            height: (current_bounds.height - 2.0 * REGION_PADDING).max(MIN_CONTENT_HEIGHT),
+        }
     });
     let new_size = Size {
         width: (base.width + dw).max(MIN_CONTENT_WIDTH),

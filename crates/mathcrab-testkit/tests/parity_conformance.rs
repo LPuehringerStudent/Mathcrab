@@ -382,6 +382,7 @@ fn conformance_worksheet() -> Worksheet {
         ControlRegion {
             variable: "load".into(),
             label: "Load".into(),
+            hide_name: false,
             kind: ControlKind::Slider {
                 min: 0.0,
                 max: 10.0,
@@ -394,14 +395,19 @@ fn conformance_worksheet() -> Worksheet {
         ControlRegion {
             variable: "enabled".into(),
             label: "Enabled".into(),
+            hide_name: false,
             kind: ControlKind::CheckBox {
                 checked: true,
                 as_number: true,
+                on: 1.0,
+                off: 0.0,
+                unit: None,
             },
         },
         ControlRegion {
             variable: "profile".into(),
             label: "Profile".into(),
+            hide_name: false,
             kind: ControlKind::ComboBox {
                 rows: vec![
                     ComboRow::new("Light", 1.0, Some("kg")),
@@ -413,14 +419,17 @@ fn conformance_worksheet() -> Worksheet {
         ControlRegion {
             variable: "diameter".into(),
             label: "Diameter".into(),
+            hide_name: false,
             kind: ControlKind::TextBox {
                 text: "3.5".into(),
+                as_text: false,
                 unit: Some("mm".into()),
             },
         },
         ControlRegion {
             variable: "grade".into(),
             label: "Grade".into(),
+            hide_name: false,
             kind: ControlKind::RadioButton {
                 options: vec![
                     RadioOption::new("S235", 235.0, Some("MPa")),

@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Input controls read `name := [control]` and are set up on the worksheet. A new
+  slider, check box, drop-down, input field or radio group starts without a
+  name or sample data and opens its settings: name, label, unit, range and step,
+  values of a check box, and choices that can be added, removed and reordered.
+  Math follows while a slider is dragged; the field beside it takes exact values,
+  also with a unit such as `25 kN`. Settings that make no sense are refused with
+  the reason. `Hide left side` in the right-click menu leaves only the control,
+  and the PDF shows controls as on the screen (#203).
 - The Math tab sets the font, size, bold, italic, underline, color and
   background of the selected math blocks, or of all math when none is selected.
   A block keeps only what differs from the worksheet. Fractions, roots and

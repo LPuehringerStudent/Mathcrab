@@ -472,6 +472,10 @@ icons! {
     PagePrev => [i(Line(&[(10.0, 3.5), (5.5, 8.0), (10.0, 12.5)]))],
     /// Chevron right.
     PageNext => [i(Line(&[(6.0, 3.5), (10.5, 8.0), (6.0, 12.5)]))],
+    /// Chevron up.
+    MoveUp => [i(Line(&[(4.0, 10.0), (8.0, 6.0), (12.0, 10.0)]))],
+    /// Chevron down.
+    MoveDown => [i(Line(&[(4.0, 6.0), (8.0, 10.0), (12.0, 6.0)]))],
     /// Page with a plus badge.
     PageAdd => [PAGE_CUT, a(Line(&[(12.0, 9.5), (12.0, 14.5)])), a(Line(&[(9.5, 12.0), (14.5, 12.0)]))],
     /// Page with a minus badge.

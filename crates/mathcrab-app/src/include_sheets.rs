@@ -354,6 +354,7 @@ fn collect_worksheet_definitions(
                     definitions.push((linear_source_for_statement(&statement), statement));
                 }
             }
+            RegionKind::Control(control) if control.variable.is_empty() => {}
             RegionKind::Control(control) => match control_definition(control) {
                 Ok((source, statement)) => definitions.push((source, statement)),
                 Err(error) => {
