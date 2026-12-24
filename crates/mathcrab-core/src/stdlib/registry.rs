@@ -3,6 +3,7 @@
 //! WP-42's Functions browser can consume [`all_function_docs`] directly
 //! instead of maintaining a second table of names and signatures.
 
+use std::borrow::Cow;
 use std::fmt;
 
 /// Broad Mathcad Prime function category used for grouping in browsers.
@@ -176,8 +177,19 @@ pub fn all_function_docs() -> &'static [FunctionDoc] {
     FUNCTION_DOCS
 }
 
+/// Name of a function whose subscript may be written with `_` instead of a dot:
+/// `J0_sc` is `J0.sc`, and `clear_sym` is `clear.sym`.
+pub fn scaled_name(name: &str) -> Cow<'_, str> {
+    match name.rsplit_once('_') {
+        Some((base, suffix @ ("sc" | "sym"))) => Cow::Owned(format!("{base}.{suffix}")),
+        _ => Cow::Borrowed(name),
+    }
+}
+
 /// Look up one built-in function by name (ASCII case-insensitive).
 pub fn function_doc(name: &str) -> Option<&'static FunctionDoc> {
+    let name = scaled_name(name);
+    let name = name.as_ref();
     FUNCTION_DOCS
         .iter()
         .find(|doc| doc.name == name)
@@ -592,7 +604,12 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         "lnγ(z)",
         "Natural logarithm of the gamma function.",
     ),
-    FunctionDoc::new("Psi", Special, "Psi(x)", "Digamma function psi(x)."),
+    FunctionDoc::new(
+        "Psi",
+        Special,
+        "Psi([n], x)",
+        "Digamma function, or its derivative of order n.",
+    ),
     FunctionDoc::new(
         "ibeta",
         Special,
@@ -630,6 +647,127 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         Special,
         "Jac(n, a, b, x)",
         "Jacobi polynomial P_n^(a,b)(x).",
+    ),
+    FunctionDoc::new(
+        "fhyper",
+        Special,
+        "fhyper(a, b, c, x)",
+        "Gauss hypergeometric function 2F1 for x between -1 and 1.",
+    ),
+    FunctionDoc::new(
+        "mhyper",
+        Special,
+        "mhyper(a, b, x)",
+        "Confluent hypergeometric function M(a, b, x).",
+    ),
+    FunctionDoc::new(
+        "hypergeom",
+        Special,
+        "hypergeom(n, d, x)",
+        "Hypergeometric function with the parameter lists n and d.",
+    ),
+    FunctionDoc::new(
+        "beta",
+        Special,
+        "beta(x, y)",
+        "Beta function Γ(x)·Γ(y)/Γ(x + y).",
+    ),
+    FunctionDoc::new("Zeta", Special, "Zeta(s)", "Riemann zeta function."),
+    FunctionDoc::new(
+        "polylog",
+        Special,
+        "polylog(n, x)",
+        "Polylogarithm of integer order n.",
+    ),
+    FunctionDoc::new(
+        "dilog",
+        Special,
+        "dilog(x)",
+        "Dilogarithm polylog(2, 1 - x).",
+    ),
+    FunctionDoc::new(
+        "LambertW",
+        Special,
+        "LambertW([n], x)",
+        "Solution w of w·exp(w) = x, on branch n.",
+    ),
+    FunctionDoc::new(
+        "Ei",
+        Special,
+        "Ei([n], x)",
+        "Exponential integral, or its generalisation of order n.",
+    ),
+    FunctionDoc::new(
+        "li",
+        Special,
+        "li(x)",
+        "Logarithmic integral, the integral of 1/ln(t) from 0 to x.",
+    ),
+    FunctionDoc::new(
+        "Li",
+        Special,
+        "Li(x)",
+        "Offset logarithmic integral li(x) - li(2).",
+    ),
+    FunctionDoc::new("Si", Special, "Si(x)", "Sine integral."),
+    FunctionDoc::new("Ci", Special, "Ci(x)", "Cosine integral."),
+    FunctionDoc::new("Shi", Special, "Shi(x)", "Hyperbolic sine integral."),
+    FunctionDoc::new("Chi", Special, "Chi(x)", "Hyperbolic cosine integral."),
+    FunctionDoc::new(
+        "FresnelC",
+        Special,
+        "FresnelC(x)",
+        "Fresnel integral of cos(π·t²/2) from 0 to x.",
+    ),
+    FunctionDoc::new(
+        "FresnelS",
+        Special,
+        "FresnelS(x)",
+        "Fresnel integral of sin(π·t²/2) from 0 to x.",
+    ),
+    FunctionDoc::new(
+        "ellipticK",
+        Special,
+        "ellipticK(m)",
+        "Complete elliptic integral of the first kind.",
+    ),
+    FunctionDoc::new(
+        "ellipticF",
+        Special,
+        "ellipticF(z, m)",
+        "Elliptic integral of the first kind from 0 to z.",
+    ),
+    FunctionDoc::new(
+        "ellipticE",
+        Special,
+        "ellipticE([z], m)",
+        "Elliptic integral of the second kind, complete without z.",
+    ),
+    FunctionDoc::new(
+        "ellipticPi",
+        Special,
+        "ellipticPi([z], n, m)",
+        "Elliptic integral of the third kind, complete without z.",
+    ),
+    FunctionDoc::new(
+        "fact2",
+        Special,
+        "fact2(n)",
+        "Double factorial n·(n - 2)·(n - 4)·…",
+    ),
+    FunctionDoc::new(
+        "IsPrime",
+        Special,
+        "IsPrime(n)",
+        "1 when n is a prime number, otherwise 0.",
+    ),
+    FunctionDoc::new("numer", Special, "numer(x)", "Numerator of a fraction."),
+    FunctionDoc::new("denom", Special, "denom(x)", "Denominator of a fraction."),
+    FunctionDoc::new(
+        "Δ",
+        Special,
+        "Δ([n], x)",
+        "Dirac impulse, or its derivative of order n.",
     ),
     // Bessel and Airy
     FunctionDoc::new(
@@ -741,6 +879,138 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         Bessel,
         "DBi(z)",
         "Derivative of the Airy function Bi.",
+    ),
+    FunctionDoc::new(
+        "J0.sc",
+        Bessel,
+        "J0.sc(z)",
+        "Bessel function J0 times exp(-|Im(z)|).",
+    ),
+    FunctionDoc::new(
+        "J1.sc",
+        Bessel,
+        "J1.sc(z)",
+        "Bessel function J1 times exp(-|Im(z)|).",
+    ),
+    FunctionDoc::new(
+        "Jn.sc",
+        Bessel,
+        "Jn.sc(m, z)",
+        "Bessel function Jn times exp(-|Im(z)|).",
+    ),
+    FunctionDoc::new(
+        "Y0.sc",
+        Bessel,
+        "Y0.sc(z)",
+        "Bessel function Y0 times exp(-|Im(z)|).",
+    ),
+    FunctionDoc::new(
+        "Y1.sc",
+        Bessel,
+        "Y1.sc(z)",
+        "Bessel function Y1 times exp(-|Im(z)|).",
+    ),
+    FunctionDoc::new(
+        "Yn.sc",
+        Bessel,
+        "Yn.sc(m, z)",
+        "Bessel function Yn times exp(-|Im(z)|).",
+    ),
+    FunctionDoc::new(
+        "I0.sc",
+        Bessel,
+        "I0.sc(z)",
+        "Modified Bessel function I0 times exp(-|Re(z)|).",
+    ),
+    FunctionDoc::new(
+        "I1.sc",
+        Bessel,
+        "I1.sc(z)",
+        "Modified Bessel function I1 times exp(-|Re(z)|).",
+    ),
+    FunctionDoc::new(
+        "In.sc",
+        Bessel,
+        "In.sc(m, z)",
+        "Modified Bessel function In times exp(-|Re(z)|).",
+    ),
+    FunctionDoc::new(
+        "K0.sc",
+        Bessel,
+        "K0.sc(z)",
+        "Modified Bessel function K0 times exp(z).",
+    ),
+    FunctionDoc::new(
+        "K1.sc",
+        Bessel,
+        "K1.sc(z)",
+        "Modified Bessel function K1 times exp(z).",
+    ),
+    FunctionDoc::new(
+        "Kn.sc",
+        Bessel,
+        "Kn.sc(m, z)",
+        "Modified Bessel function Kn times exp(z).",
+    ),
+    FunctionDoc::new(
+        "H1",
+        Bessel,
+        "H1(m, z)",
+        "First Hankel function of order m, Jn + i·Yn.",
+    ),
+    FunctionDoc::new(
+        "H1.sc",
+        Bessel,
+        "H1.sc(m, z)",
+        "Hankel function H1 times exp(-i·z).",
+    ),
+    FunctionDoc::new(
+        "H2",
+        Bessel,
+        "H2(m, z)",
+        "Second Hankel function of order m, Jn - i·Yn.",
+    ),
+    FunctionDoc::new(
+        "H2.sc",
+        Bessel,
+        "H2.sc(m, z)",
+        "Hankel function H2 times exp(i·z).",
+    ),
+    FunctionDoc::new(
+        "Ai.sc",
+        Bessel,
+        "Ai.sc(z)",
+        "Airy function Ai times exp(2/3·z^(3/2)).",
+    ),
+    FunctionDoc::new(
+        "DAi.sc",
+        Bessel,
+        "DAi.sc(z)",
+        "Airy function DAi times exp(2/3·z^(3/2)).",
+    ),
+    FunctionDoc::new(
+        "Bi.sc",
+        Bessel,
+        "Bi.sc(z)",
+        "Airy function Bi times exp(-|Re(2/3·z^(3/2))|).",
+    ),
+    FunctionDoc::new(
+        "DBi.sc",
+        Bessel,
+        "DBi.sc(z)",
+        "Airy function DBi times exp(-|Re(2/3·z^(3/2))|).",
+    ),
+    FunctionDoc::new(
+        "ber",
+        Bessel,
+        "ber(m, x)",
+        "Kelvin function ber of order m.",
+    ),
+    FunctionDoc::new(
+        "bei",
+        Bessel,
+        "bei(m, x)",
+        "Kelvin function bei of order m.",
     ),
     // Strings
     FunctionDoc::new(
@@ -919,6 +1189,12 @@ const FUNCTION_DOCS: &[FunctionDoc] = &[
         Type,
         "clear(x, y, ...)",
         "Takes the definitions from variables, numerically and symbolically.",
+    ),
+    FunctionDoc::new(
+        "clear.sym",
+        Type,
+        "clear.sym(x, y, ...)",
+        "Makes variables unknown to symbolic evaluation and keeps their values.",
     ),
     FunctionDoc::new(
         "getVariables",

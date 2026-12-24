@@ -4166,7 +4166,21 @@ fn parse_id(node: Node<'_, '_>) -> Result<String, McdxError> {
     if name.is_empty() {
         return Err(McdxError::Invalid("empty <id>".to_string()));
     }
-    Ok(name.to_string())
+    Ok(with_literal_subscript(name))
+}
+
+/// Prime writes a literal subscript between two `₊`: `F₊max₊`.
+fn with_literal_subscript(name: &str) -> String {
+    let parts: Vec<&str> = name.split('₊').collect();
+    let [base, subscript, ""] = parts[..] else {
+        return name.to_string();
+    };
+    let dotted = format!("{base}.{subscript}");
+    if mathcrab_core::function_doc(&dotted).is_some_and(|doc| doc.name == dotted) {
+        dotted
+    } else {
+        format!("{base}_{subscript}")
+    }
 }
 
 /// Characters Prime accepts inside a compound unit name such as `km/h`.
@@ -7975,4 +7989,17 @@ fn parse_plot_legend(kind_node: Node<'_, '_>) -> LegendSpec {
         };
     }
     legend
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_literal_subscript;
+
+    #[test]
+    fn literal_subscripts_of_functions_and_variables() {
+        assert_eq!(with_literal_subscript("J0₊sc₊"), "J0.sc");
+        assert_eq!(with_literal_subscript("clear₊sym₊"), "clear.sym");
+        assert_eq!(with_literal_subscript("F₊max₊"), "F_max");
+        assert_eq!(with_literal_subscript("F"), "F");
+    }
 }

@@ -204,7 +204,8 @@ impl SymbolicSeeds {
             }
             Statement::ShownDefinition { base, .. } => self.define(base),
             Statement::Evaluate(_) | Statement::SymbolicEval { .. } => {
-                for name in statement.cleared_names() {
+                let cleared = statement.cleared_names().into_iter();
+                for name in cleared.chain(statement.symbolically_cleared_names()) {
                     let name = NameLabel::base(name);
                     self.remove(name);
                     self.defined.remove(name);

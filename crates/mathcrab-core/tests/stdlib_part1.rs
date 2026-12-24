@@ -7,7 +7,7 @@ use std::f64::consts::{E, FRAC_PI_2, FRAC_PI_4, PI};
 
 use mathcrab_core::{
     BinOp, Dimension, Environment, Expr, FunctionCategory, Number, Statement, Value, ValueError,
-    ValueKind, all_function_docs, function_doc,
+    all_function_docs, function_doc,
 };
 
 fn num(x: f64) -> Expr {
@@ -433,10 +433,9 @@ fn erf_erfc_gamma_digamma_and_incomplete_functions() {
     }
     assert!(matches!(
         eval(call("erf", vec![complex_expr(1.0, 1.0)])),
-        Err(ValueError::TypeMismatch {
-            expected: "a real number",
-            found: ValueKind::Number
-        })
+        Ok(Value::Number(value))
+            if (value.re() - 1.316_151_281_697_947_7).abs() < 1e-13
+                && (value.im() - 0.190_453_469_237_834_7).abs() < 1e-13
     ));
 
     for (name, x, expected) in [
@@ -663,11 +662,11 @@ fn bessel_reference_values() {
     );
     assert!(matches!(
         eval(call("Y0", vec![num(0.0)])),
-        Err(ValueError::InvalidArgument(_))
+        Err(ValueError::DivisionByZero)
     ));
     assert!(matches!(
         eval(call("K0", vec![num(0.0)])),
-        Err(ValueError::InvalidArgument(_))
+        Err(ValueError::DivisionByZero)
     ));
 }
 

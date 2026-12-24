@@ -40,6 +40,18 @@ pub(crate) fn limit_expression(
 ) -> Result<LimitResult, SymbolicError> {
     let expr = normalize_budgeted_cancel_ref(expr, budget, cancel)?;
     let point = normalize_budgeted_cancel_ref(point, budget, cancel)?;
+    if crate::special::mentions_named_call(&expr)
+        && let Some(result) = special_function_limit(
+            &expr,
+            variable,
+            &point,
+            direction,
+            (assumptions, budget),
+            cancel,
+        )?
+    {
+        return Ok(result);
+    }
     let solver = LimitCtx::new(assumptions, budget, cancel);
     let result = if let Some(sign) = util::infinity_symbol(&point) {
         solver.at_infinity(&expr, variable, sign)?
@@ -59,6 +71,103 @@ pub(crate) fn limit_expression(
         LimitResult::Finite(value) => LimitResult::Finite(util::tidy(&value, budget, cancel)?),
         other => other,
     })
+}
+
+/// Limit of a sum of terms, some of them a constant times a special function
+/// with a known value where its argument goes. `None` for any other form.
+fn special_function_limit(
+    expr: &SymbolicExpr,
+    variable: &Symbol,
+    point: &SymbolicExpr,
+    direction: LimitDirection,
+    (assumptions, budget): (&AssumptionSet, &SymbolicBudget),
+    cancel: &dyn CancelFlag,
+) -> Result<Option<LimitResult>, SymbolicError> {
+    let limit = |expr: &SymbolicExpr, direction| {
+        limit_expression(
+            expr,
+            variable,
+            point,
+            direction,
+            (assumptions, budget),
+            cancel,
+        )
+    };
+    let terms = match expr {
+        SymbolicExpr::Add(terms) => terms.as_slice(),
+        single => std::slice::from_ref(single),
+    };
+    let (mut finite, mut rest) = (Vec::new(), Vec::new());
+    let mut infinite = None;
+    for term in terms {
+        let (varying, constant): (Vec<_>, Vec<_>) = util::flat_factors(term)
+            .into_iter()
+            .cloned()
+            .partition(|factor| factor.contains_symbol(variable));
+        let Some((name, args)) = (match varying.as_slice() {
+            [factor] => crate::special::named_call(factor),
+            _ => None,
+        }) else {
+            if crate::special::mentions_named_call(term) {
+                return Ok(None);
+            }
+            rest.push(term.clone());
+            continue;
+        };
+        let mut at = Vec::with_capacity(args.len());
+        for arg in args {
+            at.push(match limit(arg, direction)? {
+                LimitResult::Finite(value) => value,
+                LimitResult::PositiveInfinity => SymbolicExpr::symbol("infinity"),
+                LimitResult::NegativeInfinity => {
+                    util::neg(SymbolicExpr::symbol("infinity"), budget, cancel)?
+                }
+                _ => return Ok(None),
+            });
+        }
+        let value = util::normalize(&SymbolicExpr::named_call(name, at.clone())?, budget, cancel)?;
+        let Some(sign) = util::infinity_symbol(&value) else {
+            // An argument at infinity without a known value stays in the call.
+            let unknown = crate::special::named_call(&value)
+                .is_some_and(|(_, args)| args.iter().any(|a| util::infinity_symbol(a).is_some()));
+            if unknown || value.symbols().is_empty() && sampling::constant_value(&value).is_none() {
+                return Ok(None);
+            }
+            finite.push(util::mul([constant, vec![value]].concat(), budget, cancel)?);
+            continue;
+        };
+        // An even order or a pole can have another sign on the other side.
+        if direction == LimitDirection::Both && util::infinity_symbol(point).is_none() {
+            return Ok(None);
+        }
+        let Some(factor) = sampling::constant_real(&util::mul(constant, budget, cancel)?) else {
+            return Ok(None);
+        };
+        let sign = if factor < 0.0 { -sign } else { sign };
+        if *infinite.get_or_insert(sign) != sign {
+            return Ok(None);
+        }
+    }
+    if !rest.is_empty() {
+        match limit(&util::add(rest, budget, cancel)?, direction)? {
+            LimitResult::Finite(value) => finite.push(value),
+            LimitResult::PositiveInfinity if infinite.is_none_or(|sign| sign > 0) => {
+                infinite = Some(1);
+            }
+            LimitResult::NegativeInfinity if infinite.is_none_or(|sign| sign < 0) => {
+                infinite = Some(-1);
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(match infinite {
+        Some(sign) if sign > 0 => LimitResult::PositiveInfinity,
+        Some(_) => LimitResult::NegativeInfinity,
+        None => {
+            let value = util::add(finite, budget, cancel)?;
+            LimitResult::Finite(util::tidy(&value, budget, cancel)?)
+        }
+    }))
 }
 
 /// Whether `expr` mentions a bounded oscillating symbol and, over the range of

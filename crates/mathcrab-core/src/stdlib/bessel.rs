@@ -3,11 +3,14 @@
 use std::f64::consts::PI;
 
 use crate::error::ValueError;
+use crate::numeric::Number;
 use crate::value::Value;
 
+use super::bessel_complex::{Kind, airy, bessel, kelvin, spherical};
+use super::complex::C;
 use super::dd::Dd;
 use super::special::gamma_real;
-use super::util::{one_arg, real_f64, real_number, two_args};
+use super::util::{dimensionless_number, one_arg, real_f64, real_number, two_args};
 
 const LN2: Dd = Dd {
     hi: std::f64::consts::LN_2,
@@ -37,27 +40,99 @@ const BIP0: Dd = Dd {
 
 #[inline(never)]
 pub(crate) fn dispatch(name: &str, args: &[Value]) -> Option<Result<Value, ValueError>> {
+    if let Some(result) = dispatch_extended(name, args) {
+        return Some(result);
+    }
     Some(match name {
-        "j0" => unary_bessel("J0", args, j0_real),
-        "j1" => unary_bessel("J1", args, |x| j_int(1, x)),
-        "y0" => unary_bessel("Y0", args, |x| y_int(0, x)),
-        "y1" => unary_bessel("Y1", args, |x| y_int(1, x)),
-        "i0" => unary_bessel("I0", args, |x| i_int(0, x)),
-        "i1" => unary_bessel("I1", args, |x| i_int(1, x)),
-        "k0" => unary_bessel("K0", args, |x| k_int(0, x)),
-        "k1" => unary_bessel("K1", args, |x| k_int(1, x)),
-        "jn" => order_bessel("Jn", args, j_order),
-        "yn" => order_bessel("Yn", args, y_order),
-        "in" => order_bessel("In", args, i_order),
-        "kn" => order_bessel("Kn", args, k_order),
-        "js" => order_bessel("js", args, spherical_j),
-        "ys" => order_bessel("ys", args, spherical_y),
+        "j0" => unary_bessel("J0", args, (Kind::J, 0.0), j0_real),
+        "j1" => unary_bessel("J1", args, (Kind::J, 1.0), |x| j_int(1, x)),
+        "y0" => unary_bessel("Y0", args, (Kind::Y, 0.0), |x| y_int(0, x)),
+        "y1" => unary_bessel("Y1", args, (Kind::Y, 1.0), |x| y_int(1, x)),
+        "i0" => unary_bessel("I0", args, (Kind::I, 0.0), |x| i_int(0, x)),
+        "i1" => unary_bessel("I1", args, (Kind::I, 1.0), |x| i_int(1, x)),
+        "k0" => unary_bessel("K0", args, (Kind::K, 0.0), |x| k_int(0, x)),
+        "k1" => unary_bessel("K1", args, (Kind::K, 1.0), |x| k_int(1, x)),
+        "jn" => order_bessel("Jn", args, |m, z| bessel(Kind::J, m, z, false), j_order),
+        "yn" => order_bessel("Yn", args, |m, z| bessel(Kind::Y, m, z, false), y_order),
+        "in" => order_bessel("In", args, |m, z| bessel(Kind::I, m, z, false), i_order),
+        "kn" => order_bessel("Kn", args, |m, z| bessel(Kind::K, m, z, false), k_order),
+        "js" => order_bessel("js", args, |m, z| spherical(Kind::J, m, z), spherical_j),
+        "ys" => order_bessel("ys", args, |m, z| spherical(Kind::Y, m, z), spherical_y),
         "ai" => unary_airy("Ai", args, AiryKind::Ai),
         "bi" => unary_airy("Bi", args, AiryKind::Bi),
-        "dai" => unary_airy("dAi", args, AiryKind::DAi),
-        "dbi" => unary_airy("dBi", args, AiryKind::DBi),
+        "dai" => unary_airy("DAi", args, AiryKind::DAi),
+        "dbi" => unary_airy("DBi", args, AiryKind::DBi),
         _ => return None,
     })
+}
+
+/// Hankel and Kelvin functions and the scaled versions, `J0.sc` and so on.
+fn dispatch_extended(name: &str, args: &[Value]) -> Option<Result<Value, ValueError>> {
+    let (base, scaled) = match name.strip_suffix(".sc") {
+        Some(base) => (base, true),
+        None => (name, false),
+    };
+    let mut letters = base.chars();
+    let first = letters.next()?;
+    let family = match first {
+        'j' => Kind::J,
+        'y' => Kind::Y,
+        'i' => Kind::I,
+        'k' => Kind::K,
+        _ => Kind::H1,
+    };
+    let named = || match base.strip_prefix("da").or(base.strip_prefix("db")) {
+        Some(_) => format!("D{}i{}", base[1..2].to_uppercase(), &name[3..]),
+        None => format!("{}{}", first.to_uppercase(), &name[1..]),
+    };
+    Some(match (base, scaled) {
+        ("j0" | "y0" | "i0" | "k0" | "j1" | "y1" | "i1" | "k1", true) => {
+            let order = if base.ends_with('1') { 1.0 } else { 0.0 };
+            one_complex(&named(), args, |z| bessel(family, order, z, true))
+        }
+        ("jn" | "yn" | "in" | "kn", true) => {
+            with_order(&named(), args, |m, z| bessel(family, m, z, true))
+        }
+        ("h1", _) => with_order(&named(), args, |m, z| bessel(Kind::H1, m, z, scaled)),
+        ("h2", _) => with_order(&named(), args, |m, z| bessel(Kind::H2, m, z, scaled)),
+        ("ai" | "bi" | "dai" | "dbi", true) => {
+            let (second, derivative) = (base.contains('b'), base.len() == 3);
+            one_complex(&named(), args, |z| airy(second, derivative, z, true))
+        }
+        ("ber" | "bei", false) => kelvin_part(name, args),
+        _ => return None,
+    })
+}
+
+fn one_complex(
+    name: &str,
+    args: &[Value],
+    operation: impl Fn(C) -> Result<C, ValueError>,
+) -> Result<Value, ValueError> {
+    let z = dimensionless_number(one_arg(name, args)?)?;
+    Ok(Value::Number(operation(z.into())?.number()?))
+}
+
+fn with_order(
+    name: &str,
+    args: &[Value],
+    operation: impl Fn(f64, C) -> Result<C, ValueError>,
+) -> Result<Value, ValueError> {
+    let (order, z) = two_args(name, args)?;
+    let (order, z) = (real_number(order)?, dimensionless_number(z)?);
+    Ok(Value::Number(operation(order, z.into())?.number()?))
+}
+
+fn kelvin_part(name: &str, args: &[Value]) -> Result<Value, ValueError> {
+    let (order, x) = two_args(name, args)?;
+    let (order, x) = (real_number(order)?, real_number(x)?);
+    if order < 0.0 || order.fract() != 0.0 || order > 100_000.0 {
+        return Err(ValueError::InvalidArgument(format!(
+            "the order of {name} must be a non-negative integer"
+        )));
+    }
+    let value = kelvin(order as u32, x)?;
+    real_f64(if name == "ber" { value.re } else { value.im })
 }
 
 /// Bessel function of the first kind and order zero.
@@ -65,25 +140,40 @@ pub(crate) fn j0_real(x: f64) -> Result<f64, ValueError> {
     j_int(0, x)
 }
 
+/// A function of real numbers above zero, and of all others by way of the
+/// complex functions.
 fn unary_bessel(
     name: &str,
     args: &[Value],
+    (kind, order): (Kind, f64),
     operation: fn(f64) -> Result<f64, ValueError>,
 ) -> Result<Value, ValueError> {
-    let value = one_arg(name, args)?;
-    let x = real_number(value)?;
-    operation(x).and_then(real_f64)
+    let z = dimensionless_number(one_arg(name, args)?)?;
+    if let Number::Real(x) = z
+        && let Ok(value) = operation(x)
+    {
+        return real_f64(value);
+    }
+    Ok(Value::Number(
+        bessel(kind, order, z.into(), false)?.number()?,
+    ))
 }
 
 fn order_bessel(
     name: &str,
     args: &[Value],
+    complex: fn(f64, C) -> Result<C, ValueError>,
     operation: fn(f64, f64) -> Result<f64, ValueError>,
 ) -> Result<Value, ValueError> {
     let (order_arg, z_arg) = two_args(name, args)?;
     let order = real_number(order_arg)?;
-    let z = real_number(z_arg)?;
-    operation(order, z).and_then(real_f64)
+    let z = dimensionless_number(z_arg)?;
+    if let Number::Real(x) = z
+        && let Ok(value) = operation(order, x)
+    {
+        return real_f64(value);
+    }
+    Ok(Value::Number(complex(order, z.into())?.number()?))
 }
 
 fn require_finite_f64(x: f64) -> Result<f64, ValueError> {
@@ -992,9 +1082,15 @@ enum AiryKind {
 }
 
 fn unary_airy(name: &str, args: &[Value], kind: AiryKind) -> Result<Value, ValueError> {
-    let value = one_arg(name, args)?;
-    let x = real_number(value)?;
-    airy_value(kind, x).and_then(real_f64)
+    let z = dimensionless_number(one_arg(name, args)?)?;
+    if let Number::Real(x) = z {
+        return airy_value(kind, x).and_then(real_f64);
+    }
+    let second = matches!(kind, AiryKind::Bi | AiryKind::DBi);
+    let derivative = matches!(kind, AiryKind::DAi | AiryKind::DBi);
+    Ok(Value::Number(
+        airy(second, derivative, z.into(), false)?.number()?,
+    ))
 }
 
 fn airy_series(x: f64) -> Result<(f64, f64, f64, f64), ValueError> {

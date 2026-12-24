@@ -115,6 +115,10 @@ pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> Sta
     let _ = region;
     let statement = statement.base();
     let mut symbols = StatementSymbols::default();
+    if !statement.symbolically_cleared_names().is_empty() {
+        // The values stay as they are.
+        return symbols;
+    }
     let cleared = statement.cleared_names();
     if !cleared.is_empty() {
         // What follows depends on it as on a definition.

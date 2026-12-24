@@ -52,6 +52,7 @@ mod roots;
 mod sampling;
 pub mod series;
 pub mod solve;
+mod special;
 pub mod transform;
 pub mod units_bridge;
 mod util;

@@ -192,7 +192,7 @@ fn calculus_program_and_symbolic_regions_evaluate_with_typeset_results() {
     let mut bad = Worksheet::new("bad symbolic");
     let bad_id = bad.add(
         mathcrab_document::Position::default(),
-        mathcrab_document::RegionKind::Math(math("exp(x) + x → solve(x)")),
+        mathcrab_document::RegionKind::Math(math("sin(x) - x → solve(x)")),
     );
     let bad_regions = mathcrab_app::domain::evaluate_worksheet(&bad);
     let RegionDisplayKind::Math {

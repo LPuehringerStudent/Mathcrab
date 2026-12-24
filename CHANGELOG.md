@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The Bessel, Airy, Hankel and Kelvin functions of complex numbers, any order,
+  and in their scaled versions (`J0.sc`, `Ai.sc` and so on), and the special
+  functions Mathcrab lacked: `Ei`, `li`, `Li`, `Si`, `Ci`, `Shi`, `Chi`,
+  `FresnelC`, `FresnelS`, `Zeta`, `Psi`, `dilog`, `polylog`, `LambertW`, the
+  elliptic integrals, `beta`, `fact2`, `fhyper`, `mhyper`, `hypergeom`,
+  `IsPrime`, `numer` and `denom` (#214).
+- Symbolic evaluation works with these functions: exact values
+  (`Γ(1/2)` is `√π`), derivatives, series, limits, `float`, integrals such as
+  `sin(x)/x`, `exp(-x^2)` and `1/ln(x)`, and equations such as `x·e^x = 5`, which
+  `solve` answers with `LambertW` (#214).
+- `clear.sym` removes the symbolic value of a variable and keeps the number
+  (#214).
 - Symbolic keywords `cauchy` (principal value of an integral), `decomp` (names
   the repeated parts of a long result) and `using` (names for the generated
   variables of `solve, fully`); `combine` and `rewrite` know every function
