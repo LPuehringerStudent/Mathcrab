@@ -420,6 +420,9 @@ impl<'a> SolveCtx<'a> {
             }
             return Ok(all_roots);
         }
+        if let Some(quotient) = self.without_common_exponential(&expr, variable)? {
+            return self.solve_zero(&quotient, variable, depth + 1);
+        }
         // Radical equations.
         if let Some(atom) = find_radical_atom(&expr, variable) {
             return self.solve_radical(&expr, &atom, variable, depth);
@@ -432,6 +435,9 @@ impl<'a> SolveCtx<'a> {
         }
         if let Some(roots) = self.solve_with_lambert(&expr, variable, depth)? {
             return Ok(roots);
+        }
+        if let Some(shifted) = self.single_cosine(&expr, variable)? {
+            return self.solve_zero(&shifted, variable, depth + 1);
         }
         let expr = self.unify_sine_cosine(&expr, variable)?;
         // Transcendental principal branches.
@@ -1671,6 +1677,94 @@ impl<'a> SolveCtx<'a> {
         let target = util::tidy(&target, budget, cancel)?;
         let equation = util::sub(product, target, budget, cancel)?;
         self.solve_zero(&equation, variable, depth + 1).map(Some)
+    }
+
+    /// `x` for `x*exp(-x)` when every term of a sum has the exponential, which
+    /// is never zero.
+    fn without_common_exponential(
+        &self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+    ) -> Result<Option<SymbolicExpr>, SymbolicError> {
+        let SymbolicExpr::Add(terms) = expr else {
+            return Ok(None);
+        };
+        let is_exponential = |factor: &SymbolicExpr| match factor {
+            SymbolicExpr::Call {
+                function: SymbolicFunction::Builtin(BuiltinFunction::Exp),
+                ..
+            } => factor.contains_symbol(variable),
+            SymbolicExpr::Pow { exponent, .. } => exponent.contains_symbol(variable),
+            _ => false,
+        };
+        let factors = |term: &SymbolicExpr| -> Vec<SymbolicExpr> {
+            util::flat_factors(term).into_iter().cloned().collect()
+        };
+        let Some(common) = factors(&terms[0]).into_iter().find(is_exponential) else {
+            return Ok(None);
+        };
+        let mut rest = Vec::with_capacity(terms.len());
+        for term in terms {
+            let mut factors = factors(term);
+            let Some(position) = factors.iter().position(|factor| *factor == common) else {
+                return Ok(None);
+            };
+            factors.remove(position);
+            rest.push(util::mul(factors, self.budget, self.cancel)?);
+        }
+        util::add(rest, self.budget, self.cancel).map(Some)
+    }
+
+    /// `a*sin(u) + b*cos(u) + c` as `cos(u - atan(a/b)) + c/r`, with
+    /// `r = b*sqrt(1 + (a/b)^2)`.
+    fn single_cosine(
+        &self,
+        expr: &SymbolicExpr,
+        variable: &Symbol,
+    ) -> Result<Option<SymbolicExpr>, SymbolicError> {
+        let (budget, cancel) = (self.budget, self.cancel);
+        let Some(SymbolicExpr::Call {
+            function: SymbolicFunction::Builtin(BuiltinFunction::Sin | BuiltinFunction::Cos),
+            args,
+        }) = find_transcendental_atom(expr, variable)
+        else {
+            return Ok(None);
+        };
+        let names = ["__mc_sine", "__mc_cosine"].map(Symbol::new);
+        let mut replaced = expr.clone();
+        for (kind, name) in [BuiltinFunction::Sin, BuiltinFunction::Cos]
+            .into_iter()
+            .zip(&names)
+        {
+            let call = util::builtin(kind, args.clone(), budget, cancel)?;
+            let name = SymbolicExpr::Symbol(name.clone());
+            replaced = util::replace_subexpr(&replaced, &call, &name, budget, cancel)?;
+        }
+        let Some((sine, rest)) = util::split_linear(&replaced, &names[0], budget, cancel)? else {
+            return Ok(None);
+        };
+        let Some((cosine, constant)) = util::split_linear(&rest, &names[1], budget, cancel)? else {
+            return Ok(None);
+        };
+        let is_number = |value: &SymbolicExpr| {
+            sampling::constant_real(value).is_some_and(|value| value.abs() > 1.0e-12)
+        };
+        if !is_number(&sine) || !is_number(&cosine) || !util::is_free_of(&constant, variable) {
+            return Ok(None);
+        }
+        let shifted = util::formula(
+            "cos($u - atan($a/$b)) + $c/($b*sqrt(1 + ($a/$b)^2))",
+            &[
+                ("u", &args[0]),
+                ("a", &sine),
+                ("b", &cosine),
+                ("c", &constant),
+            ],
+            budget,
+            cancel,
+        )?;
+        // `atan(1)` is `π/4`.
+        util::tidy_or_keep(shifted, budget, cancel).map(Some)
     }
 
     /// Eliminate whichever of `sin(u)` and `cos(u)` only occurs squared.

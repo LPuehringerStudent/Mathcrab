@@ -13,10 +13,10 @@ use mathcrab_core::{
     is_valid_identifier, prime_derivative_bases,
 };
 use mathcrab_symbolic::{
-    BuiltinFunction, CommandResult, DIVERGENT_INTEGRAL, Domain, Equation, ExactRational,
-    FourierFactors, LimitDirection, LimitResult, NoCancel, RewriteTarget, SolveModifier,
-    SolveResult, SolveSystemResult, Symbol, SymbolicContext, SymbolicError, SymbolicExpr,
-    format_dimension_unit, parse_command, parse_symbolic, render_canonical,
+    BuiltinFunction, CommandResult, DIVERGENT_INTEGRAL, Domain, Equation, ExactRational, Extremum,
+    ExtremumScope, FourierFactors, LimitDirection, LimitResult, NoCancel, RewriteTarget,
+    SolveModifier, SolveResult, SolveSystemResult, Symbol, SymbolicContext, SymbolicError,
+    SymbolicExpr, format_dimension_unit, parse_command, parse_symbolic, render_canonical,
 };
 
 use crate::settings::CalculationSettings;
@@ -510,6 +510,7 @@ fn evaluate_with(
         assume(&mut context, step)?;
     }
     let mut lowering = Lowering::new(&context, seeds);
+    lowering.fully = steps.iter().any(|step| step.has("fully"));
     lowering.principal_value = steps
         .iter()
         .any(|step| step.name == "cauchy" || step.has("cauchy"));
@@ -1361,6 +1362,8 @@ struct Lowering<'a> {
     evaluated_integral: bool,
     /// Integrals over a pole have their Cauchy principal value.
     principal_value: bool,
+    /// Periodic results are whole families (`fully`).
+    fully: bool,
     /// Defined names stand for themselves (`explicit`).
     keeps_names: bool,
     /// Values for the body of the function being expanded.
@@ -1382,6 +1385,7 @@ impl<'a> Lowering<'a> {
             evaluated_operator: false,
             evaluated_integral: false,
             principal_value: false,
+            fully: false,
             keeps_names: false,
             scopes: Vec::new(),
             decimal: false,
@@ -1391,7 +1395,10 @@ impl<'a> Lowering<'a> {
 
     fn value(&mut self, expr: &Expr) -> Result<SymbolicValue, String> {
         if let Expr::Call { name, args } = expr
-            && let Some(value) = self.variables_call(name, args)?
+            && let Some(value) = match self.variables_call(name, args)? {
+                Some(value) => Some(value),
+                None => self.analysis_call(name, args)?,
+            }
         {
             return Ok(value);
         }
@@ -1448,6 +1455,101 @@ impl<'a> Lowering<'a> {
         Ok(Some(SymbolicValue::from_values(vec![SymbolicExpr::Exact(
             answer,
         )])))
+    }
+
+    /// Value of `discontPoints(F, x)`, `localMinima(F, x, a, b)` and the other
+    /// functions that analyse a function of one variable.
+    fn analysis_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Option<SymbolicValue>, String> {
+        use Extremum::{Maximum, Minimum};
+        use ExtremumScope::{Global, Local};
+        let name = meaning(name);
+        let extrema: &[(Extremum, ExtremumScope)] = match name {
+            "discontPoints" | "isContinuous" => &[],
+            "localExtrema" => &[(Minimum, Local), (Maximum, Local)],
+            "localMinima" => &[(Minimum, Local)],
+            "localMaxima" => &[(Maximum, Local)],
+            "globalExtrema" => &[(Minimum, Global), (Maximum, Global)],
+            "globalMinima" => &[(Minimum, Global)],
+            "globalMaxima" => &[(Maximum, Global)],
+            _ => return Ok(None),
+        };
+        if self.seeds.functions.contains_key(name) {
+            return Ok(None);
+        }
+        let (function, unknown, ends) = match args {
+            [function, unknown] => (function, unknown, None),
+            [function, unknown, low, high] => (function, unknown, Some((low, high))),
+            _ => {
+                return Err(format!(
+                    "{name} needs an expression, its variable and maybe an interval: \
+                     {name}(F, x, a, b)"
+                ));
+            }
+        };
+        let symbol = variable(name, unknown)?;
+        // The name of a function stands for its value at the variable.
+        let called = match function {
+            Expr::Ident(function) if self.seeds.functions.contains_key(meaning(function)) => {
+                Some(Expr::Call {
+                    name: function.clone(),
+                    args: vec![unknown.clone()],
+                })
+            }
+            _ => None,
+        };
+        let function = called.as_ref().unwrap_or(function);
+        let function = self.expression_over(symbol.as_str(), function)?;
+        let ends = match ends {
+            Some((low, high)) => Some((self.expression(low)?, self.expression(high)?)),
+            None => None,
+        };
+        let interval = ends.as_ref().map(|(low, high)| (low, high));
+        self.evaluated_operator = true;
+        let none = || SymbolicExpr::symbol(UNDEFINED);
+        if extrema.is_empty() {
+            let points = self
+                .context
+                .discontinuities(&function, &symbol, interval, self.fully, &NoCancel)
+                .map_err(text)?;
+            if name == "isContinuous" {
+                let is_continuous = i128::from(points.is_empty());
+                let answer = ExactRational::integer(is_continuous).map_err(text)?;
+                return Ok(Some(SymbolicValue::from_values(vec![SymbolicExpr::Exact(
+                    answer,
+                )])));
+            }
+            let points = if points.is_empty() {
+                vec![none()]
+            } else {
+                points
+            };
+            return Ok(Some(SymbolicValue(Shape::List(
+                points.into_iter().map(Item::from).collect(),
+            ))));
+        }
+        let mut rows: Vec<Vec<Item>> = Vec::new();
+        for kind in extrema {
+            let found = self
+                .context
+                .extrema(&function, &symbol, interval, *kind, self.fully, &NoCancel)
+                .map_err(text)?;
+            for (point, value) in found {
+                let row = vec![Item::from(point), Item::from(value)];
+                // A constant is its own minimum and maximum.
+                if !rows.contains(&row) {
+                    rows.push(row);
+                }
+            }
+        }
+        Ok(Some(SymbolicValue(if rows.is_empty() {
+            Shape::List(vec![Item::from(none())])
+        } else {
+            Shape::Table(rows)
+        })))
     }
 
     /// Variables in the value of `expr`, or in the body of a function given by

@@ -323,9 +323,10 @@ impl Presenter<'_> {
                     self.mul(vec![exponent.clone(), arg.clone()])?,
                 );
             }
-            // 1/sqrt(q) = sqrt(q)/q keeps numeric denominators rational.
+            // sqrt(q)^3 = q*sqrt(q), and 1/sqrt(q) = sqrt(q)/q keeps numeric
+            // denominators rational.
             if *builtin == BuiltinFunction::Sqrt
-                && power.is_negative()
+                && !power.is_one()
                 && matches!(arg, SymbolicExpr::Exact(value) if value.is_positive())
                 && let Some(count) = power.as_integer()
                 && count % 2 != 0

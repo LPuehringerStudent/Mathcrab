@@ -31,6 +31,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod analysis;
 pub mod assume;
 pub mod calculus;
 pub mod canonical;
@@ -57,6 +58,7 @@ pub mod transform;
 pub mod units_bridge;
 mod util;
 
+pub use analysis::{AnalysisInterval, Extremum, ExtremumScope};
 pub use assume::{
     AssumptionPredicate, AssumptionSet, Condition, Domain, Parity, Relation, Sign,
     SymbolAssumptions, parse_assumption_predicate, parse_assumption_predicates,

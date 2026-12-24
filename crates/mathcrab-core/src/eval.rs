@@ -1410,6 +1410,11 @@ impl Environment {
         ctx: &EvalContext<'v>,
     ) -> Result<Operand<'v>, ValueError> {
         let Some(bound) = self.callable(name, ctx) else {
+            if is_symbolic_only(NameLabel::base(name)) {
+                return Err(ValueError::InvalidArgument(format!(
+                    "{name} works with → instead of ="
+                )));
+            }
             return self.eval_unbound_call(builtin_name(name)?, args, ctx);
         };
         let name = NameLabel::base(name);
@@ -3540,6 +3545,23 @@ fn is_fatal_program_error(error: &ValueError) -> bool {
         ValueError::ProgramStepLimitExceeded { .. }
             | ValueError::RecursionLimitExceeded { .. }
             | ValueError::Stopped
+    )
+}
+
+/// Functions that need an expression with an unknown variable.
+fn is_symbolic_only(name: &str) -> bool {
+    matches!(
+        name,
+        "discontPoints"
+            | "getVariables"
+            | "globalExtrema"
+            | "globalMaxima"
+            | "globalMinima"
+            | "hasVariables"
+            | "isContinuous"
+            | "localExtrema"
+            | "localMaxima"
+            | "localMinima"
     )
 }
 
