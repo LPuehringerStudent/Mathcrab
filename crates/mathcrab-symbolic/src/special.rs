@@ -281,6 +281,15 @@ fn find(name: &str, arity: usize) -> Option<&'static Special> {
         .find(|special| special.name == name && special.derivatives.len() == arity)
 }
 
+/// Whether the engine can calculate with the function `name`. A call of any
+/// other function stays as it is.
+pub fn is_known_function(name: &str) -> bool {
+    let name = table_name(name);
+    matches!(name, "numer" | "denom" | "conj")
+        || crate::expr::BuiltinFunction::from_name(name).is_some()
+        || FUNCTIONS.iter().any(|special| special.name == name)
+}
+
 /// `(name, arguments)` when `expr` calls a function that is not builtin.
 pub(crate) fn named_call(expr: &SymbolicExpr) -> Option<(&str, &[SymbolicExpr])> {
     match expr {

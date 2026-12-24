@@ -891,7 +891,7 @@ fn symbolic_evaluation_seeds_upstream_scalars_and_user_functions() {
     );
     let call = ws.add(
         Position { x: 72.0, y: 200.0 },
-        RegionKind::Math(parse("f(r) + 3 -> explicit, r")),
+        RegionKind::Math(parse("f(r) + 3 -> explicit, f")),
     );
     let harness = build_harness(app_with_worksheet(&dir, "seeds.mcrab", &ws));
     assert_eq!(
@@ -902,13 +902,13 @@ fn symbolic_evaluation_seeds_upstream_scalars_and_user_functions() {
     assert_eq!(math_outcome(&harness, function), None);
     assert_eq!(
         math_outcome(&harness, explicit_scalar),
-        Some(EvalOutcome::Value("7".into())),
+        Some(EvalOutcome::Value("2^2 + 3".into())),
         "upstream a := 2 should feed explicit, a"
     );
     assert_eq!(
         math_outcome(&harness, call),
-        Some(EvalOutcome::Value("r^2 + 4".into())),
-        "upstream f(t) := t^2 + 1 should expand f(r) before evaluation"
+        Some(EvalOutcome::Value("r^2 + 1 + 3".into())),
+        "upstream f(t) := t^2 + 1 should put its body in place of f(r)"
     );
     let _ = fs::remove_dir_all(dir);
 }

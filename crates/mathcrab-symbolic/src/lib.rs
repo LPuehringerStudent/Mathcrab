@@ -87,6 +87,7 @@ pub use render::{
 };
 pub use rewrite::{RewriteResult, RewriteRule, RuleContext};
 pub use solve::{SolveModifier, SolveSystemResult};
+pub use special::is_known_function;
 pub use transform::{FourierFactors, RewriteTarget, TransformKind};
 pub use units_bridge::{
     format_dimension_unit, parse_unit_literal, unit_dimension, unit_limit_observed,
