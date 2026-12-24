@@ -326,6 +326,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place (#196).
 
 ### Changed
+- `²`, `³` and the other superscript digits type a power in math, like `^2`. When
+  the digit is deleted, the empty exponent stays for another value.
 - Empty cells are `NaN` in `READEXCEL`, as in Mathcad, instead of 0 (#211).
 - `pspectrum` and `cspectrum` use the same scale, tapered window and sign of the
   phase as Mathcad.

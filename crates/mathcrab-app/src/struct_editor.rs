@@ -23,6 +23,7 @@ use mathcrab_render::{
     SymbolicBox, Text, TextShaper, TextStyle, Width, layout_fraction, layout_matrix,
     layout_radical, layout_subscript, layout_superscript,
 };
+use std::borrow::Cow;
 
 pub use mathcrab_render::PLACEHOLDER_GLYPH;
 
@@ -6722,6 +6723,10 @@ impl StructEditor {
             });
         }
 
+        if let Some(digit) = raised_digit(ch) {
+            return self.insert_raised(digit);
+        }
+
         match ch {
             ':' => self.handle_colon(),
             '=' => self.handle_equals(),
@@ -7085,6 +7090,35 @@ impl StructEditor {
             target_path.with(PathStep::FractionDen),
         );
         MathEditOutcome::Changed
+    }
+
+    /// Type `²` as `^2`. The cursor ends up behind the power, so the next key
+    /// goes on after it, and Backspace empties the exponent.
+    fn insert_raised(&mut self, digit: char) -> MathEditOutcome {
+        // `x¹²` is one exponent.
+        let behind = self.cursor.after_structure && !self.cursor.has_selection();
+        let extends = behind.then(|| self.cursor.path.with(PathStep::PowerExp));
+        let exponent = extends.and_then(|path| match self.node_at(&path)? {
+            MathEditNode::Token(text) if text.chars().all(|c| c.is_ascii_digit()) => {
+                Some(EditCursor::new(path, text.len()))
+            }
+            _ => None,
+        });
+        self.as_one_undo(|editor| {
+            match exponent {
+                Some(end) => editor.cursor = end,
+                _ => {
+                    if editor.wrap_power() == MathEditOutcome::NoOp {
+                        return MathEditOutcome::NoOp;
+                    }
+                }
+            }
+            let outcome = editor.insert_char(digit);
+            if let Some(power) = editor.cursor.path.parent() {
+                editor.cursor = EditCursor::after(power);
+            }
+            outcome
+        })
     }
 
     fn wrap_power(&mut self) -> MathEditOutcome {
@@ -9155,6 +9189,54 @@ fn primed(name: &str) -> String {
     primed.push(PRIME_OPERATOR);
     primed.extend(label.map(NameLabel::mark));
     primed
+}
+
+/// The digit a superscript character such as `²` stands for.
+pub(crate) fn raised_digit(ch: char) -> Option<char> {
+    Some(match ch {
+        '⁰' => '0',
+        '¹' => '1',
+        '²' => '2',
+        '³' => '3',
+        '⁴'..='⁹' => char::from(b'4' + (u32::from(ch) - u32::from('⁴')) as u8),
+        _ => return None,
+    })
+}
+
+/// Write superscript characters outside string literals as powers: `m·s⁻²`
+/// becomes `m·s^-2`.
+#[must_use]
+pub fn raised_digits_as_powers(source: &str) -> Cow<'_, str> {
+    if !source.contains(|ch| raised_digit(ch).is_some()) {
+        return Cow::Borrowed(source);
+    }
+    let mut out = String::with_capacity(source.len() + 4);
+    let mut in_string = false;
+    let mut raised = false;
+    let mut chars = source.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            in_string = !in_string;
+        }
+        let digit = if in_string { None } else { raised_digit(ch) };
+        let sign = digit.is_none()
+            && !in_string
+            && matches!(ch, '⁻' | '⁺')
+            && chars
+                .peek()
+                .is_some_and(|&next| raised_digit(next).is_some());
+        if (digit.is_some() || sign) && !raised {
+            out.push('^');
+        }
+        raised = digit.is_some() || sign;
+        match digit {
+            Some(digit) => out.push(digit),
+            None if sign && ch == '⁻' => out.push('-'),
+            None if sign => {}
+            None => out.push(ch),
+        }
+    }
+    Cow::Owned(out)
 }
 
 fn insert_char_at(s: &mut String, char_idx: usize, ch: char) {
@@ -12589,6 +12671,54 @@ mod tests {
             MathEditOutcome::Changed
         );
         assert_eq!(ed.to_canonical_source(), "x");
+    }
+
+    #[test]
+    fn a_superscript_character_types_a_power() {
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "x²+1");
+        assert_eq!(ed.to_canonical_source(), "x^2 + 1");
+        let mut twelve = StructEditor::new_empty();
+        type_chars(&mut twelve, "x¹²");
+        assert_eq!(twelve.to_canonical_source(), "x^12");
+        let mut selected = StructEditor::new_empty();
+        type_chars(&mut selected, "a+b");
+        selected.apply(MathEditAction::ExpandSelection);
+        selected.apply(MathEditAction::ExpandSelection);
+        type_chars(&mut selected, "³");
+        assert_eq!(selected.to_canonical_source(), "(a + b)^3");
+        let mut text = StructEditor::new_empty();
+        type_chars(&mut text, "\"m²");
+        assert_eq!(text.to_canonical_source(), "\"m²\"");
+    }
+
+    #[test]
+    fn deleting_a_superscript_character_leaves_the_exponent_box() {
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "x²");
+        ed.apply(MathEditAction::Backspace);
+        assert_eq!(ed.to_canonical_source(), format!("x^{PLACEHOLDER_GLYPH}"));
+        type_chars(&mut ed, "5");
+        assert_eq!(ed.to_canonical_source(), "x^5");
+        ed.apply(MathEditAction::Backspace);
+        ed.apply(MathEditAction::Backspace);
+        assert_eq!(ed.to_canonical_source(), "x");
+    }
+
+    #[test]
+    fn a_superscript_character_is_one_undo_step() {
+        let mut ed = StructEditor::new_empty();
+        type_chars(&mut ed, "x²");
+        ed.apply(MathEditAction::Undo);
+        assert_eq!(ed.to_canonical_source(), "x");
+    }
+
+    #[test]
+    fn superscript_characters_in_source_become_powers() {
+        assert_eq!(raised_digits_as_powers("9.81·m·s⁻²"), "9.81·m·s^-2");
+        assert_eq!(raised_digits_as_powers("x¹²+y⁴⁹"), "x^12+y^49");
+        assert_eq!(raised_digits_as_powers("\"m²\"+a³"), "\"m²\"+a^3");
+        assert_eq!(raised_digits_as_powers("a+b"), "a+b");
     }
 
     #[test]
