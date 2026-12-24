@@ -615,6 +615,14 @@ impl Number {
         }
     }
 
+    /// Natural logarithm that is a large negative number at zero.
+    pub fn ln_or_floor(self) -> Result<Self, ValueError> {
+        match self {
+            Self::Real(0.0) => Ok(Self::Real(-1.0e307)),
+            _ => self.ln(),
+        }
+    }
+
     /// Exponential `e^z`.
     pub fn exp(self) -> Result<Self, ValueError> {
         match self {

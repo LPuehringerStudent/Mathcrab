@@ -597,7 +597,22 @@ impl Environment {
             // Those callers execute the result; without them the expression
             // left of the arrow stands for it.
             Statement::SymbolicChain { base, .. } => self.exec(base),
-            Statement::Evaluate(expr) => self.eval(expr),
+            Statement::Evaluate(expr) => {
+                let cleared = stmt.cleared_names();
+                if cleared.is_empty() || self.vars.get("clear").is_some() {
+                    return self.eval(expr);
+                }
+                for name in cleared {
+                    let name = NameLabel::base(name);
+                    if matches!(name, "ORIGIN" | "TOL" | "CTOL") {
+                        return Err(ValueError::InvalidArgument(format!(
+                            "{name} is a setting and can't be cleared"
+                        )));
+                    }
+                    self.vars.remove(name);
+                }
+                Ok(Value::Undefined)
+            }
         }
     }
 
@@ -1877,7 +1892,39 @@ impl Environment {
         vectorized_select(shape, condition, &then_value, &else_value)
     }
 
+    /// Calls a built-in function. A matrix of one column is a vector, and
+    /// functions of numbers work on every element of vectors.
     fn dispatch_builtin(
+        &self,
+        original: &str,
+        name: &str,
+        args: &[Value],
+        ctx: &EvalContext<'_>,
+    ) -> Result<Value, ValueError> {
+        let is_column = |value: &Value| matches!(value, Value::Matrix(matrix) if matrix.cols == 1);
+        let is_list = |value: &Value| matches!(value, Value::Vector(_)) || is_column(value);
+        let is_matrix = |value: &Value| matches!(value, Value::Matrix(matrix) if matrix.cols != 1);
+        if args.iter().any(is_list)
+            && !args.iter().any(is_matrix)
+            && crate::stdlib::maps_over_vectors(name, args)
+        {
+            return map_over_value_args(args, |items| {
+                self.dispatch_array_builtin(original, name, &items, ctx)
+            });
+        }
+        match self.dispatch_array_builtin(original, name, args, ctx) {
+            Err(mismatch @ ValueError::TypeMismatch { .. }) if args.iter().any(is_column) => {
+                let columns = crate::stdlib::columns_as_vectors(args);
+                match self.dispatch_array_builtin(original, name, &columns, ctx) {
+                    Err(ValueError::TypeMismatch { .. }) => Err(mismatch),
+                    result => result,
+                }
+            }
+            result => result,
+        }
+    }
+
+    fn dispatch_array_builtin(
         &self,
         original: &str,
         name: &str,
@@ -1917,6 +1964,7 @@ impl Environment {
             "atanh" => unary_number(name, args, Number::atanh),
             "exp" => unary_number(name, args, Number::exp),
             "ln" => unary_number(name, args, Number::ln),
+            "ln0" => unary_number(name, args, Number::ln_or_floor),
             "log" => builtin_log(args),
             "log10" => unary_number(name, args, Number::log10),
             "log2" => unary_number(name, args, Number::log2),
@@ -1988,6 +2036,18 @@ impl Environment {
             "eigenvals" => builtin_eigenvals(args),
             "eigenvecs" => builtin_eigenvecs(args),
             "eigenvec" => builtin_eigenvec(args),
+            "genvals" => {
+                let (a, b) = crate::stdlib::util::two_args("genvals", args)?;
+                linalg::genvals(a, b)
+            }
+            "genvecs" if (2..=3).contains(&args.len()) => linalg::genvecs(args),
+            "genvecs" => Err(wrong_arity("genvecs", "2 or 3", args.len())),
+            "kronecker" => {
+                let (a, b) = crate::stdlib::util::two_args("kronecker", args)?;
+                linalg::kronecker(a, b)
+            }
+            "norm" => linalg::vector_norm(one_arg("norm", args)?),
+            "ε" => crate::stdlib::points::permutation_sign(args, self.origin),
             "sort" => builtin_sort(args),
             "csort" => builtin_csort(args, self.origin),
             "rsort" => builtin_rsort(args, self.origin),
@@ -2020,9 +2080,9 @@ impl Environment {
             "limitright" => self.eval_limit_builtin(name, args, LimitDirection::Right, ctx),
             "gradient" | "grad" => self.eval_gradient_builtin(name, args, ctx),
             "readcsv" | "writecsv" | "readprn" | "writeprn" | "appendprn" | "readtext"
-            | "writetext" | "readexcel" | "writeexcel" | "read_image" | "readimage" => {
-                self.eval_io_builtin(original, name, args)
-            }
+            | "writetext" | "readexcel" | "writeexcel" | "read_image" | "readimage"
+            | "readfile" | "writefile" | "readbin" | "writebin" | "getwavinfo" | "readwav"
+            | "writewav" => self.eval_io_builtin(original, name, args),
             "createmesh" | "create_mesh" | "createmesh3" | "mc_createmesh" => {
                 self.eval_create_mesh_builtin(args, ctx)
             }
@@ -2242,7 +2302,8 @@ impl Environment {
                 let matrix = image.to_matrix().map_err(io_error)?;
                 io_matrix_to_value(&matrix)
             }
-            _ => Err(ValueError::UnknownFunction(original.to_string())),
+            _ => crate::files::dispatch(policy, name, &crate::stdlib::columns_as_vectors(args))
+                .unwrap_or_else(|| Err(ValueError::UnknownFunction(original.to_string()))),
         }
     }
 
@@ -6008,7 +6069,7 @@ fn value_to_io_cell(value: &Value, name: &str) -> Result<IoCellValue, ValueError
     }
 }
 
-fn value_to_io_matrix(value: &Value, name: &str) -> Result<IoMatrix, ValueError> {
+pub(crate) fn value_to_io_matrix(value: &Value, name: &str) -> Result<IoMatrix, ValueError> {
     let rows: Vec<Vec<IoCellValue>> = match value {
         Value::Matrix(matrix) => {
             if matrix.rows == 0 || matrix.cols == 0 {
@@ -6042,7 +6103,7 @@ fn value_to_io_matrix(value: &Value, name: &str) -> Result<IoMatrix, ValueError>
         .map_err(|error| ValueError::InvalidArgument(format!("{name} failed: {error}")))
 }
 
-fn io_matrix_to_value(matrix: &IoMatrix) -> Result<Value, ValueError> {
+pub(crate) fn io_matrix_to_value(matrix: &IoMatrix) -> Result<Value, ValueError> {
     if matrix.rows() == 0 || matrix.cols() == 0 {
         return Value::vector(Vec::new());
     }

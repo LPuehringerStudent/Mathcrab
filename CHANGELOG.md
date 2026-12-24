@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Functions Mathcad has and Mathcrab lacked: `genvals`, `genvecs`, `kronecker`,
+  `norm`, `convolve`, `crosscorr`, `deconvolve`, `fvc`, `fvadj`, `cnper`,
+  `crate`, `logspace`, `logpts`, `vec`, `ε`, the conversions between
+  rectangular, polar, cylindrical and spherical coordinates, `ln0`, `time`,
+  `format`, `SIUnitsOf`, `getVariables`, `hasVariables` and `clear` (#213).
+- `READFILE` and `WRITEFILE` for delimited, fixed-width and Excel files,
+  `READBIN` and `WRITEBIN` for binary files, and `READWAV`, `WRITEWAV` and
+  `GETWAVINFO` for sound files (#213).
+- `DMS`, `FIF` and `hhmmss` read angles, lengths and times in mixed units, and
+  as the unit of a result they write one: `L = 5' 3-1/2"` (#213).
+- Functions of numbers such as `sin`, `ln` and `mod` work on each element of a
+  vector, and functions that need a vector accept a matrix of one column (#213).
 - Text styles belong to the worksheet. The Styles menu shows every style in its
   own look; the pencil changes one, together with all text that uses it, and
   "New style…" makes one from the text at the cursor. Words formatted by hand

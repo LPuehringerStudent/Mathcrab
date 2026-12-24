@@ -1078,6 +1078,9 @@ impl IncrementalEngine {
                 && let Some(name) = statement.defined_name()
             {
                 env.define(name, value.clone());
+            } else if !statement.cleared_names().is_empty() {
+                // It has no value, but an effect on what follows.
+                let _ = env.exec(statement);
             }
         }
         self.pending_dirty.clear();

@@ -115,6 +115,19 @@ pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> Sta
     let _ = region;
     let statement = statement.base();
     let mut symbols = StatementSymbols::default();
+    let cleared = statement.cleared_names();
+    if !cleared.is_empty() {
+        // What follows depends on it as on a definition.
+        symbols.defines = cleared
+            .into_iter()
+            .map(|name| SymbolDef {
+                name: name.to_string(),
+                kind: SymbolKind::Variable,
+                params: Vec::new(),
+            })
+            .collect();
+        return symbols;
+    }
     let body = match statement {
         Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
             symbols.defines.push(SymbolDef {

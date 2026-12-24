@@ -731,6 +731,12 @@ pub fn format_value_in_unit(
     unit_symbol: &str,
     opts: &FormatOptions,
 ) -> Result<String, ValueError> {
+    if let Some(split) = crate::stdlib::split_mixed_unit(value, unit_symbol) {
+        return split.map(|value| match value {
+            Value::String(text) => text,
+            value => format_value(&value, opts),
+        });
+    }
     let (scale, unit_dim) = lookup_unit_scale(unit_symbol)
         .ok_or_else(|| ValueError::Unit(UnitError::UnknownUnit(unit_symbol.to_string())))?;
     let mut fmt_opts = *opts;

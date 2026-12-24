@@ -1913,6 +1913,7 @@ version = "0.1.0-alpha"
 dependencies = [
  "bumpalo",
  "mathcrab-core",
+ "mathcrab-io",
  "mathcrab-parser",
  "mathcrab-plot",
  "mathcrab-symbolic",

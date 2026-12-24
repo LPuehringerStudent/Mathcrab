@@ -85,6 +85,23 @@ fn key_of(name: &str) -> u64 {
 const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
 
 impl Variables {
+    /// Take out the definitions of `base` with any label.
+    pub(super) fn remove(&mut self, base: &str) {
+        if !self
+            .entries
+            .iter()
+            .any(|(name, _)| NameLabel::base(name) == base)
+        {
+            return;
+        }
+        let entries = std::mem::take(self).entries;
+        for (name, value) in entries {
+            if NameLabel::base(&name) != base {
+                self.insert(name, value);
+            }
+        }
+    }
+
     /// Slot of a name: the one holding it, or the free one where it belongs.
     #[inline]
     fn find(&self, key: u64, name: &str) -> Option<(usize, Slot)> {

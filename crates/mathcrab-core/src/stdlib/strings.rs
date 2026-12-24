@@ -21,9 +21,18 @@ pub(crate) fn dispatch(
         "str2num" => builtin_str2num(args),
         "str2vec" => builtin_str2vec(args),
         "vec2str" => builtin_vec2str(args),
+        "format" => super::format::builtin_format(&super::columns_as_vectors(args)),
+        "time" => builtin_time(args),
         "error" => builtin_error(args),
         _ => return None,
     })
+}
+
+/// Seconds since the start of 1970. The argument has no effect on it.
+fn builtin_time(args: &[Value]) -> Result<Value, ValueError> {
+    one_arg("time", args)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    real_f64(now.map_or(0.0, |elapsed| elapsed.as_millis() as f64 / 1000.0))
 }
 
 fn builtin_strlen(args: &[Value]) -> Result<Value, ValueError> {
@@ -147,7 +156,7 @@ fn format_g15_real(x: f64) -> String {
     }
 }
 
-fn format_g15_number(number: Number) -> String {
+pub(super) fn format_g15_number(number: Number) -> String {
     match number {
         Number::Real(x) => format_g15_real(x),
         Number::Complex(c) => {

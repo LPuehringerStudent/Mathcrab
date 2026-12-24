@@ -1110,6 +1110,51 @@ pub fn norm_of(value: &Value, kind: MatrixNorm) -> Result<Value, ValueError> {
     build_scalar(C64::from_f64(result), extracted.dim, extracted.display)
 }
 
+/// Length of a vector.
+pub fn vector_norm(value: &Value) -> Result<Value, ValueError> {
+    let extracted = extract_vector(value)?;
+    let length = with_scalars!(&extracted.data, |m| {
+        let largest = m.iter().map(|&x| dense::Scalar::abs(x)).fold(0.0, f64::max);
+        if largest == 0.0 {
+            0.0
+        } else {
+            let parts = m.iter().map(|&x| dense::Scalar::abs(x) / largest);
+            largest * parts.map(|part| part * part).sum::<f64>().sqrt()
+        }
+    });
+    build_scalar(C64::from_f64(length), extracted.dim, extracted.display)
+}
+
+/// Kronecker product of two matrices.
+pub fn kronecker(a: &Value, b: &Value) -> Result<Value, ValueError> {
+    let a = extract_matrix(require_matrix(a)?)?;
+    let b = extract_matrix(require_matrix(b)?)?;
+    let too_large = || invalid_argument("matrix exceeds maximum element count");
+    let rows = a.rows.checked_mul(b.rows).ok_or_else(too_large)?;
+    let cols = a.cols.checked_mul(b.cols).ok_or_else(too_large)?;
+    if checked_element_count(rows, cols)? > MAX_MATRIX_LEN {
+        return Err(too_large());
+    }
+    let dim = dim_mul(a.dim, b.dim)?;
+    let data: Elements = with_scalar_pair!(&a.data, &b.data, |x, y| {
+        let mut data = Vec::with_capacity(rows * cols);
+        for row in 0..rows {
+            for col in 0..cols {
+                let left = x[(row / b.rows) * a.cols + col / b.cols];
+                let right = y[(row % b.rows) * b.cols + col % b.cols];
+                data.push(dense::Scalar::mul(left, right));
+            }
+        }
+        data.into()
+    });
+    let display = match (a.dim.is_dimensionless(), b.dim.is_dimensionless()) {
+        (true, _) => b.display,
+        (_, true) => a.display,
+        _ => None,
+    };
+    build_matrix(rows, cols, &data, dim, display)
+}
+
 /// Compute a condition number `||A|| * ||A^-1||` for a square matrix.
 pub fn condition_number(value: &Value, kind: MatrixNorm) -> Result<Value, ValueError> {
     let matrix = require_matrix(value)?;
@@ -1321,6 +1366,22 @@ pub fn eigenvals(value: &Value) -> Result<Value, ValueError> {
     build_vector(&eigs, extracted.dim, extracted.display)
 }
 
+/// Whether an optional `"L"` or `"R"` asks for left eigenvectors.
+fn is_left(value: Option<&Value>) -> Result<bool, ValueError> {
+    match value {
+        None => Ok(false),
+        Some(Value::String(kind)) => match kind.as_str() {
+            "L" | "l" => Ok(true),
+            "R" | "r" => Ok(false),
+            _ => Err(invalid_argument("invalid argument")),
+        },
+        Some(other) => Err(ValueError::TypeMismatch {
+            expected: "a string",
+            found: other.kind(),
+        }),
+    }
+}
+
 /// Normalized eigenvectors of a square matrix as columns.
 ///
 /// The optional second argument selects `"R"` (default) for right
@@ -1330,20 +1391,7 @@ pub fn eigenvecs(args: &[Value]) -> Result<Value, ValueError> {
     let extracted = extract_matrix(matrix)?;
     require_square(extracted.rows, extracted.cols)?;
     let n = extracted.rows;
-    let left = match args.get(1) {
-        None => false,
-        Some(Value::String(kind)) => match kind.as_str() {
-            "L" | "l" => true,
-            "R" | "r" => false,
-            _ => return Err(invalid_argument("invalid argument")),
-        },
-        Some(other) => {
-            return Err(ValueError::TypeMismatch {
-                expected: "a string",
-                found: other.kind(),
-            });
-        }
-    };
+    let left = is_left(args.get(1))?;
     let data = if is_hermitian(n, &extracted.data) {
         with_scalars!(&extracted.data, |m| {
             let (_, rows) = dense::hermitian_eigen(n, m)?;
@@ -1362,6 +1410,131 @@ pub fn eigenvecs(args: &[Value]) -> Result<Value, ValueError> {
         }
         dense::transposed(n, n, &rows).into()
     };
+    build_matrix(n, n, &data, Dimension::DIMENSIONLESS, None)
+}
+
+/// Two square matrices of the same size.
+fn matrix_pair(a: &Value, b: &Value) -> Result<(ExtractedMatrix, ExtractedMatrix), ValueError> {
+    let a = extract_matrix(require_matrix(a)?)?;
+    let b = extract_matrix(require_matrix(b)?)?;
+    require_square(a.rows, a.cols)?;
+    if (a.rows, a.cols) != (b.rows, b.cols) {
+        return Err(invalid_argument("array size mismatch"));
+    }
+    Ok((a, b))
+}
+
+/// `a - factor * b`.
+fn shifted_by(a: &Elements, factor: C64, b: &Elements) -> Elements {
+    if let (Elements::Real(a), Elements::Real(b)) = (a, b)
+        && factor.im == 0.0
+    {
+        let values = a.iter().zip(b).map(|(a, b)| a - factor.re * b);
+        return values.collect::<Vec<_>>().into();
+    }
+    let (a, b) = (a.clone().into_complex(), b.clone().into_complex());
+    let values = a.iter().zip(&b).map(|(a, b)| a.sub(factor.mul(*b)));
+    values.collect::<Vec<_>>().into()
+}
+
+fn is_singular(n: usize, a: &Elements) -> Result<bool, ValueError> {
+    let values = singular_values_core(n, a)?;
+    Ok(values[n - 1] <= values[0] * n as f64 * f64::EPSILON)
+}
+
+/// The values `x` with `det(a - x b) = 0`, the largest first. `None` is an
+/// infinite one, which exists when `b` is singular.
+fn generalized_eigenvalues(
+    n: usize,
+    a: &Elements,
+    b: &Elements,
+) -> Result<Vec<Option<C64>>, ValueError> {
+    if !is_singular(n, b)? {
+        let quotient = solve_square_core(n, b, n, a)?;
+        let values = sorted_general_eigenvalues(n, &quotient)?;
+        return Ok(values.into_iter().map(Some).collect());
+    }
+    // `1 / (x - shift)` is an eigenvalue of `(a - shift b)^-1 b`, and it is
+    // zero for the infinite ones.
+    let size = |m: &Elements| with_scalars!(m, |m| dense::max_abs(m));
+    let ratio = if size(b) > 0.0 && size(a) > 0.0 {
+        size(a) / size(b)
+    } else {
+        1.0
+    };
+    for shift in [0.0, 0.731, -1.37, 2.93, -5.11] {
+        let shift = C64::from_f64(shift * ratio);
+        let shifted = shifted_by(a, shift, b);
+        if is_singular(n, &shifted)? {
+            continue;
+        }
+        let inverted = solve_square_core(n, &shifted, n, b)?;
+        let largest = size(&inverted);
+        let mut finite = Vec::with_capacity(n);
+        for value in general_eigenvalues_core(n, &inverted)? {
+            // A repeated zero is only found to the root of the precision.
+            if value.abs() > largest * 1e-7 {
+                finite.push(shift.add(C64::ONE.div(value)));
+            }
+        }
+        sort_eigenvalues_descending(&mut finite);
+        let scale = finite.iter().map(|value| value.abs()).fold(1.0, f64::max);
+        for value in &mut finite {
+            if value.im.abs() <= 1e-12 * scale {
+                value.im = 0.0;
+            }
+        }
+        let infinite = n - finite.len();
+        let values = std::iter::repeat_n(None, infinite);
+        return Ok(values.chain(finite.into_iter().map(Some)).collect());
+    }
+    Err(invalid_argument("matrix is singular"))
+}
+
+/// Generalized eigenvalues of a pair of square matrices, the largest first.
+/// An infinite one is the largest number there is.
+pub fn genvals(a: &Value, b: &Value) -> Result<Value, ValueError> {
+    let (a, b) = matrix_pair(a, b)?;
+    let values = generalized_eigenvalues(a.rows, &a.data, &b.data)?;
+    let values = values
+        .into_iter()
+        .map(|value| value.unwrap_or(C64::from_f64(f64::MAX)))
+        .collect::<Vec<_>>();
+    let display = a.display.filter(|_| b.dim.is_dimensionless());
+    build_vector(&values.into(), dim_div(a.dim, b.dim)?, display)
+}
+
+/// Generalized eigenvectors as columns, in the order of [`genvals`]. The
+/// largest element of each is 1.
+pub fn genvecs(args: &[Value]) -> Result<Value, ValueError> {
+    let (a, b) = matrix_pair(&args[0], &args[1])?;
+    let n = a.rows;
+    let left = is_left(args.get(2))?;
+    let mut rows = Vec::with_capacity(n * n);
+    for value in generalized_eigenvalues(n, &a.data, &b.data)? {
+        let mut pencil = match value {
+            Some(value) => shifted_by(&a.data, value, &b.data),
+            None => b.data.clone(),
+        };
+        if left {
+            pencil = with_scalars!(&pencil, |m| dense::adjoint(n, n, m).into());
+        }
+        let mut vector = with_scalars!(&pencil, |m| {
+            dense::least_direction(n, m).map(Elements::from)
+        })?
+        .into_complex();
+        let size = |c: &C64| c.re.abs() + c.im.abs();
+        let largest = vector
+            .iter()
+            .copied()
+            .reduce(|best, c| if size(&c) > size(&best) { c } else { best })
+            .filter(|c| size(c) > 0.0);
+        if let Some(largest) = largest {
+            vector.iter_mut().for_each(|c| *c = c.div(largest));
+        }
+        rows.extend(vector);
+    }
+    let data = dense::transposed(n, n, &rows).into();
     build_matrix(n, n, &data, Dimension::DIMENSIONLESS, None)
 }
 
