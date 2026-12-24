@@ -18,7 +18,7 @@ use mathcrab_core::Statement;
 use mathcrab_document::{
     InlineNode, ListKind, MAX_FONT_SIZE_PT, MAX_INDENT_LEVEL, NamedTextStyle, Paragraph,
     ParagraphStyle, RichTextDocument, TextAlignment, TextDefaults, TextRun, TextRunStyle,
-    TextScript,
+    TextScript, TextStyle, TextStyles,
 };
 use mathcrab_render::{LayoutBox, LayoutStyle, layout_statement};
 
@@ -83,48 +83,6 @@ const SUPPORTED_HYPERLINK_SCHEMES: &[&str] = &[
     "tel", "telnet", "tftp", "urn",
 ];
 
-/// Named style character preset (font size and bold weight).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NamedStylePreset {
-    /// Base font size in points.
-    pub font_size: f32,
-    /// Bold weight toggle.
-    pub bold: bool,
-    /// Paragraph alignment associated with the preset.
-    pub alignment: TextAlignment,
-}
-
-/// Resolve the default character/paragraph preset for a Mathcad named style.
-pub fn named_style_preset(style: NamedTextStyle) -> NamedStylePreset {
-    match style {
-        NamedTextStyle::Normal => NamedStylePreset {
-            font_size: DEFAULT_RICH_TEXT_FONT_SIZE,
-            bold: false,
-            alignment: TextAlignment::Left,
-        },
-        NamedTextStyle::Title => NamedStylePreset {
-            font_size: 26.0,
-            bold: true,
-            alignment: TextAlignment::Center,
-        },
-        NamedTextStyle::Heading1 => NamedStylePreset {
-            font_size: 20.0,
-            bold: true,
-            alignment: TextAlignment::Left,
-        },
-        NamedTextStyle::Heading2 => NamedStylePreset {
-            font_size: 16.0,
-            bold: true,
-            alignment: TextAlignment::Left,
-        },
-        NamedTextStyle::Heading3 => NamedStylePreset {
-            font_size: 14.0,
-            bold: true,
-            alignment: TextAlignment::Left,
-        },
-    }
-}
-
 /// Character formatting command grouped for toolbar/ribbon dispatch.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TextFormatAction {
@@ -158,8 +116,9 @@ pub enum TextFormatAction {
     IncreaseIndent,
     /// Decrease paragraph indentation.
     DecreaseIndent,
-    /// Apply a named paragraph style preset.
-    SetNamedStyle(NamedTextStyle),
+    /// Give paragraphs a named style, which the styles of the worksheet
+    /// describe.
+    SetNamedStyle(NamedTextStyle, TextStyles),
     /// Clear character and paragraph formatting.
     ClearFormatting,
 }
@@ -183,7 +142,7 @@ impl TextFormatAction {
             Self::ToggleList(_) => "toggle list",
             Self::IncreaseIndent => "increase indent",
             Self::DecreaseIndent => "decrease indent",
-            Self::SetNamedStyle(_) => "apply text style",
+            Self::SetNamedStyle(..) => "apply text style",
             Self::ClearFormatting => "clear formatting",
         }
     }
@@ -2550,38 +2509,26 @@ impl RichTextEditor {
         self.update_paragraphs(|style| style.indent_level = style.indent_level.saturating_sub(1))
     }
 
-    /// Apply a Mathcad named paragraph style preset.
-    pub fn set_named_style(&mut self, named: NamedTextStyle) -> bool {
+    /// Give the marked paragraphs, or the one with the caret, the style
+    /// `named` of `styles`.
+    pub fn set_named_style(&mut self, named: NamedTextStyle, styles: &TextStyles) -> bool {
         let before = self.document.clone();
         let (start, end) = self.selection_paragraph_range();
-        let preset = named_style_preset(named);
-        for paragraph_index in start..=end {
-            let Some(paragraph) = self.document.paragraphs.get_mut(paragraph_index) else {
-                continue;
-            };
-            paragraph.style.style_name = named;
-            paragraph.style.alignment = preset.alignment;
-            for inline in &mut paragraph.inlines {
-                match inline {
-                    InlineNode::Run { style, .. } => {
-                        style.font_size = Some(preset.font_size);
-                        style.bold = preset.bold;
-                    }
-                    InlineNode::Hyperlink { runs, .. } => {
-                        for run in runs {
-                            run.style.font_size = Some(preset.font_size);
-                            run.style.bold = preset.bold;
-                        }
-                    }
-                    InlineNode::EmbeddedMath { .. } => {}
-                }
-            }
+        let new = styles.get(named);
+        for paragraph in (self.document.paragraphs.iter_mut())
+            .take(end + 1)
+            .skip(start)
+        {
+            let old = styles.get(paragraph.style.style_name);
+            new.apply(paragraph, &old);
+            merge_adjacent_runs(paragraph);
         }
-        self.typing_style.font_size = Some(preset.font_size);
-        self.typing_style.bold = preset.bold;
-        let changed = self.commit_document(before, false);
-        let _ = changed;
-        changed
+        let script = self.typing_style.script;
+        self.typing_style = TextRunStyle {
+            script,
+            ..new.format
+        };
+        self.commit_document(before, false)
     }
 
     /// Set the color behind the whole text block.
@@ -2640,7 +2587,7 @@ impl RichTextEditor {
             TextFormatAction::ToggleList(kind) => self.toggle_list(*kind),
             TextFormatAction::IncreaseIndent => self.increase_indent(),
             TextFormatAction::DecreaseIndent => self.decrease_indent(),
-            TextFormatAction::SetNamedStyle(style) => self.set_named_style(*style),
+            TextFormatAction::SetNamedStyle(style, styles) => self.set_named_style(*style, styles),
             TextFormatAction::ClearFormatting => self.clear_formatting(),
         }
     }
@@ -3746,18 +3693,11 @@ pub fn layout_rich_text(
 
         // Runs without their own size inherit the paragraph's named style, as
         // the HTML and RTF exports do.
-        let named = paragraph.style.style_name;
-        let preset = named_style_preset(named);
-        let base_font_size = if named == NamedTextStyle::Normal {
-            base_font_size
-        } else {
-            preset.font_size
-        };
+        let look = TextStyle::built_in(paragraph.style.style_name);
+        let base_font_size = look.format.font_size.unwrap_or(base_font_size);
         let resolve = |style: &TextRunStyle| {
             let mut style = style.clone();
-            if style.font_size.is_none() {
-                style.bold |= preset.bold;
-            }
+            look.complete(&mut style);
             style
         };
 
@@ -4561,7 +4501,7 @@ mod tests {
         editor.toggle_list(ListKind::Bullet);
         editor.increase_indent();
         editor.set_alignment(TextAlignment::Center);
-        editor.set_named_style(NamedTextStyle::Heading1);
+        editor.set_named_style(NamedTextStyle::Heading1, &TextStyles::default());
         let style = editor.document().paragraphs[0].style;
         assert_eq!(style.list_kind, ListKind::Bullet);
         assert_eq!(style.indent_level, 1);
@@ -4802,7 +4742,7 @@ mod tests {
     #[test]
     fn named_style_updates_empty_paragraph_typing_style() {
         let mut editor = RichTextEditor::default();
-        assert!(editor.set_named_style(NamedTextStyle::Title));
+        assert!(editor.set_named_style(NamedTextStyle::Title, &TextStyles::default()));
         let current = editor.current_format();
         assert_eq!(current.style_name, NamedTextStyle::Title);
         assert_eq!(current.font_size, Some(26.0));

@@ -1323,9 +1323,11 @@ fn render_rich_text_html(
 ) {
     let mut numbered_counter = 0usize;
     for paragraph in &document.paragraphs {
+        let look = crate::TextStyle::built_in(paragraph.style.style_name);
         let class = match paragraph.style.style_name {
-            crate::NamedTextStyle::Normal => "rt-paragraph",
+            crate::NamedTextStyle::Normal | crate::NamedTextStyle::Custom(_) => "rt-paragraph",
             crate::NamedTextStyle::Title => "rt-paragraph rt-title",
+            crate::NamedTextStyle::Subtitle => "rt-paragraph rt-subtitle",
             crate::NamedTextStyle::Heading1 => "rt-paragraph rt-heading1",
             crate::NamedTextStyle::Heading2 => "rt-paragraph rt-heading2",
             crate::NamedTextStyle::Heading3 => "rt-paragraph rt-heading3",
@@ -1357,12 +1359,12 @@ fn render_rich_text_html(
         for inline in &paragraph.inlines {
             match inline {
                 InlineNode::Run { text, style } => {
-                    out.push_str(&html_run(text, style));
+                    out.push_str(&html_run(text, &completed(style, &look)));
                 }
                 InlineNode::Hyperlink { url, runs } => {
                     let _ = write!(out, "<a href=\"{}\">", escape_attr(url));
                     for run in runs {
-                        out.push_str(&html_run(&run.text, &run.style));
+                        out.push_str(&html_run(&run.text, &completed(&run.style, &look)));
                     }
                     out.push_str("</a>");
                 }
@@ -1376,6 +1378,13 @@ fn render_rich_text_html(
         }
         out.push_str("</p>\n");
     }
+}
+
+/// `style` with what it leaves to the style of its paragraph.
+fn completed(style: &TextRunStyle, look: &crate::TextStyle) -> TextRunStyle {
+    let mut style = style.clone();
+    look.complete(&mut style);
+    style
 }
 
 fn html_run(text: &str, style: &TextRunStyle) -> String {
@@ -2716,13 +2725,8 @@ fn render_paragraph_rtf(
         TextAlignment::Right => "\\qr",
         TextAlignment::Justify => "\\qj",
     };
-    let size = match paragraph.style.style_name {
-        crate::NamedTextStyle::Title => 36,
-        crate::NamedTextStyle::Heading1 => 28,
-        crate::NamedTextStyle::Heading2 => 24,
-        crate::NamedTextStyle::Heading3 => 22,
-        crate::NamedTextStyle::Normal => 22,
-    };
+    let look = crate::TextStyle::built_in(paragraph.style.style_name);
+    let size = look.format.font_size.map_or(22.0, |size| size * 2.0);
     let indent = u32::from(paragraph.style.indent_level) * 360;
     let _ = write!(
         out,
@@ -2739,14 +2743,14 @@ fn render_paragraph_rtf(
     for inline in &paragraph.inlines {
         match inline {
             InlineNode::Run { text, style } => {
-                out.push_str(&rtf_run(text, style, colors));
+                out.push_str(&rtf_run(text, &completed(style, &look), colors));
             }
             InlineNode::Hyperlink { url, runs } => {
                 out.push_str("{\\field{\\*\\fldinst HYPERLINK \"");
                 out.push_str(&rtf_escape(url));
                 out.push_str("\"}{\\fldrslt ");
                 for run in runs {
-                    out.push_str(&rtf_run(&run.text, &run.style, colors));
+                    out.push_str(&rtf_run(&run.text, &completed(&run.style, &look), colors));
                 }
                 out.push_str("}}");
             }
@@ -3239,10 +3243,6 @@ body { margin: 0; padding: 24px; background: #e9edf2; color: #111; font-family: 
 .math-region { font-size: 12pt; }
 .plain-text { margin: 0; font-family: Helvetica, Arial, sans-serif; font-size: 12pt; white-space: pre-wrap; }
 .rich-text p { margin: 0 0 0.35em; white-space: pre-wrap; }
-.rt-title { font-size: 22pt; font-weight: 600; }
-.rt-heading1 { font-size: 17pt; font-weight: 600; }
-.rt-heading2 { font-size: 15pt; font-weight: 600; }
-.rt-heading3 { font-size: 13pt; font-weight: 600; }
 .result { color: #1a5fb4; }
 .result.error { color: #b00020; }
 .inline-result { color: #1a5fb4; font-size: 0.85em; }

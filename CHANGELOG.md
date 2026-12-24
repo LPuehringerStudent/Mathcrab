@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Text styles belong to the worksheet. The Styles menu shows every style in its
+  own look; the pencil changes one, together with all text that uses it, and
+  "New style…" makes one from the text at the cursor. Words formatted by hand
+  keep their look. Styles are read from Mathcad files, and there is a Subtitle
+  (#202).
 - The Page tab has a page color for the paper on screen, in PDF and in HTML, and
   a switch for the darker lines of the grid. Both are saved in the worksheet and
   read from Mathcad files (#207).

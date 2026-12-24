@@ -26,6 +26,7 @@ use super::menus::{
     menu_heading, picture_menu, tile_menu,
 };
 use super::text_format::TextTarget;
+use super::text_styles::{StyleRequest, style_menu};
 use super::*;
 use crate::calculation::CalculationOption;
 use crate::math_palette::{CALCULUS_TILES, MATRIX_TILES, MathTileSection, OPERATOR_TILES};
@@ -73,6 +74,7 @@ pub(super) struct RibbonView {
     pub(super) text: Option<CurrentTextFormat>,
     /// What the Text tab changes.
     pub(super) text_target: TextTarget,
+    pub(super) text_styles: mathcrab_document::TextStyles,
     pub(super) math: Option<CurrentTextFormat>,
     /// What the style tools of the Math tab change.
     pub(super) math_target: MathTarget,
@@ -88,6 +90,7 @@ pub(super) struct RibbonOutput {
     pub(super) open_hyperlink: bool,
     pub(super) insert_inline_math: bool,
     pub(super) header_footer: Vec<HeaderFooterAction>,
+    pub(super) text_style: Option<StyleRequest>,
 }
 
 impl RibbonOutput {
@@ -159,7 +162,7 @@ impl RibbonOutput {
     }
 }
 
-fn hinted(ui: &mut egui::Ui, tool: Tool<'_>, hint: &str) -> bool {
+pub(super) fn hinted(ui: &mut egui::Ui, tool: Tool<'_>, hint: &str) -> bool {
     ui.add(tool)
         .on_hover_text(hint)
         .on_disabled_hover_text(hint)
@@ -230,7 +233,7 @@ pub(super) fn show_ribbon(ui: &mut egui::Ui, view: &RibbonView, out: &mut Ribbon
 }
 
 /// Give drag values and combo boxes the look of input fields.
-fn style_fields(ui: &mut egui::Ui, palette: &Palette) {
+pub(super) fn style_fields(ui: &mut egui::Ui, palette: &Palette) {
     let style = ui.style_mut();
     for text_style in [egui::TextStyle::Button, egui::TextStyle::Body] {
         style
@@ -1735,29 +1738,8 @@ fn text_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
         text_target_note(ui, view.text_target)
     });
     group(ui, "Style", |ui| {
-        const STYLES: [(NamedTextStyle, &str); 5] = [
-            (NamedTextStyle::Normal, "Normal"),
-            (NamedTextStyle::Title, "Title"),
-            (NamedTextStyle::Heading1, "Heading 1"),
-            (NamedTextStyle::Heading2, "Heading 2"),
-            (NamedTextStyle::Heading3, "Heading 3"),
-        ];
-        let style = fmt.map_or(NamedTextStyle::Normal, |f| f.style_name);
-        let current = current_label(&STYLES, &style);
-        let tool = Tool::new(Icon::Paragraph, format!("Styles: {current}"))
-            .caption(current)
-            .large()
-            .enabled(paragraphs);
-        tool_menu(ui, tool, "Look of the whole paragraph", |ui| {
-            ui.set_min_width(180.0);
-            for (choice, label) in STYLES {
-                if ui.add(MenuRow::choice(label, choice == style)).clicked() {
-                    out.text_actions
-                        .push(TextFormatAction::SetNamedStyle(choice));
-                    ui.close();
-                }
-            }
-        });
+        let current = fmt.filter(|_| paragraphs).map(|f| f.style_name);
+        style_menu(ui, &view.text_styles, current, view.text_target, out);
         let tool = Tool::new(Icon::Clear, "Clear formatting")
             .caption("Clear\nformat")
             .large()
@@ -2023,7 +2005,11 @@ pub(super) fn character_tools(
 }
 
 /// Bold, italic and underline.
-fn emphasis_tools(ui: &mut egui::Ui, fmt: Option<&CurrentTextFormat>, out: &mut RibbonOutput) {
+pub(super) fn emphasis_tools(
+    ui: &mut egui::Ui,
+    fmt: Option<&CurrentTextFormat>,
+    out: &mut RibbonOutput,
+) {
     let on = |test: fn(&CurrentTextFormat) -> bool| fmt.is_some_and(test);
     for (icon, name, hint, selected, action) in [
         (
@@ -2071,34 +2057,44 @@ pub(super) fn alignment_tools(
     out: &mut RibbonOutput,
 ) {
     ui.add_space(4.0);
-    segmented(ui, |ui| {
-        for (value, icon, name, hint) in [
-            (TextAlignment::Left, Icon::TextLeft, "Left", "Align left"),
-            (TextAlignment::Center, Icon::TextCenter, "Center", "Center"),
-            (
-                TextAlignment::Right,
-                Icon::TextRight,
-                "Right",
-                "Align right",
-            ),
-            (
-                TextAlignment::Justify,
-                Icon::TextJustify,
-                "Justify",
-                "Align both edges",
-            ),
-        ] {
-            if value == TextAlignment::Justify && !justify {
-                continue;
-            }
-            let tool = Tool::new(icon, name)
-                .icon_only()
-                .selected(fmt.is_some_and(|f| f.alignment == value))
-                .enabled(enabled);
-            out.text_tool(ui, tool, hint, TextFormatAction::SetAlignment(value));
-        }
-    });
+    segmented(ui, |ui| alignment_choices(ui, fmt, enabled, justify, out));
 }
+
+/// The buttons of [`alignment_tools`].
+pub(super) fn alignment_choices(
+    ui: &mut egui::Ui,
+    fmt: Option<&CurrentTextFormat>,
+    enabled: bool,
+    justify: bool,
+    out: &mut RibbonOutput,
+) {
+    for (value, icon, name, hint) in [
+        (TextAlignment::Left, Icon::TextLeft, "Left", "Align left"),
+        (TextAlignment::Center, Icon::TextCenter, "Center", "Center"),
+        (
+            TextAlignment::Right,
+            Icon::TextRight,
+            "Right",
+            "Align right",
+        ),
+        (
+            TextAlignment::Justify,
+            Icon::TextJustify,
+            "Justify",
+            "Align both edges",
+        ),
+    ] {
+        if value == TextAlignment::Justify && !justify {
+            continue;
+        }
+        let tool = Tool::new(icon, name)
+            .icon_only()
+            .selected(fmt.is_some_and(|f| f.alignment == value))
+            .enabled(enabled);
+        out.text_tool(ui, tool, hint, TextFormatAction::SetAlignment(value));
+    }
+}
+
 /// Searchable list of the fonts installed on this machine. Returns the family
 /// the user picked.
 fn font_family_picker(
