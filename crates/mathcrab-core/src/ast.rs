@@ -397,11 +397,18 @@ pub fn is_valid_identifier(name: &str) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    if !(first.is_alphabetic() || matches!(first, '_' | '°' | '℃' | '℉')) {
+    if !(first.is_alphabetic() || matches!(first, '_' | '°' | '℃' | '℉' | '¤')) {
         return false;
     }
-    chars.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '°' | '℃' | '℉' | '\'' | '′'))
-        || name.contains('.') && crate::stdlib::function_doc(name).is_some()
+    let mut previous = first;
+    chars.all(|ch| {
+        let valid = ch.is_alphanumeric()
+            || matches!(ch, '_' | '°' | '℃' | '℉' | '¤' | '\'' | '′')
+            // Infinity is a name character only as a subscript (`R_∞`).
+            || (ch == '∞' && previous == '_');
+        previous = ch;
+        valid
+    }) || name.contains('.') && crate::stdlib::function_doc(name).is_some()
 }
 
 /// The two parts of a name that is drawn with a literal subscript: `F_max` and

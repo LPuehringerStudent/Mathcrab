@@ -11,7 +11,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mathcrab_core::{
-    Expr, NameLabel, Statement, function_doc, lookup_unit_info, prime_derivative_bases,
+    Expr, NameLabel, Statement, function_doc, lookup_constant, lookup_unit_info,
+    prime_derivative_bases,
 };
 
 /// Stable identifier for a worksheet region.
@@ -383,7 +384,8 @@ pub fn is_builtin_constant_or_unit(name: &str) -> bool {
             | "ℝ"
             | "ℚ"
             | "ℂ"
-    ) || lookup_unit_info(name).is_some()
+    ) || lookup_constant(name).is_some()
+        || lookup_unit_info(name).is_some()
 }
 
 /// True for builtin callable names when not shadowed by a user binding.

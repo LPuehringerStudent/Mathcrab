@@ -37,6 +37,8 @@ From low to high precedence:
    An identifier directly followed by `(` is a call (not implicit
    multiplication); explicit `*` is required for multiplication by a
    parenthesized expression after a name.
+   `in` after an operand is the inch (`1 in`, `12 in + 1 ft`). It is a keyword
+   only directly after the variable of `for i in …` and `sum(…, i in …)`.
 4. `-2 ^ 2` parses as `-(2 ^ 2)`; `2 ^ -2` is valid (`2 ^ (-2)`);
    `2 ^ 3 ^ 2` parses right-associatively.
 
@@ -49,7 +51,10 @@ From low to high precedence:
   (`1e999`, incomplete exponent) are parse errors. Signs are unary operators,
   not part of number literals.
 - Identifiers: start with alphabetic char, `_`, `°`, `℃`, or `℉`; continue
-  with alphanumeric, `_`, `°`, `℃`, or `℉`; Unicode alphabetic accepted.
+  with alphanumeric, `_`, `°`, `℃`, or `℉`; Unicode alphabetic accepted. `¤` is
+  a name character, and `∞` is one directly after `_` (`R_∞`).
+  The dotted names of built-in constants are single identifiers spelled with `_`
+  (`N.A` → `N_A`); any other dot after a name is still an error.
   Reserved keywords/operator spellings from `is_reserved_name` cannot be
   function/parameter names (`true`, `false`, `if`, operators/punctuation).
 - Booleans: `true`/`false` → `Expr::Bool`.

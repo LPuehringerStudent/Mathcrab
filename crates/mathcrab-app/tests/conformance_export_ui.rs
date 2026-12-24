@@ -1133,13 +1133,8 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
                             }
                         }
                     }
-                    ResultPlacement::Below => {
-                        ink.runs.push((
-                            content_origin.x + origin.x,
-                            content_origin.y + baseline,
-                            outcome.sheet_text(),
-                        ));
-                    }
+                    // A failed equation has a frame, not its message.
+                    ResultPlacement::Below => {}
                 }
             }
         }

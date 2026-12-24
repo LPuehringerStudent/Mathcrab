@@ -701,7 +701,7 @@ fn symbols_menu(ui: &mut egui::Ui, out: &mut RibbonOutput) {
             name: item.label,
             shortcut: shortcuts::keys_of(&Run::Symbol(item.symbol)),
             hint: item.label,
-            art: TileArt::Glyph(item.symbol),
+            art: TileArt::Name(item.symbol),
             value: RibbonAction::InsertConstant(item.symbol),
         })
         .collect();

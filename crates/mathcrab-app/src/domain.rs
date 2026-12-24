@@ -1606,6 +1606,31 @@ fn placeholder_math_layout() -> MathLayout {
     MathLayout { head: None, body }
 }
 
+/// Put an inline result in the layout of its expression, so that both share a
+/// baseline and the block is tall enough for a unit written as a fraction.
+fn embed_result(
+    layout: &mut MathLayout,
+    outcome: Option<&EvalOutcome>,
+    result_embedded: &mut bool,
+    look: &MathLook,
+) {
+    let Some(outcome) = outcome.filter(|outcome| {
+        !*result_embedded
+            && outcome.placement() == ResultPlacement::Inline
+            && !outcome.is_error()
+            && !outcome.stale_was_error()
+    }) else {
+        return;
+    };
+    let style = look.layout_style();
+    let shaper = look.shaper(&MathFontShaper);
+    let Some(result) = display_result_layout(outcome, None, None, &style, &shaper) else {
+        return;
+    };
+    layout.body = combine_with_result(layout.body.clone(), result, &style, &shaper);
+    *result_embedded = true;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn math_region_size(
     layout: &MathLayout,
@@ -2006,6 +2031,7 @@ fn add_solver_result(
                 *eval_state = RegionState::Error;
             }
         }
+        embed_result(layout, outcome.as_ref(), result_embedded, look);
         // The result needs room, too.
         display.bounds = math_region_size(
             layout,
@@ -2270,7 +2296,7 @@ fn build_region_display(
                     None => {}
                 }
             }
-            let layout = if let Some(incomplete) = &incomplete_editor {
+            let mut layout = if let Some(incomplete) = &incomplete_editor {
                 let shaper = look.shaper(&MathFontShaper);
                 let (layout_box, _) = incomplete.to_layout_box_with_eval_and_units(
                     &look.layout_style(),
@@ -2317,6 +2343,7 @@ fn build_region_display(
                     )
                 })
             };
+            embed_result(&mut layout, outcome.as_ref(), &mut result_embedded, &look);
             let bounds = math_region_size(
                 &layout,
                 outcome.as_ref(),
@@ -3095,10 +3122,12 @@ mod tests {
             panic!("math region expected");
         };
         assert_eq!(outcome.as_ref().unwrap().sheet_text(), "= 2");
-        let lines = math_lines_for(layout, MATH_FONT_SIZE, false, false, outcome.as_ref());
-        let origin = lines.result_origin.unwrap();
-        assert!(origin.x >= layout.content_width(&LayoutStyle::new(MATH_FONT_SIZE)));
-        assert!(region.bounds.width >= origin.x + 2.0 * REGION_PADDING);
+        let LayoutBox::Row(row) = &layout.body else {
+            panic!("the result follows the expression: {:?}", layout.body);
+        };
+        assert_eq!(row.children.len(), 3, "expression, equals sign and result");
+        let width = layout.content_width(&LayoutStyle::new(MATH_FONT_SIZE));
+        assert!(region.bounds.width >= width + 2.0 * REGION_PADDING - 0.01);
         assert!(
             (region.bounds.height - (layout.content_height() + 2.0 * REGION_PADDING)).abs() < 4.0,
             "height stays close to the expression: {:?}",

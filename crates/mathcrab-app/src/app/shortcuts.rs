@@ -265,7 +265,12 @@ static GROUPS: LazyLock<Vec<Group>> = LazyLock::new(|| {
                 (Page, "Arrows", "Move the mark or block", Run::Built),
                 (Page, "Shift+Arrows", "Resize block", Run::Built),
                 (Page, "Enter", "Edit block or insert a line", Run::Built),
-                (Page, "Backspace", "Remove empty line above", Run::Built),
+                (
+                    Page,
+                    "Backspace",
+                    "Remove an empty block or the empty line above",
+                    Run::Built,
+                ),
                 (Always, "Esc", "Stop editing or deselect", Run::Built),
                 (Page, "Shift+F10", "Right-click menu", Run::Built),
             ],

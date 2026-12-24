@@ -698,7 +698,7 @@ fn committed_failing_evaluation_keeps_trailing_equals_compact_error_and_full_too
     let mut ws = Worksheet::new("Failing");
     let id = ws.add(
         Position { x: 72.0, y: 72.0 },
-        RegionKind::Math(parse("k * 2")),
+        RegionKind::Math(parse("q * 2")),
     );
     let mut harness = build_harness(app_with_worksheet(&dir, "fail.mcrab", &ws));
 
@@ -742,7 +742,7 @@ fn committed_failing_evaluation_keeps_trailing_equals_compact_error_and_full_too
     assert!(!*editing);
     assert!(
         outcome.as_ref().is_some_and(EvalOutcome::is_error),
-        "undefined k should be an error: {outcome:?}"
+        "undefined q should be an error: {outcome:?}"
     );
     assert!(
         display.bounds.width < 240.0,

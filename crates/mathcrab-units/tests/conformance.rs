@@ -422,7 +422,9 @@ fn deca_longest_prefix_and_three_micro_spellings() {
         "sanity check: two distinct Unicode code points"
     );
     for base in ["s", "m", "g", "L", "F", "Ω", "ohm", "K", "W", "bar"] {
-        let base_info = lookup_unit_info(base).unwrap();
+        // On its own, `g` is standard gravity and the gram is `gm`.
+        let alone = if base == "g" { "gm" } else { base };
+        let base_info = lookup_unit_info(alone).unwrap();
         let u_b5 = lookup_unit_info(&format!("\u{00B5}{base}")).unwrap();
         let u_3bc = lookup_unit_info(&format!("\u{03BC}{base}")).unwrap();
         let u_ascii = lookup_unit_info(&format!("u{base}")).unwrap();
@@ -544,7 +546,8 @@ fn bare_double_non_prefixable_and_affine_prefixes_rejected() {
     // Every non-prefixable canonical unit rejects prefixing (including affine units).
     for sym in unit_symbols() {
         let info = lookup_unit_info(sym).unwrap();
-        if !info.prefixable {
+        // `g` is standard gravity, but `mg` is a milligram.
+        if !info.prefixable && sym != "g" {
             for prefix in ["k", "M", "µ", "μ", "u", "da", "n"] {
                 let candidate = format!("{prefix}{sym}");
                 if !canonical.contains(candidate.as_str()) {
@@ -631,10 +634,10 @@ fn symbol_lookup_is_case_sensitive() {
 
     // Wrong-case canonical and prefixed spellings must be rejected.
     for wrong_case in [
-        "KM", "Km", "kM", "pa", "hz", "HZ", "btu", "Btu", "KG", "Kg", "MIN", "Min", "HR", "Hr",
+        "KM", "Km", "kM", "pa", "hz", "HZ", "btu", "bTU", "KG", "Kg", "MIN", "Min", "HR", "Hr",
         "DEGC", "degc", "DEGF", "degf", "DEGR", "degr", "OHM", "Ohm", "RAD", "DEG", "PSI", "LBF",
         "NMI", "GAL", "DYN", "ERG", "ST", "BA", "DAm", "Dam", "dAm", "kPA", "mhz", "mHZ", "°c",
-        "°f", "°r", "k", "p", "t", "a", "c", "f", "h", "G",
+        "°f", "°r", "k", "p", "t", "a", "f", "h",
     ] {
         assert!(
             lookup_unit_info(wrong_case).is_none(),
@@ -653,7 +656,8 @@ fn catalogue_contains_all_required_units_with_dimensions_and_factors() {
         // SI base
         ("m", 1.0, [1, 0, 0, 0, 0, 0, 0]),
         ("kg", 1.0, [0, 1, 0, 0, 0, 0, 0]),
-        ("g", 1e-3, [0, 1, 0, 0, 0, 0, 0]),
+        ("gm", 1e-3, [0, 1, 0, 0, 0, 0, 0]),
+        ("g", 9.806_65, [1, 0, -2, 0, 0, 0, 0]),
         ("s", 1.0, [0, 0, 1, 0, 0, 0, 0]),
         ("A", 1.0, [0, 0, 0, 1, 0, 0, 0]),
         ("K", 1.0, [0, 0, 0, 0, 1, 0, 0]),
@@ -878,9 +882,9 @@ fn mutually_consistent_dimensional_and_numeric_identities() {
     assert_eq!(dim_of("dyn"), dim_of("N"));
     assert_rel_close(
         val_of("dyn"),
-        val_of("g") * val_of("cm"),
+        val_of("gm") * val_of("cm"),
         REL_TOL,
-        "dyn = g*cm/s^2",
+        "dyn = gm*cm/s^2",
     );
     assert_eq!(dim_of("erg"), dim_of("J"));
     assert_rel_close(
@@ -1074,7 +1078,7 @@ fn quantity_constructors_and_round_trips() {
         ("mi", "nmi"),
         ("yd", "mm"),
         ("kg", "lb"),
-        ("oz", "g"),
+        ("oz", "gm"),
         ("slug", "tonne"),
         ("ton", "Mg"),
         ("s", "hr"),

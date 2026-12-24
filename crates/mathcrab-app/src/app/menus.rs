@@ -72,6 +72,8 @@ pub(super) enum TileArt<'a> {
     Math(&'a MathTile),
     /// A symbol set in large type.
     Glyph(&'a str),
+    /// A name in large type, with the part after `_` as a subscript.
+    Name(&'a str),
 }
 
 /// One entry of a [`picture_menu`].
@@ -356,6 +358,19 @@ fn picture_tile<T>(ui: &mut Ui, shape: TileShape, tile: &Tile<'_, T>) -> Respons
                     ui_font(21.0),
                     palette.chrome_ink,
                 );
+            }
+            TileArt::Name(name) => {
+                let (base, subscript) = name.split_once('_').unwrap_or((name, ""));
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    base.to_owned(),
+                    ui_font(21.0),
+                    palette.chrome_ink,
+                );
+                let small = egui::TextFormat::simple(ui_font(13.0), palette.chrome_ink);
+                job.append(subscript, 1.0, small);
+                let galley = painter.layout_job(job);
+                let pos = picture.center() - galley.size() / 2.0;
+                painter.galley(pos, galley, palette.chrome_ink);
             }
         }
         // Long names shrink instead of running into the next tile.
