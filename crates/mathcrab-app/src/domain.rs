@@ -32,7 +32,7 @@ use crate::document_regions::{
 };
 use crate::export::MathFontShaper;
 use crate::formatting::{
-    FormattedMatrix, combine_with_result, effective_result_format,
+    FormattedMatrix, combine_with_result, effective_result_format, format_quantity_with_unit_text,
     format_value_in_unit_with_result_format, format_value_with_result_format,
     formatted_result_layout, layout_equals_result, symbolic_result_expr,
 };
@@ -45,6 +45,7 @@ use crate::plot_ui::{
 use crate::recalc::{
     IncrementalEngine, RegionEvaluation, RegionSpec, RegionState, full_recompute_with_settings,
 };
+use crate::redefinition::Redefinition;
 use crate::render_bridge::{Point, Rect, text_width_estimate};
 use crate::session::{EditorSession, ParseDiagnostic, ParseState};
 use crate::solve_block_ui::SolveBlockEvaluation;
@@ -962,29 +963,39 @@ struct ReadingOrder<'a> {
     seeds: HashMap<u64, SymbolicSeeds>,
     /// Definitions visible after the last region.
     final_seeds: SymbolicSeeds,
+    /// Definitions of names that already had a meaning.
+    redefinitions: BTreeMap<u64, Redefinition>,
 }
 
 impl<'a> ReadingOrder<'a> {
     fn new(worksheet: &'a Worksheet, editor: Option<&'a EditorSession>) -> Self {
         let order = worksheet.evaluation_order();
-        let mut symbolic = SymbolicPass::new(has_statement(&order, editor, |statement| {
-            statement.symbolic().is_some()
-        }));
+        let evaluates = has_statement(&order, editor, |statement| statement.symbolic().is_some());
+        let mut symbolic = SymbolicPass::new(evaluates, &worksheet.calculation);
         let mut unbound = disabled_region_ids(worksheet);
         unbound.extend(solve_block_child_ids(worksheet));
         let mut positions = HashMap::with_capacity(order.len());
         let mut definitions = HashMap::new();
         let mut seeds = HashMap::new();
+        let mut redefinitions = BTreeMap::new();
+        // Whether each name of the worksheet is a function so far.
+        let mut functions: HashMap<&str, bool> = HashMap::new();
         for (position, region) in order.into_iter().enumerate() {
             positions.entry(region.id).or_insert(position);
             let mut define = |name: &'a str| {
                 definitions.entry(NameLabel::base(name)).or_insert(position);
             };
             match &region.kind {
-                RegionKind::Control(control) => define(&control.variable),
+                RegionKind::Control(control) => {
+                    define(&control.variable);
+                    functions.insert(&control.variable, false);
+                    symbolic.hide(&control.variable);
+                }
                 RegionKind::Table(table) => {
                     for column in &table.columns {
                         define(&column.name);
+                        functions.insert(&column.name, false);
+                        symbolic.hide(&column.name);
                     }
                 }
                 RegionKind::RichText(document) if !unbound.contains(&region.id) => {
@@ -999,6 +1010,18 @@ impl<'a> ReadingOrder<'a> {
             };
             if let Some(name) = statement.defined_name() {
                 define(name);
+                // Names inside a solve block or switched off mean nothing below.
+                if !unbound.contains(&region.id) {
+                    let is_function = matches!(statement.base(), Statement::DefineFunction { .. });
+                    let before = match functions.insert(name, is_function) {
+                        Some(true) => Some(Redefinition::UserFunction),
+                        Some(false) => Some(Redefinition::UserVariable),
+                        None => Redefinition::of_built_in(name),
+                    };
+                    if let Some(before) = before {
+                        redefinitions.insert(region.id, before);
+                    }
+                }
             }
             if statement.symbolic().is_some() {
                 seeds
@@ -1016,6 +1039,7 @@ impl<'a> ReadingOrder<'a> {
             definitions,
             seeds,
             final_seeds: symbolic.seeds().clone(),
+            redefinitions,
         }
     }
 
@@ -1105,10 +1129,15 @@ fn embedded_statements<'a>(
 }
 
 /// Pass that binds chained definitions to their symbolic results.
-fn binding_pass(order: &[&Region], editor: Option<&EditorSession>) -> SymbolicPass {
-    SymbolicPass::new(has_statement(order, editor, |statement| {
+fn binding_pass(
+    worksheet: &Worksheet,
+    order: &[&Region],
+    editor: Option<&EditorSession>,
+) -> SymbolicPass {
+    let binds = has_statement(order, editor, |statement| {
         matches!(statement, Statement::SymbolicChain { .. })
-    }))
+    });
+    SymbolicPass::new(binds, &worksheet.calculation)
 }
 
 fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
@@ -1322,29 +1351,80 @@ fn format_region_value(
     unit_system: UnitSystemSetting,
     format: &ResultFormat,
 ) -> Result<(String, Option<FormattedMatrix>), String> {
+    let display_unit = display_unit.map(str::trim).filter(|unit| !unit.is_empty());
+    let base_only =
+        display_unit.is_none() && format.unit.format_units && !format.unit.simplify_units;
+    let bare;
+    let value = if base_only {
+        // The unit that was typed counts no more.
+        bare = without_display_units(value);
+        &bare
+    } else {
+        value
+    };
+    let system_unit = common_dimension(value)
+        .filter(|dimension| {
+            let exponents = dimension.0.iter().filter(|&&exponent| exponent != 0);
+            !base_only || exponents.copied().eq([1])
+        })
+        .and_then(|dimension| unit_system.canonical_unit(dimension));
     if matches!(value, Value::Vector(_) | Value::Matrix(_))
-        && let Some(grid) = FormattedMatrix::from_value_with_unit(value, format, display_unit)
+        && let Some(grid) =
+            FormattedMatrix::from_value_with_unit(value, format, display_unit.or(system_unit))
     {
         let text = grid.flat_text();
         return Ok((text, Some(grid)));
     }
-    let rendered = if let Some(unit) = display_unit.map(str::trim).filter(|u| !u.is_empty()) {
-        format_value_in_unit_with_result_format(value, unit, format)
-    } else if unit_system.converts_display_units() {
-        if let Value::Quantity(quantity) = value
-            && let Some(unit) = unit_system.canonical_unit(quantity.dim)
-        {
-            match format_value_in_unit_with_result_format(value, unit, format) {
-                Ok(text) => Ok(text),
-                Err(_) => Ok(format_value_with_result_format(value, format)),
-            }
-        } else {
-            Ok(format_value_with_result_format(value, format))
-        }
-    } else {
-        Ok(format_value_with_result_format(value, format))
+    if let Some(unit) = display_unit {
+        return format_value_in_unit_with_result_format(value, unit, format)
+            .map(|text| (text, None));
+    }
+    if let Some(unit) = system_unit
+        && let Ok(text) = format_value_in_unit_with_result_format(value, unit, format)
+    {
+        return Ok((text, None));
+    }
+    if base_only
+        && let Value::Quantity(quantity) = value
+        && let Some((factor, unit)) = unit_system.base_units(quantity.dim)
+    {
+        let text = format_quantity_with_unit_text(quantity, factor, &unit, format);
+        return Ok((text, None));
+    }
+    Ok((format_value_with_result_format(value, format), None))
+}
+
+/// The dimension that `value` or all of its elements have.
+fn common_dimension(value: &Value) -> Option<mathcrab_core::Dimension> {
+    let elements = match value {
+        Value::Quantity(quantity) => return Some(quantity.dim),
+        Value::Vector(items) => items,
+        Value::Matrix(matrix) => &matrix.data,
+        _ => return None,
     };
-    rendered.map(|text| (text, None))
+    let mut dimensions = elements.iter().map(|element| match element {
+        Value::Quantity(quantity) => Some(quantity.dim),
+        _ => None,
+    });
+    let first = dimensions.next()??;
+    dimensions
+        .all(|dimension| dimension == Some(first))
+        .then_some(first)
+}
+
+/// `value` with every quantity in coherent SI units.
+fn without_display_units(value: &Value) -> Value {
+    let mut value = value.clone();
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Quantity(quantity) => quantity.display = None,
+            Value::Vector(items) => items.iter_mut().for_each(strip),
+            Value::Matrix(matrix) => matrix.data.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    strip(&mut value);
+    value
 }
 
 fn base_outcome_with_format(
@@ -1576,7 +1656,7 @@ pub fn region_specs_with_base(
             }
         }
     }
-    let mut symbolic = binding_pass(&evaluation_order, editor);
+    let mut symbolic = binding_pass(worksheet, &evaluation_order, editor);
     let mut next_synthetic = max_id.saturating_add(1);
     let mut used_ids = BTreeSet::new();
     let mut specs = Vec::with_capacity(worksheet.regions().len());
@@ -1724,6 +1804,8 @@ pub struct WorksheetDisplays {
     pub disabled: BTreeSet<u64>,
     /// Pure document layout placements and area metadata.
     pub layout: DocumentLayout,
+    /// Definitions of names that already had a meaning, by region.
+    pub redefinitions: BTreeMap<u64, Redefinition>,
 }
 
 /// Collect math and text regions recursively in insertion order with inherited
@@ -2478,6 +2560,7 @@ fn build_worksheet_displays_cached(
         document_regions,
         disabled: layout.disabled.clone(),
         layout,
+        redefinitions: order.redefinitions,
     }
 }
 

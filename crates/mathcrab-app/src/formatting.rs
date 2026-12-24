@@ -402,8 +402,29 @@ fn format_quantity_with_format(
     } else {
         None
     };
+    join_unit(number, suffix.as_deref(), format)
+}
+
+/// Format `quantity` as a multiple of `factor` SI units, which are written as
+/// `unit`.
+pub fn format_quantity_with_unit_text(
+    quantity: &mathcrab_core::QuantityValue,
+    factor: f64,
+    unit: &str,
+    format: &ResultFormat,
+) -> String {
+    let value = quantity.value;
+    let number = Number::complex(value.re() / factor, value.im() / factor).unwrap_or(value);
+    join_unit(
+        number,
+        Some(&mathcrab_core::format_unicode_exponents(unit)),
+        format,
+    )
+}
+
+fn join_unit(number: Number, unit: Option<&str>, format: &ResultFormat) -> String {
     let mut rendered = format_number_with_format(number, format);
-    if let Some(unit) = suffix {
+    if let Some(unit) = unit {
         // Mathcad Prime wraps complex and exponential/scientific mantissas in
         // parentheses before a unit (`(2.207 · 10³) J`, `(3 + 4i) V`).
         let needs_parens = matches!(number, Number::Complex(c) if c.re != 0.0)
@@ -412,7 +433,7 @@ fn format_quantity_with_format(
             rendered = format!("({rendered}) {unit}");
         } else {
             rendered.push(' ');
-            rendered.push_str(&unit);
+            rendered.push_str(unit);
         }
     }
     rendered

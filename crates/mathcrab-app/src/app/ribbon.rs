@@ -27,8 +27,10 @@ use super::menus::{
 };
 use super::text_format::TextTarget;
 use super::*;
+use crate::calculation::CalculationOption;
 use crate::math_palette::{CALCULUS_TILES, MATRIX_TILES, MathTileSection, OPERATOR_TILES};
 use crate::number_entry::NumberRule;
+use crate::redefinition::{Redefinition, RedefinitionWarnings};
 use mathcrab_plot::TickFormat as PlotTickFormat;
 
 /// Height of the Ribbon body shared by all tabs.
@@ -62,6 +64,7 @@ pub(super) struct RibbonView {
     pub(super) page_setup_summary: String,
     pub(super) theme_label: String,
     pub(super) show_grid: bool,
+    pub(super) redefinition_warnings: RedefinitionWarnings,
     pub(super) calculation: mathcrab_document::CalculationSettings,
     pub(super) error_count: usize,
     pub(super) functions_open: bool,
@@ -1622,6 +1625,19 @@ fn results_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             );
         });
     });
+    group(ui, "Units", |ui| {
+        column(ui, |ui| {
+            let base = !format.unit.simplify_units;
+            out.check(
+                ui,
+                true,
+                base,
+                "Base units only",
+                "Write results in m, kg, s and the other base units: 5 kg·m/s² instead of 5 N",
+                edit(ResultFormatEdit::SetSimplifyUnits(Some(base))),
+            );
+        });
+    });
     group(ui, "Thresholds", |ui| {
         let defaults = ResultFormat::default();
         column(ui, |ui| {
@@ -2219,6 +2235,22 @@ fn calculate_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {
             "Update results while you type. When this is off, press F5 to calculate.",
             RibbonAction::ToggleAutoCalculation,
         );
+        let hint = shortcuts::with_keys(
+            "Calculate every block again, also those that are up to date",
+            shortcuts::keys_for(&RibbonAction::RecalculateAll),
+        );
+        large_tools(
+            ui,
+            out,
+            true,
+            &[(
+                Icon::Calculate,
+                "Calculate everything again",
+                "Calculate\nall",
+                &hint,
+                RibbonAction::RecalculateAll,
+            )],
+        );
         large_tools(
             ui,
             out,
@@ -2360,23 +2392,68 @@ fn settings_fields(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput)
         if let Some(value) = seed.show(ui) {
             out.actions.push(RibbonAction::SetRandomSeed(value as u64));
         }
-        out.check(
-            ui,
-            true,
-            settings.strict_singularity_check,
-            "Strict singularity",
-            "Report an error when a matrix is nearly impossible to invert",
-            RibbonAction::ToggleStrictSingularity,
-        );
-        out.check(
-            ui,
-            true,
-            settings.units_in_symbolics || settings.constants_in_symbolics,
-            "Units/constants in symbolics",
-            "Use the values of units and constants in symbolic results",
-            RibbonAction::ToggleSymbolicUnitsConstants,
-        );
+        for option in [
+            CalculationOption::ApproximateEquality,
+            CalculationOption::StrictSingularity,
+        ] {
+            option_check(ui, settings, option, out);
+        }
     });
+    column(ui, |ui| {
+        for option in [
+            CalculationOption::TextFromOrigin,
+            CalculationOption::SymbolicUnits,
+        ] {
+            option_check(ui, settings, option, out);
+        }
+        let tool = Tool::text("Redefinition warnings");
+        let hint = "Which names get a wavy line when they are defined although they already have a meaning";
+        tool_menu(ui, tool, hint, |ui| {
+            redefinition_menu(ui, view.redefinition_warnings, out);
+        });
+    });
+}
+
+fn option_check(
+    ui: &mut egui::Ui,
+    settings: &mathcrab_document::CalculationSettings,
+    option: CalculationOption,
+    out: &mut RibbonOutput,
+) {
+    out.check(
+        ui,
+        true,
+        option.get(settings),
+        option.label(),
+        option.hint(),
+        RibbonAction::ToggleCalculationOption(option),
+    );
+}
+
+/// Check boxes for all kinds of redefinitions. The menu stays open, since
+/// often more than one is changed.
+fn redefinition_menu(ui: &mut egui::Ui, warnings: RedefinitionWarnings, out: &mut RibbonOutput) {
+    ui.set_min_width(210.0);
+    let all = warnings == RedefinitionWarnings::ALL;
+    let every = if all {
+        RedefinitionWarnings::NONE
+    } else {
+        RedefinitionWarnings::ALL
+    };
+    let set = RibbonAction::SetRedefinitionWarnings;
+    out.check(ui, true, all, "All", "Mark every redefinition", set(every));
+    for (title, kinds) in [
+        ("Built in", Redefinition::BUILT_IN.as_slice()),
+        ("Defined further up", Redefinition::USER.as_slice()),
+    ] {
+        menu_heading(ui, title);
+        for &kind in kinds {
+            let shown = warnings.shows(kind);
+            let mut next = warnings;
+            next.set(kind, !shown);
+            out.check(ui, true, shown, kind.label(), "", set(next));
+        }
+    }
 }
 
 fn page_tab(ui: &mut egui::Ui, view: &RibbonView, out: &mut RibbonOutput) {

@@ -832,7 +832,8 @@ fn maybe_unicode_exponents(unit: &str, opts: &FormatOptions) -> String {
     }
 }
 
-fn format_unicode_exponents(input: &str) -> String {
+/// Write exponents such as `s^-2` in `input` as `s⁻²`.
+pub fn format_unicode_exponents(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {

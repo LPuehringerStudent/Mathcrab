@@ -260,6 +260,7 @@ fn conformance_worksheet() -> Worksheet {
         auto_recalculate: false,
         strict_singularity_check: true,
         exact_boolean: true,
+        strings_use_origin: true,
         units_in_symbolics: true,
         constants_in_symbolics: true,
         zero_over_zero: ZeroOverZeroPolicy::Zero,

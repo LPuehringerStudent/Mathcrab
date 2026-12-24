@@ -510,6 +510,6 @@ mod tests {
         assert!(find("TRANSP").contains(&"Transpose"));
         assert!(find("programs").len() > 8);
         let calculate = lines(&shortcuts::groups()[1], "calculate");
-        assert_eq!(calculate[0].keys, ["F5", "F9", "Ctrl+F5"]);
+        assert_eq!(calculate[0].keys, ["F5", "F9"]);
     }
 }

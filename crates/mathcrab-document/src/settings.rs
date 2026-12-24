@@ -5,7 +5,7 @@
 //! - Calculation defaults come from `calculation10` (`array-origin=0`,
 //!   `convergence-tolerance=0.001`, `constraint-tolerance=0.001`,
 //!   `random-seed=1`, `automatic-recalculation=true`,
-//!   `matrix-strict-singularity-check=false`, `exact-boolean=false`,
+//!   `matrix-strict-singularity-check=false`, `exact-boolean=true`,
 //!   `units-in-symbolics=false`, `constants-in-symbolics=false`,
 //!   `zero-over-zero=error`).
 //! - Result-format defaults come from `NumberFormat`,
@@ -136,8 +136,12 @@ pub struct CalculationSettings {
     pub auto_recalculate: bool,
     /// Whether matrix powers perform a strict singularity check, default `false`.
     pub strict_singularity_check: bool,
-    /// Whether boolean comparisons use exact floating-point equality, default `false`.
+    /// Whether comparisons and truncation take numbers exactly, default `true`.
+    /// When off, numbers that differ only by rounding count as equal.
     pub exact_boolean: bool,
+    /// Whether the first character of a text is at `ORIGIN` instead of `0`,
+    /// default `false`.
+    pub strings_use_origin: bool,
     /// Whether symbolic expressions bind unit definitions, default `false`.
     pub units_in_symbolics: bool,
     /// Whether symbolic expressions bind constant definitions, default `false`.
@@ -155,7 +159,8 @@ impl Default for CalculationSettings {
             random_seed: DEFAULT_RANDOM_SEED,
             auto_recalculate: true,
             strict_singularity_check: false,
-            exact_boolean: false,
+            exact_boolean: true,
+            strings_use_origin: false,
             units_in_symbolics: false,
             constants_in_symbolics: false,
             zero_over_zero: ZeroOverZeroPolicy::Error,
@@ -864,7 +869,7 @@ impl ResultFormatOverride {
 /// Build a fresh evaluation [`Environment`] configured from worksheet
 /// calculation settings.
 ///
-/// Applies `ORIGIN`, `TOL`, and `CTOL` (`Environment::set_tol` requires
+/// Applies the options that change results, `ORIGIN`, `TOL`, and `CTOL` (`Environment::set_tol` requires
 /// `(0, 1]`; non-positive stored tolerances fall back to the Prime defaults so
 /// the UI can accept `0` while evaluation stays well-defined) and binds the
 /// worksheet `rand_seed` built-in variable.
@@ -884,6 +889,12 @@ pub fn environment_for_settings(settings: &CalculationSettings) -> Environment {
     };
     let _ = env.set_tol(tol);
     let _ = env.set_ctol(ctol);
+    env.set_rules(mathcrab_core::CalculationRules {
+        exact_comparisons: settings.exact_boolean,
+        strings_from_origin: settings.strings_use_origin,
+        strict_singularity: settings.strict_singularity_check,
+        zero_over_zero_is_zero: settings.zero_over_zero == ZeroOverZeroPolicy::Zero,
+    });
     env.define(
         "rand_seed",
         Value::Number(Number::Real(settings.random_seed as f64)),

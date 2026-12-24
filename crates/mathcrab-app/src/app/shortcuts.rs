@@ -169,7 +169,12 @@ static GROUPS: LazyLock<Vec<Group>> = LazyLock::new(|| {
             vec![
                 (Always, "F5", "Calculate", run(Do::RecalculateNow)),
                 (Always, "F9", "Calculate", run(Do::RecalculateNow)),
-                (Always, "Ctrl+F5", "Calculate", run(Do::RecalculateNow)),
+                (
+                    Always,
+                    "Ctrl+F5",
+                    "Calculate everything again",
+                    run(Do::RecalculateAll),
+                ),
                 (
                     Always,
                     "F2",

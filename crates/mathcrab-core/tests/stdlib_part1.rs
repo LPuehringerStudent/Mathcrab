@@ -836,6 +836,16 @@ fn string_functions_utf8_and_origin() {
     assert_eq!(
         env.eval(&call("substr", vec![string("hello"), num(1.0), num(2.0)]))
             .unwrap(),
+        Value::String("el".into()),
+        "positions start at 0 unless asked otherwise"
+    );
+    env.set_rules(mathcrab_core::CalculationRules {
+        strings_from_origin: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        env.eval(&call("substr", vec![string("hello"), num(1.0), num(2.0)]))
+            .unwrap(),
         Value::String("he".into())
     );
     assert_eq!(

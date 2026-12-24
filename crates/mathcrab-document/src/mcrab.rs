@@ -2653,6 +2653,7 @@ fn parse_calculation_settings(
             "auto_recalculate",
             "strict_singularity_check",
             "exact_boolean",
+            "strings_use_origin",
             "units_in_symbolics",
             "constants_in_symbolics",
             "zero_over_zero",
@@ -2671,6 +2672,8 @@ fn parse_calculation_settings(
             .unwrap_or(defaults.strict_singularity_check),
         exact_boolean: optional_bool(object, "exact_boolean", path)?
             .unwrap_or(defaults.exact_boolean),
+        strings_use_origin: optional_bool(object, "strings_use_origin", path)?
+            .unwrap_or(defaults.strings_use_origin),
         units_in_symbolics: optional_bool(object, "units_in_symbolics", path)?
             .unwrap_or(defaults.units_in_symbolics),
         constants_in_symbolics: optional_bool(object, "constants_in_symbolics", path)?
@@ -11117,6 +11120,11 @@ impl CanonicalWriter {
         self.push_indent(field_indent);
         self.out.push_str("\"exact_boolean\": ");
         self.push_bool(settings.exact_boolean);
+        if settings.strings_use_origin {
+            self.out.push_str(",\n");
+            self.push_indent(field_indent);
+            self.out.push_str("\"strings_use_origin\": true");
+        }
         self.out.push_str(",\n");
         self.push_indent(field_indent);
         self.out.push_str("\"units_in_symbolics\": ");

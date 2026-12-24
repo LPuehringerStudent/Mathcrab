@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Calculation options on the Calculate tab: approximate equality, text positions
+  from ORIGIN, strict singularity and unit values in symbolic results. "Base
+  units only" on the Results tab writes `5 kg·m/s²` instead of `5 N` (#206).
+- A name that is defined although it already has a meaning, such as `m := 5`,
+  gets a wavy line, and pointing at it says what it replaces. "Redefinition
+  warnings" on the Calculate tab picks which names count (#206).
+- "Calculate all" (Ctrl+F5) calculates every block again, also those that are up
+  to date, for example after a data file has changed (#206).
 - Every block can be dragged with the mouse and moved with the arrow keys, also
   solve blocks with everything inside and areas, which move up and down. New
   solve blocks, areas and included worksheets land at the insertion mark. A
@@ -198,6 +206,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place (#196).
 
 ### Changed
+- Comparisons are exact in new worksheets, as in Mathcad: `0.1 + 0.2 = 0.3` is
+  false unless "Approximate equality" is on. `search` and `substr` count from 0
+  unless "Text positions from ORIGIN" is on (#206).
 - The mouse wheel zooms a 3D plot only when it is selected, so scrolling through
   a worksheet no longer stops at a plot and changes it. One undo takes back the
   whole zoom (#205).
@@ -250,6 +261,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Vectors and matrices with units follow the unit system of the worksheet, like
+  single results: `[1 m; 2 m]` is shown in feet with USCS (#206).
 - On GNOME the window has the title bar of other applications, in light and
   dark. A double click maximises and restores it, and the buttons are the ones
   set in GNOME (#189).

@@ -816,6 +816,7 @@ impl<'a, 'k: 'a> Compiler<'a, 'k> {
                 self.next = mark;
                 jumps.push(self.emit_jump(Op::Branch {
                     op: *op,
+                    exact: self.env.rules.exact_comparisons,
                     expect: when,
                     a,
                     b,
@@ -1186,6 +1187,7 @@ impl<'a, 'k: 'a> Compiler<'a, 'k> {
         let one = self.load(&Operand::constant(1.0, Unit::default()))?;
         Some(self.emit_jump(Op::Branch {
             op: CompareOp::Eq,
+            exact: self.env.rules.exact_comparisons,
             expect: true,
             a: flag,
             b: one,
