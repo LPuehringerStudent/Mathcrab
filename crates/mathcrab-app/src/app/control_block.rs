@@ -3,8 +3,8 @@
 
 use eframe::egui::{self, Color32, Key, Pos2, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo};
 use mathcrab_document::{
-    ControlKind, ControlRegion, MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS, RegionKind,
-    SliderOrientation,
+    ChoiceColumn, ChoiceRow, ChoiceStyle, ControlKind, ControlRegion, MAX_CONTROL_COLUMNS,
+    MAX_CONTROL_ROWS, RegionKind, SliderOrientation,
 };
 
 use super::chrome::{MenuRow, Tool, paint_icon, segmented, ui_font};
@@ -16,10 +16,11 @@ use super::{
     paint_dashed_rect, paint_draw_ops, rich_text_font_family,
 };
 use crate::control_layout::{
-    CONTROL_TEXT_SIZE, ControlInk, ControlPart, ControlShape, FIELD_PAD, layout_control,
+    CHOICE_HEIGHT, CONTROL_TEXT_SIZE, ControlInk, ControlPart, ControlShape, FIELD_PAD, LIST_EDGE,
+    layout_control, list_fit, list_rows, list_start,
 };
 use crate::control_settings::{
-    ChoiceDraft, ControlDraft, DraftField, DraftKind, format_value, read_value,
+    ChoiceTable, ControlDraft, DraftField, DraftKind, clip_label, format_value, read_value,
 };
 use crate::controls::{
     control_definition, control_title, new_control, set_control, snap_slider_value,
@@ -43,6 +44,8 @@ pub(super) struct ControlOutput {
     used: Option<u64>,
     /// Control whose settings were asked for, and the field to start in.
     settings: Option<(u64, DraftField)>,
+    /// A button was clicked, which calculates even if that is done by hand.
+    calculate: bool,
     /// Right click, which opens the menu of the block.
     pub(super) menu: Option<Pos2>,
 }
@@ -55,8 +58,8 @@ pub(super) struct ControlPanel {
     before: DocumentSnapshot,
     /// Field to put the keyboard into on the next frame.
     focus: Option<DraftField>,
-    /// A field is being typed in. Its text counts once the field is left.
-    typing: bool,
+    /// Field that is being typed in. Its text counts once the field is left.
+    typing: Option<DraftField>,
     /// Just opened, so the click that opened it does not close it again.
     fresh: bool,
 }
@@ -231,7 +234,12 @@ impl PartView<'_> {
             ControlPart::Track { rect, .. } => (*rect, Sense::click_and_drag()),
             ControlPart::Check { rect, .. }
             | ControlPart::Choice { rect, .. }
+            | ControlPart::Button { rect, .. }
             | ControlPart::Menu { rect, .. } => (*rect, Sense::click()),
+            ControlPart::List { rect, .. } => {
+                self.show_list(ui, id, *rect, output);
+                return;
+            }
             ControlPart::Field { rect, text } => {
                 self.paint(ui, None);
                 self.show_field(ui, id, *rect, text, output);
@@ -247,7 +255,12 @@ impl PartView<'_> {
                 index, selected, ..
             } => self.use_choice(ui, &response, *index, *selected),
             ControlPart::Menu { text, .. } => self.use_menu(ui, &response, text),
-            ControlPart::Field { .. } => None,
+            ControlPart::Button { text, .. } => {
+                let next = self.use_button(ui, &response, text);
+                output.calculate |= next.is_some();
+                next
+            }
+            ControlPart::Field { .. } | ControlPart::List { .. } => None,
         };
         if response.secondary_clicked() {
             output.menu = response.interact_pointer_pos();
@@ -261,6 +274,7 @@ impl PartView<'_> {
     fn paint(&self, ui: &Ui, response: Option<&egui::Response>) {
         let painter = ui.painter();
         let zoom = self.place.view.zoom();
+        let held = response.is_some_and(egui::Response::is_pointer_button_down_on);
         let hot = response.is_some_and(|response| response.hovered() || response.dragged());
         let color = |ink: ControlInk| {
             let color = match ink {
@@ -269,6 +283,9 @@ impl PartView<'_> {
                 ControlInk::Border => self.palette.control_border,
                 ControlInk::Track => Color32::from_rgb(214, 214, 214),
                 ControlInk::Accent => self.palette.active_math_border,
+                ControlInk::Chosen => Color32::from_rgb(252, 220, 198),
+                ControlInk::Raised if held => Color32::from_rgb(222, 214, 204),
+                ControlInk::Raised => Color32::from_rgb(240, 236, 230),
             };
             if self.place.enabled || ink == ControlInk::Paper {
                 color
@@ -328,9 +345,10 @@ impl PartView<'_> {
             let stroke = Stroke::new(1.5, self.palette.focus);
             painter.rect_stroke(around.expand(2.0), 4.0, stroke, StrokeKind::Outside);
         }
-        if let ControlPart::Menu { .. } = self.part
-            && let Some((text, rect)) = self.part.text()
-        {
+        if let ControlPart::Field { .. } = self.part {
+            return;
+        }
+        for (text, rect) in self.part.texts() {
             let rect = self.place.rect(rect);
             let left = rect.left_center() + Vec2::new(FIELD_PAD * zoom, 0.0);
             painter
@@ -340,7 +358,11 @@ impl PartView<'_> {
                     egui::Align2::LEFT_CENTER,
                     text,
                     text_font(CONTROL_TEXT_SIZE * zoom),
-                    self.palette.ink,
+                    if self.place.enabled {
+                        self.palette.ink
+                    } else {
+                        self.palette.disabled_ink
+                    },
                 );
         }
     }
@@ -457,10 +479,10 @@ impl PartView<'_> {
         chosen: bool,
     ) -> Option<ControlKind> {
         let mut kind = self.control.kind.clone();
-        let ControlKind::RadioButton { options, selected } = &mut kind else {
+        let ControlKind::Choice { rows, selected, .. } = &mut kind else {
             return None;
         };
-        let label = options.get(index)?.label.as_str();
+        let label = rows.get(index)?.label.as_str();
         response.widget_info(|| {
             WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), chosen, label)
         });
@@ -476,7 +498,13 @@ impl PartView<'_> {
             info.current_text_value = Some(text.to_string());
             info
         });
-        let ControlKind::ComboBox { rows, selected } = &self.control.kind else {
+        let ControlKind::Choice {
+            columns,
+            rows,
+            selected,
+            ..
+        } = &self.control.kind
+        else {
             return None;
         };
         let mut chosen = None;
@@ -489,19 +517,147 @@ impl PartView<'_> {
                 egui::ScrollArea::vertical()
                     .max_height(320.0)
                     .show(ui, |ui| {
-                        for (index, row) in rows.iter().enumerate() {
-                            let row = MenuRow::choice(&row.label, index == *selected);
-                            if ui.add(row).clicked() {
+                        let values: Vec<_> =
+                            rows.iter().map(|row| row_values(columns, row)).collect();
+                        let row = |index: usize| {
+                            MenuRow::choice(&rows[index].label, index == *selected)
+                                .example(&values[index])
+                        };
+                        let widest = (0..rows.len())
+                            .map(|index| row(index).natural_width(ui))
+                            .fold(0.0, f32::max);
+                        ui.set_min_width(widest);
+                        for index in 0..rows.len() {
+                            let shown = ui.add(row(index));
+                            if response.clicked() && index == *selected {
+                                shown.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if shown.clicked() {
                                 chosen = Some(index);
                                 ui.close();
                             }
                         }
                     });
             });
-        chosen.map(|selected| ControlKind::ComboBox {
-            rows: rows.clone(),
-            selected,
-        })
+        self.with_choice(chosen?)
+    }
+
+    /// The control with another row chosen.
+    fn with_choice(&self, next: usize) -> Option<ControlKind> {
+        let mut kind = self.control.kind.clone();
+        let ControlKind::Choice { selected, .. } = &mut kind else {
+            return None;
+        };
+        *selected = next;
+        Some(kind)
+    }
+
+    fn use_button(&self, ui: &Ui, response: &egui::Response, text: &str) -> Option<ControlKind> {
+        response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
+        let ControlKind::Button { pressed } = self.control.kind else {
+            return None;
+        };
+        (response.clicked()).then_some(ControlKind::Button { pressed: !pressed })
+    }
+
+    /// List box: a click or the arrow keys choose a row, the wheel scrolls.
+    fn show_list(&self, ui: &mut Ui, id: egui::Id, rect: DocRect, output: &mut ControlOutput) {
+        let ControlKind::Choice { rows, selected, .. } = &self.control.kind else {
+            return;
+        };
+        let (count, selected) = (rows.len(), *selected);
+        let outline = self.place.rect(rect);
+        let response = ui.interact(outline, id, Sense::click());
+        response.widget_info(|| {
+            let mut info = WidgetInfo::new(egui::Role::ListBox);
+            info.enabled = ui.is_enabled();
+            info.label = Some(self.title.to_string());
+            info.current_text_value = rows.get(selected).map(|row| row.label.clone());
+            info
+        });
+        let zoom = self.place.view.zoom();
+        let row_height = CHOICE_HEIGHT * zoom;
+        let fit = list_fit(count, rect);
+        // The row on top, in parts of a row, and the choice it belongs to.
+        let kept: Option<(f32, usize)> = ui.data(|data| data.get_temp(id));
+        let (mut top, shown) = kept.unwrap_or((0.0, usize::MAX));
+        if shown != selected {
+            top = list_start(count, selected, fit, top.round() as usize) as f32;
+        }
+        let last = count.saturating_sub(fit) as f32;
+        if count > fit && response.contains_pointer() {
+            ui.data_mut(|data| data.insert_temp(wheel_id(), true));
+            top -= ui.input(|input| input.smooth_scroll_delta.y) / row_height;
+        }
+        top = top.clamp(0.0, last);
+        let first = top.round() as usize;
+        ui.data_mut(|data| data.insert_temp(id, (top, selected)));
+
+        let part = ControlPart::List {
+            rect,
+            rows: list_rows(rows, selected, rect, first),
+        };
+        PartView {
+            part: &part,
+            ..*self
+        }
+        .paint(ui, Some(&response));
+        if count > fit {
+            let track = outline.shrink(LIST_EDGE * zoom);
+            let height = (track.height() * fit as f32 / count as f32).max(8.0 * zoom);
+            let y = track.top() + (track.height() - height) * top / last;
+            let width = 3.0 * zoom;
+            let bar = egui::Rect::from_min_size(
+                Pos2::new(track.right() - width, y),
+                Vec2::new(width, height),
+            );
+            let color = self.palette.control_border.gamma_multiply(0.8);
+            ui.painter().rect_filled(bar, width / 2.0, color);
+        }
+
+        let mut next = None;
+        if response.clicked() {
+            response.request_focus();
+            output.used = Some(self.place.id);
+            if let Some(pointer) = response.interact_pointer_pos() {
+                let row = (pointer.y - outline.top() - LIST_EDGE * zoom) / row_height;
+                next = Some(first + (row.max(0.0) as usize).min(fit - 1));
+            }
+        }
+        if response.secondary_clicked() {
+            output.menu = response.interact_pointer_pos();
+        }
+        if response.has_focus() {
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            let pressed = |key: Key| {
+                ui.input_mut(|input| input.count_and_consume_key(egui::Modifiers::NONE, key))
+            };
+            let down = pressed(Key::ArrowDown) + fit * pressed(Key::PageDown);
+            let up = pressed(Key::ArrowUp) + fit * pressed(Key::PageUp);
+            if down != up {
+                next = Some((selected + down).saturating_sub(up));
+            }
+            if pressed(Key::Home) > 0 {
+                next = Some(0);
+            }
+            if pressed(Key::End) > 0 {
+                next = Some(count);
+            }
+        }
+        let next = next.map(|row| row.min(count.saturating_sub(1)));
+        output.change(
+            self.place.id,
+            self.control,
+            next.and_then(|row| self.with_choice(row)),
+        );
     }
 
     /// Field for the exact value. It takes effect with Enter or when the
@@ -630,6 +786,39 @@ impl PartView<'_> {
     }
 }
 
+/// Values of a row as they are shown beside it, `28.5 cm², 1940 cm⁴`.
+fn row_values(columns: &[ChoiceColumn], row: &ChoiceRow) -> String {
+    let values = columns
+        .iter()
+        .zip(&row.values)
+        .filter_map(|(column, value)| {
+            let value = format_value((*value)?);
+            Some(match &column.unit {
+                Some(unit) => format!("{value} {}", raise_exponents(unit)),
+                None => value,
+            })
+        });
+    values.collect::<Vec<_>>().join(",  ")
+}
+
+fn raise_exponents(unit: &str) -> String {
+    unit.replace("^2", "²")
+        .replace("^3", "³")
+        .replace("^4", "⁴")
+        .replace('*', "·")
+}
+
+fn wheel_id() -> egui::Id {
+    egui::Id::unique("mathcrab-wheel-moves-list")
+}
+
+/// Whether the pointer is over a list box that scrolls, so that the page stays
+/// where it is.
+pub(super) fn wheel_moves_list(ui: &Ui) -> bool {
+    ui.data_mut(|data| data.remove_temp::<bool>(wheel_id()))
+        .is_some()
+}
+
 impl ControlOutput {
     fn change(&mut self, id: u64, control: &ControlRegion, next: Option<ControlKind>) {
         if let Some(kind) = next.filter(|kind| *kind != control.kind) {
@@ -713,7 +902,7 @@ impl MathcrabApp {
             draft,
             before: self.capture_snapshot(),
             focus: Some(field),
-            typing: false,
+            typing: None,
             fresh: true,
         });
         true
@@ -750,6 +939,9 @@ impl MathcrabApp {
                 self.control_edit_before = Some((id, self.capture_snapshot()));
             }
             self.replace_control(id, control);
+            if output.calculate && !self.document.worksheet.calculation.auto_recalculate {
+                self.calculate_now();
+            }
         }
         if !pointer_down {
             self.commit_control_undo();
@@ -830,7 +1022,7 @@ impl MathcrabApp {
         .kind(egui::PopupKind::Popup)
         .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
         .show(|ui| {
-            ui.set_max_width(420.0);
+            ui.set_max_width(640.0);
             egui::Frame::NONE
                 .inner_margin(8.0)
                 .show(ui, |ui| done = panel.show(ui, &control));
@@ -846,7 +1038,7 @@ impl MathcrabApp {
         let escape = ui.input(|input| input.key_pressed(Key::Escape));
         let close = done || (outside && !fresh);
         // Escape drops what is being typed.
-        let settled = close || !(panel.typing || escape);
+        let settled = close || !(panel.typing.is_some() || escape);
         if let Some(next) = (panel.draft.apply(&control).ok()).filter(|_| settled) {
             self.replace_control(id, next);
         }
@@ -887,26 +1079,24 @@ impl MathcrabApp {
 struct Fields {
     wrong: Option<DraftField>,
     focus: Option<DraftField>,
-    /// A field is being typed in, so its text may not be complete yet.
-    typing: std::cell::Cell<bool>,
+    /// Field that is being typed in, so its text may not be complete yet.
+    typing: std::cell::Cell<Option<DraftField>>,
+    /// Text of an empty value.
+    no_value: &'static str,
 }
 
 impl Fields {
     fn show(&self, ui: &mut Ui, field: DraftField, name: &str, text: &mut String, width: f32) {
         let hint = match field {
             DraftField::Label => "Optional",
-            DraftField::Unit | DraftField::ChoiceUnit(_) => "None",
+            DraftField::Unit | DraftField::ColumnUnit(_) => "None",
+            DraftField::ColumnTitle(_) => "Title",
+            DraftField::ChoiceValue(..) => self.no_value,
             _ => "",
         };
         let palette = Palette::for_theme(ui.visuals().dark_mode);
         let response = dialog_field(ui, text, hint, width);
-        if text.len() > MAX_CONTROL_LABEL_LEN {
-            let mut end = MAX_CONTROL_LABEL_LEN;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
-        }
+        clip_label(text);
         response.widget_info(|| {
             let mut info = WidgetInfo::text_edit(true, &*text, &*text, hint);
             info.label = Some(name.to_string());
@@ -916,7 +1106,7 @@ impl Fields {
             response.request_focus();
         }
         if response.has_focus() {
-            self.typing.set(true);
+            self.typing.set(Some(field));
         }
         if response.gained_focus() || self.focus == Some(field) {
             select_all(ui, response.id, text);
@@ -957,8 +1147,12 @@ fn panel_row(ui: &mut Ui, name: &str, content: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// Two exclusive settings beside each other.
-fn panel_switch<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, choices: [(&str, T); 2]) {
+/// Exclusive settings beside each other.
+fn panel_switch<T: Copy + PartialEq, const N: usize>(
+    ui: &mut Ui,
+    current: &mut T,
+    choices: [(&str, T); N],
+) {
     segmented(ui, |ui| {
         for (name, value) in choices {
             let tool = Tool::text(name).selected(*current == value);
@@ -974,11 +1168,29 @@ impl ControlPanel {
     /// `self.typing` tells afterwards whether a field is still being typed in.
     fn show(&mut self, ui: &mut Ui, control: &ControlRegion) -> bool {
         let palette = Palette::for_theme(ui.visuals().dark_mode);
+        // Cells copied from a spreadsheet fill the table; a single text goes
+        // into the field as usual. What was pasted counts at once.
+        let mut pasted = false;
+        if let (DraftKind::Choices(table), Some(field)) = (&mut self.draft.kind, self.typing) {
+            ui.input_mut(|input| {
+                input.events.retain(|event| match event {
+                    egui::Event::Paste(text) if table.paste(field, text) => {
+                        pasted = true;
+                        false
+                    }
+                    _ => true,
+                });
+            });
+        }
         let problem = self.draft.apply(control).err();
         let fields = Fields {
             wrong: problem.as_ref().map(|(field, _)| *field),
             focus: self.focus.take(),
-            typing: std::cell::Cell::new(false),
+            typing: std::cell::Cell::new(None),
+            no_value: match &self.draft.kind {
+                DraftKind::Choices(table) if table.columns.len() == 1 => "Its text",
+                _ => "",
+            },
         };
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.label(
@@ -996,8 +1208,12 @@ impl ControlPanel {
         panel_row(ui, "Name", |ui| {
             fields.show(ui, DraftField::Name, "Name", name, wide);
         });
-        panel_row(ui, "Label", |ui| {
-            fields.show(ui, DraftField::Label, "Label", label, wide);
+        let label_name = match kind {
+            DraftKind::Button => "Text",
+            _ => "Label",
+        };
+        panel_row(ui, label_name, |ui| {
+            fields.show(ui, DraftField::Label, label_name, label, wide);
         });
         let mut unit_row = |ui: &mut Ui| {
             panel_row(ui, "Unit", |ui| {
@@ -1049,7 +1265,23 @@ impl ControlPanel {
                     unit_row(ui);
                 }
             }
-            DraftKind::Choices(choices) => show_choices(ui, choices, &fields),
+            DraftKind::Choices(table) => {
+                panel_row(ui, "Show as", |ui| {
+                    let styles = [
+                        ("Drop-down", ChoiceStyle::DropDown),
+                        ("List", ChoiceStyle::List),
+                        ("Radio buttons", ChoiceStyle::Radio),
+                    ];
+                    panel_switch(ui, &mut table.style, styles);
+                });
+                show_choices(ui, table, &fields);
+            }
+            DraftKind::Button => {
+                dialog_note(
+                    ui,
+                    "A click calculates again. The value changes between 0 and 1.",
+                );
+            }
         }
         // The key that opened the panel does not close it again.
         let mut done = !self.fresh && ui.input(|input| input.key_pressed(Key::Enter));
@@ -1078,7 +1310,7 @@ impl ControlPanel {
                 .on_hover_text("Close the settings (Enter)")
                 .clicked();
         });
-        self.typing = fields.typing.get();
+        self.typing = fields.typing.get().filter(|_| !pasted);
         // A mistake keeps the panel open until it is corrected.
         done && problem.is_none()
     }
@@ -1088,67 +1320,94 @@ fn kind_name(control: &ControlRegion) -> &'static str {
     match control.kind {
         ControlKind::Slider { .. } => InputControlTool::Slider,
         ControlKind::CheckBox { .. } => InputControlTool::CheckBox,
-        ControlKind::ComboBox { .. } => InputControlTool::ComboBox,
+        ControlKind::Choice { style, .. } => match style {
+            ChoiceStyle::DropDown => InputControlTool::ComboBox,
+            ChoiceStyle::List => InputControlTool::ListBox,
+            ChoiceStyle::Radio => InputControlTool::RadioButton,
+        },
+        ControlKind::Button { .. } => InputControlTool::Button,
         ControlKind::TextBox { .. } => InputControlTool::TextBox,
-        ControlKind::RadioButton { .. } => InputControlTool::RadioButton,
     }
     .label()
 }
 
-/// The choices as rows with a text, a value and a unit.
-fn show_choices(ui: &mut Ui, choices: &mut Vec<ChoiceDraft>, fields: &Fields) {
-    const WIDTHS: [f32; 3] = [150.0, 64.0, 64.0];
+/// The choices as a table: a text and one or more values in each row, the
+/// headings and units of the values above them.
+fn show_choices(ui: &mut Ui, table: &mut ChoiceTable, fields: &Fields) {
+    const LABEL: f32 = 150.0;
+    const VALUE: f32 = 84.0;
+    const REMOVE: f32 = 26.0;
     let palette = Palette::for_theme(ui.visuals().dark_mode);
-    ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (title, width) in ["Choice", "Value", "Unit"].into_iter().zip(WIDTHS) {
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 14.0), Sense::hover());
-            ui.painter().text(
-                rect.left_center(),
-                egui::Align2::LEFT_CENTER,
-                title,
-                ui_font(12.0),
-                palette.chrome_muted,
-            );
-        }
-    });
-    let count = choices.len();
+    let heading = |ui: &mut Ui, text: &str| {
+        let size = Vec2::new(LABEL, PANEL_ROW_HEIGHT);
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        ui.painter().text(
+            rect.left_center(),
+            egui::Align2::LEFT_CENTER,
+            text,
+            ui_font(12.0),
+            palette.chrome_muted,
+        );
+    };
+    let (count, columns) = (table.rows.len(), table.columns.len());
     let mut moved = None;
     let mut removed = None;
-    egui::ScrollArea::vertical()
-        .max_height(230.0)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
-            for (at, choice) in choices.iter_mut().enumerate() {
+    let mut removed_column = None;
+    ui.add_space(2.0);
+    let area = egui::ScrollArea::horizontal().id_salt("columns");
+    area.show(ui, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+        line(ui, |ui| {
+            heading(ui, "Choice");
+            for (at, column) in table.columns.iter_mut().enumerate() {
+                let title = format!("Title of column {}", at + 1);
+                let field = DraftField::ColumnTitle(at);
+                if columns == 1 {
+                    fields.show(ui, field, &title, &mut column.title, VALUE);
+                    continue;
+                }
+                ui.spacing_mut().item_spacing.x = 0.0;
+                fields.show(ui, field, &title, &mut column.title, VALUE - REMOVE);
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let tool = Tool::new(Icon::Close, format!("Remove column {}", at + 1));
+                let tool = ui.add_sized([REMOVE, PANEL_ROW_HEIGHT], tool.icon_only());
+                if tool.on_hover_text("Remove column").clicked() {
+                    removed_column = Some(at);
+                }
+            }
+        });
+        line(ui, |ui| {
+            heading(ui, "Unit");
+            for (at, column) in table.columns.iter_mut().enumerate() {
+                let title = format!("Unit of column {}", at + 1);
+                let field = DraftField::ColumnUnit(at);
+                fields.show(ui, field, &title, &mut column.unit, VALUE);
+            }
+        });
+        ui.add_space(4.0);
+        let area = egui::ScrollArea::vertical()
+            .id_salt("rows")
+            .max_height(230.0);
+        area.show(ui, |ui| {
+            for (at, row) in table.rows.iter_mut().enumerate() {
                 line(ui, |ui| {
                     let number = at + 1;
-                    for ((field, title, text), width) in [
-                        (
-                            DraftField::ChoiceLabel(at),
-                            format!("Choice {number}"),
-                            &mut choice.label,
-                        ),
-                        (
-                            DraftField::ChoiceValue(at),
-                            format!("Value {number}"),
-                            &mut choice.value,
-                        ),
-                        (
-                            DraftField::ChoiceUnit(at),
-                            format!("Unit {number}"),
-                            &mut choice.unit,
-                        ),
-                    ]
-                    .into_iter()
-                    .zip(WIDTHS)
-                    {
-                        fields.show(ui, field, &title, text, width);
+                    let title = format!("Choice {number}");
+                    let field = DraftField::ChoiceLabel(at);
+                    fields.show(ui, field, &title, &mut row.label, LABEL);
+                    for (column, value) in row.values.iter_mut().enumerate() {
+                        let title = match columns {
+                            1 => format!("Value {number}"),
+                            _ => format!("Value {number}, column {}", column + 1),
+                        };
+                        let field = DraftField::ChoiceValue(at, column);
+                        fields.show(ui, field, &title, value, VALUE);
                     }
                     ui.spacing_mut().item_spacing.x = 0.0;
                     let tool = |ui: &mut Ui, icon, enabled, name: &str| {
                         let tool = Tool::new(icon, format!("{name} {number}"));
-                        ui.add(tool.icon_only().enabled(enabled))
+                        let size = Vec2::new(26.0, PANEL_ROW_HEIGHT);
+                        ui.add_sized(size, tool.icon_only().enabled(enabled))
                             .on_hover_text(name.trim_end_matches(" choice"))
                             .clicked()
                     };
@@ -1164,21 +1423,27 @@ fn show_choices(ui: &mut Ui, choices: &mut Vec<ChoiceDraft>, fields: &Fields) {
                 });
             }
         });
+    });
     if let Some((from, to)) = moved {
-        choices.swap(from, to);
+        table.rows.swap(from, to);
     }
     if let Some(at) = removed {
-        choices.remove(at);
+        table.rows.remove(at);
     }
-    let add = Tool::new(Icon::Plus, "Add choice").enabled(count < MAX_CONTROL_ROWS);
-    if ui.add(add).clicked() {
-        choices.push(ChoiceDraft {
-            label: format!("Option {}", count + 1),
-            value: (count + 1).to_string(),
-            unit: choices
-                .last()
-                .map_or_else(String::new, |last| last.unit.clone()),
-            selected: false,
-        });
+    if let Some(at) = removed_column {
+        table.remove_column(at);
     }
+    ui.horizontal(|ui| {
+        let row = Tool::new(Icon::Plus, "Add choice").enabled(count < MAX_CONTROL_ROWS);
+        if ui.add(row).clicked() {
+            table.add_row();
+        }
+        let column = Tool::new(Icon::Plus, "Add column").enabled(columns < MAX_CONTROL_COLUMNS);
+        let hint = "With several columns, the result is a vector with one value from each";
+        if ui.add(column).on_hover_text(hint).clicked() {
+            table.add_column();
+        }
+        ui.add_space(6.0);
+        dialog_note(ui, "Cells can be pasted from a spreadsheet.");
+    });
 }

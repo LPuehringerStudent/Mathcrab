@@ -162,13 +162,14 @@ use crate::settings::{
     UnitFormatOverride, ZeroOverZeroPolicy,
 };
 use crate::{
-    Area, ComboRow, ControlKind, ControlRegion, GridSize, HeaderFooterContent, HeaderFooterField,
-    HeaderFooterItem, HeaderFooterRichText, HeaderFooterRun, HeaderFooterRunContent,
-    HeaderFooterSet, ImageContent, ImageFormat, ImageSource, IncludeWorksheet,
-    MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS, MAX_CONTROL_TEXT_LEN, Metadata, Page, PageMargins,
-    PagePresentation, PageViewMode, PlotAxisExpressions, PlotRegion, Position, RadioOption, Region,
-    RegionKind, Settings, Size, SliderOrientation, SolveBlock, SolveBlockChild, SolveBlockRole,
-    TableColumn, TableData, UnitSystem, Worksheet,
+    Area, ChoiceColumn, ChoiceRow, ChoiceStyle, ControlKind, ControlRegion, GridSize,
+    HeaderFooterContent, HeaderFooterField, HeaderFooterItem, HeaderFooterRichText,
+    HeaderFooterRun, HeaderFooterRunContent, HeaderFooterSet, ImageContent, ImageFormat,
+    ImageSource, IncludeWorksheet, MAX_CONTROL_COLUMNS, MAX_CONTROL_LABEL_LEN, MAX_CONTROL_ROWS,
+    MAX_CONTROL_TEXT_LEN, Metadata, Page, PageMargins, PagePresentation, PageViewMode,
+    PlotAxisExpressions, PlotRegion, Position, Region, RegionKind, Settings, Size,
+    SliderOrientation, SolveBlock, SolveBlockChild, SolveBlockRole, TableColumn, TableData,
+    UnitSystem, Worksheet,
 };
 
 /// Literal value of the top-level `format` field.
@@ -1211,39 +1212,112 @@ fn parse_control_index(
     usize::try_from(raw).map_err(|_| validation(field_path, "index is too large for this platform"))
 }
 
-fn parse_control_named_rows(
+/// Read the rows of a control with choices, stored under `key`.
+///
+/// With `columns` every row has a list of values. Without, there is one column
+/// and every row has its own value and unit; the values are converted to the
+/// unit of the first row, because a column has one unit.
+fn parse_choices(
     object: &JsonObject,
+    style: ChoiceStyle,
     key: &str,
     path: &JsonPath<'_>,
-) -> Result<Vec<(String, f64, Option<String>)>, McrabError> {
+) -> Result<ControlKind, McrabError> {
+    check_unknown_fields(
+        object,
+        &[
+            "variable",
+            "label",
+            "hide_name",
+            "kind",
+            "selected",
+            "columns",
+            key,
+        ],
+        path,
+    )?;
+    let selected = parse_control_index(object, "selected", path)?;
     let list_path = child_path(path, key);
-    let value = require_field(object, key, path)?;
-    let array = value
+    let array = require_field(object, key, path)?
         .as_array()
         .ok_or_else(|| validation(list_path, "expected an array of named rows"))?;
-    if array.is_empty() {
-        return Err(validation(list_path, "expected at least one row"));
+    check_choice_count(array.len(), MAX_CONTROL_ROWS, &list_path)?;
+    let mut columns = Vec::new();
+    if let Some(value) = object.get("columns") {
+        let columns_path = child_path(path, "columns");
+        let array = value
+            .as_array()
+            .ok_or_else(|| validation(columns_path, "expected an array of columns"))?;
+        check_choice_count(array.len(), MAX_CONTROL_COLUMNS, &columns_path)?;
+        for (index, entry) in array.iter().enumerate() {
+            let column_path = index_path(&columns_path, index);
+            let column = expect_object(entry, &column_path)?;
+            check_unknown_fields(column, &["title", "unit"], &column_path)?;
+            columns.push(ChoiceColumn {
+                title: require_string(column, "title", &column_path)?.to_string(),
+                unit: parse_control_optional_unit(column, &column_path)?,
+            });
+        }
     }
-    if array.len() > MAX_CONTROL_ROWS {
-        return Err(validation(
-            list_path,
-            format!(
-                "row count {} exceeds maximum {MAX_CONTROL_ROWS}",
-                array.len()
-            ),
-        ));
-    }
+    let plain = columns.is_empty();
     let mut rows = Vec::with_capacity(array.len());
     for (index, entry) in array.iter().enumerate() {
         let row_path = index_path(&list_path, index);
         let row = expect_object(entry, &row_path)?;
-        check_unknown_fields(row, &["label", "value", "unit"], &row_path)?;
         let label = require_string(row, "label", &row_path)?.to_string();
-        let value = require_f64(row, "value", &row_path)?;
-        let unit = parse_control_optional_unit(row, &row_path)?;
-        rows.push((label, value, unit));
+        let values = if plain {
+            check_unknown_fields(row, &["label", "value", "unit"], &row_path)?;
+            let mut value = require_f64(row, "value", &row_path)?;
+            let unit = parse_control_optional_unit(row, &row_path)?;
+            match columns.first() {
+                None => columns.push(ChoiceColumn {
+                    title: String::new(),
+                    unit,
+                }),
+                Some(column) if column.unit != unit => {
+                    value = crate::convert_control_value(
+                        value,
+                        unit.as_deref(),
+                        column.unit.as_deref(),
+                    )
+                    .map_err(|message| validation(child_path(&row_path, "unit"), message))?;
+                }
+                Some(_) => {}
+            }
+            vec![Some(value)]
+        } else {
+            check_unknown_fields(row, &["label", "values"], &row_path)?;
+            let values_path = child_path(&row_path, "values");
+            require_field(row, "values", &row_path)?
+                .as_array()
+                .ok_or_else(|| validation(values_path, "expected an array of values"))?
+                .iter()
+                .map(|value| match value {
+                    JsonValue::Null => Ok(None),
+                    value => (value.as_f64().map(Some))
+                        .ok_or_else(|| validation(values_path, "expected numbers or null")),
+                })
+                .collect::<Result<_, _>>()?
+        };
+        rows.push(ChoiceRow { label, values });
     }
-    Ok(rows)
+    Ok(ControlKind::Choice {
+        style,
+        columns,
+        rows,
+        selected,
+    })
+}
+
+fn check_choice_count(count: usize, max: usize, path: &JsonPath<'_>) -> Result<(), McrabError> {
+    if (1..=max).contains(&count) {
+        Ok(())
+    } else {
+        Err(validation(
+            path,
+            format!("expected 1 to {max} entries, found {count}"),
+        ))
+    }
 }
 
 fn parse_control_region(
@@ -1333,22 +1407,32 @@ fn parse_control_region(
                 },
             })
         }
-        "combobox" => {
-            check_unknown_fields(
-                object,
-                &["variable", "label", "hide_name", "kind", "selected", "rows"],
-                path,
-            )?;
-            let selected = parse_control_index(object, "selected", path)?;
-            let rows = parse_control_named_rows(object, "rows", path)?
-                .into_iter()
-                .map(|(label, value, unit)| ComboRow { label, value, unit })
-                .collect();
+        "combobox" | "listbox" | "radiobutton" => {
+            let (style, key) = match kind {
+                "combobox" => (ChoiceStyle::DropDown, "rows"),
+                "listbox" => (ChoiceStyle::List, "rows"),
+                _ => (ChoiceStyle::Radio, "options"),
+            };
             Ok(ControlRegion {
                 variable,
                 label,
                 hide_name,
-                kind: ControlKind::ComboBox { rows, selected },
+                kind: parse_choices(object, style, key, path)?,
+            })
+        }
+        "button" => {
+            check_unknown_fields(
+                object,
+                &["variable", "label", "hide_name", "kind", "pressed"],
+                path,
+            )?;
+            Ok(ControlRegion {
+                variable,
+                label,
+                hide_name,
+                kind: ControlKind::Button {
+                    pressed: optional_bool(object, "pressed", path)?.unwrap_or(false),
+                },
             })
         }
         "textbox" => {
@@ -1377,31 +1461,6 @@ fn parse_control_region(
                     as_text,
                     unit,
                 },
-            })
-        }
-        "radiobutton" => {
-            check_unknown_fields(
-                object,
-                &[
-                    "variable",
-                    "label",
-                    "hide_name",
-                    "kind",
-                    "selected",
-                    "options",
-                ],
-                path,
-            )?;
-            let selected = parse_control_index(object, "selected", path)?;
-            let options = parse_control_named_rows(object, "options", path)?
-                .into_iter()
-                .map(|(label, value, unit)| RadioOption { label, value, unit })
-                .collect();
-            Ok(ControlRegion {
-                variable,
-                label,
-                hide_name,
-                kind: ControlKind::RadioButton { options, selected },
             })
         }
         other => Err(validation(
@@ -1486,13 +1545,24 @@ fn validate_control_region(control: &ControlRegion, path: &JsonPath<'_>) -> Resu
             }
             validate_control_unit(unit, &child_path(path, "unit"))?;
         }
-        ControlKind::ComboBox { rows, selected } => {
-            if rows.is_empty() || rows.len() > MAX_CONTROL_ROWS {
-                return Err(validation(
-                    child_path(path, "rows"),
-                    format!("expected 1 to {MAX_CONTROL_ROWS} rows"),
-                ));
+        ControlKind::Button { .. } => {}
+        ControlKind::Choice {
+            columns,
+            rows,
+            selected,
+            ..
+        } => {
+            let columns_path = child_path(path, "columns");
+            check_choice_count(columns.len(), MAX_CONTROL_COLUMNS, &columns_path)?;
+            for (index, column) in columns.iter().enumerate() {
+                let column_path = index_path(&columns_path, index);
+                if !column.title.is_empty() {
+                    validate_control_label(&column.title, &child_path(&column_path, "title"))?;
+                }
+                validate_control_unit(&column.unit, &child_path(&column_path, "unit"))?;
             }
+            let rows_path = child_path(path, "rows");
+            check_choice_count(rows.len(), MAX_CONTROL_ROWS, &rows_path)?;
             if *selected >= rows.len() {
                 return Err(validation(
                     child_path(path, "selected"),
@@ -1500,16 +1570,20 @@ fn validate_control_region(control: &ControlRegion, path: &JsonPath<'_>) -> Resu
                 ));
             }
             for (index, row) in rows.iter().enumerate() {
-                let rows_path = child_path(path, "rows");
                 let row_path = index_path(&rows_path, index);
                 validate_control_label(&row.label, &child_path(&row_path, "label"))?;
-                if !row.value.is_finite() {
+                if row.values.len() != columns.len() {
                     return Err(validation(
-                        child_path(&row_path, "value"),
-                        "expected a finite number",
+                        child_path(&row_path, "values"),
+                        format!("expected {} values", columns.len()),
                     ));
                 }
-                validate_control_unit(&row.unit, &child_path(&row_path, "unit"))?;
+                if row.values.iter().flatten().any(|value| !value.is_finite()) {
+                    return Err(validation(
+                        child_path(&row_path, "values"),
+                        "expected finite numbers",
+                    ));
+                }
             }
         }
         ControlKind::TextBox {
@@ -1531,32 +1605,6 @@ fn validate_control_region(control: &ControlRegion, path: &JsonPath<'_>) -> Resu
                 ));
             }
             validate_control_unit(unit, &child_path(path, "unit"))?;
-        }
-        ControlKind::RadioButton { options, selected } => {
-            if options.is_empty() || options.len() > MAX_CONTROL_ROWS {
-                return Err(validation(
-                    child_path(path, "options"),
-                    format!("expected 1 to {MAX_CONTROL_ROWS} options"),
-                ));
-            }
-            if *selected >= options.len() {
-                return Err(validation(
-                    child_path(path, "selected"),
-                    "selected option index is out of range",
-                ));
-            }
-            for (index, option) in options.iter().enumerate() {
-                let options_path = child_path(path, "options");
-                let option_path = index_path(&options_path, index);
-                validate_control_label(&option.label, &child_path(&option_path, "label"))?;
-                if !option.value.is_finite() {
-                    return Err(validation(
-                        child_path(&option_path, "value"),
-                        "expected a finite number",
-                    ));
-                }
-                validate_control_unit(&option.unit, &child_path(&option_path, "unit"))?;
-            }
         }
     }
     Ok(())
@@ -8070,35 +8118,90 @@ impl CanonicalWriter {
                     self.push_json_string(unit, &child_path(path, "unit"))?;
                 }
             }
-            ControlKind::ComboBox { rows, selected } => {
+            ControlKind::Button { pressed } => {
+                self.separate_field(&mut first, field_indent);
+                self.out.push_str("\"pressed\": ");
+                self.push_bool(*pressed);
+            }
+            ControlKind::Choice {
+                style,
+                columns,
+                rows,
+                selected,
+            } => {
                 self.separate_field(&mut first, field_indent);
                 self.out.push_str("\"selected\": ");
                 self.out.push_str(&selected.to_string());
-                self.separate_field(&mut first, field_indent);
-                self.out.push_str("\"rows\": ");
-                let rows_path = child_path(path, "rows");
-                if rows.is_empty() {
-                    self.out.push_str("[]");
-                } else {
-                    self.out.push_str("[\n");
-                    for (index, row) in rows.iter().enumerate() {
+                // One plain column has the short form: a value beside each label.
+                let plain = matches!(columns.as_slice(), [column] if column.title.is_empty())
+                    && rows.iter().all(|row| matches!(row.values[..], [Some(_)]));
+                if !plain {
+                    self.separate_field(&mut first, field_indent);
+                    self.out.push_str("\"columns\": [\n");
+                    let columns_path = child_path(path, "columns");
+                    for (index, column) in columns.iter().enumerate() {
                         if index > 0 {
                             self.out.push_str(",\n");
                         }
-                        let row_path = index_path(&rows_path, index);
+                        let column_path = index_path(&columns_path, index);
                         self.push_indent(field_indent + 1);
-                        self.write_control_named_row(
-                            &row.label,
-                            row.value,
-                            row.unit.as_deref(),
-                            field_indent + 1,
-                            &row_path,
-                        )?;
+                        self.out.push_str("{ \"title\": ");
+                        self.push_json_string(&column.title, &child_path(&column_path, "title"))?;
+                        if let Some(unit) = &column.unit {
+                            self.out.push_str(", \"unit\": ");
+                            self.push_json_string(unit, &child_path(&column_path, "unit"))?;
+                        }
+                        self.out.push_str(" }");
                     }
                     self.out.push('\n');
                     self.push_indent(field_indent);
                     self.out.push(']');
                 }
+                let key = match style {
+                    ChoiceStyle::Radio => "options",
+                    ChoiceStyle::DropDown | ChoiceStyle::List => "rows",
+                };
+                self.separate_field(&mut first, field_indent);
+                self.push_json_string(key, &child_path(path, key))?;
+                self.out.push_str(": [\n");
+                let rows_path = child_path(path, key);
+                for (index, row) in rows.iter().enumerate() {
+                    if index > 0 {
+                        self.out.push_str(",\n");
+                    }
+                    let row_path = index_path(&rows_path, index);
+                    self.push_indent(field_indent + 1);
+                    if let ([column], [Some(value)], true) =
+                        (columns.as_slice(), row.values.as_slice(), plain)
+                    {
+                        self.write_control_named_row(
+                            &row.label,
+                            *value,
+                            column.unit.as_deref(),
+                            field_indent + 1,
+                            &row_path,
+                        )?;
+                        continue;
+                    }
+                    self.out.push_str("{ \"label\": ");
+                    self.push_json_string(&row.label, &child_path(&row_path, "label"))?;
+                    self.out.push_str(", \"values\": [");
+                    for (index, value) in row.values.iter().enumerate() {
+                        if index > 0 {
+                            self.out.push_str(", ");
+                        }
+                        match value {
+                            Some(value) => {
+                                self.push_f64(*value, &child_path(&row_path, "values"))?
+                            }
+                            None => self.out.push_str("null"),
+                        }
+                    }
+                    self.out.push_str("] }");
+                }
+                self.out.push('\n');
+                self.push_indent(field_indent);
+                self.out.push(']');
             }
             ControlKind::TextBox {
                 text,
@@ -8116,36 +8219,6 @@ impl CanonicalWriter {
                     self.separate_field(&mut first, field_indent);
                     self.out.push_str("\"unit\": ");
                     self.push_json_string(unit, &child_path(path, "unit"))?;
-                }
-            }
-            ControlKind::RadioButton { options, selected } => {
-                self.separate_field(&mut first, field_indent);
-                self.out.push_str("\"selected\": ");
-                self.out.push_str(&selected.to_string());
-                self.separate_field(&mut first, field_indent);
-                self.out.push_str("\"options\": ");
-                let options_path = child_path(path, "options");
-                if options.is_empty() {
-                    self.out.push_str("[]");
-                } else {
-                    self.out.push_str("[\n");
-                    for (index, option) in options.iter().enumerate() {
-                        if index > 0 {
-                            self.out.push_str(",\n");
-                        }
-                        let option_path = index_path(&options_path, index);
-                        self.push_indent(field_indent + 1);
-                        self.write_control_named_row(
-                            &option.label,
-                            option.value,
-                            option.unit.as_deref(),
-                            field_indent + 1,
-                            &option_path,
-                        )?;
-                    }
-                    self.out.push('\n');
-                    self.push_indent(field_indent);
-                    self.out.push(']');
                 }
             }
         }
@@ -11479,7 +11552,7 @@ mod tests {
 
     #[test]
     fn control_regions_round_trip_canonically_without_changing_version_zero() {
-        use crate::{ComboRow, ControlKind, ControlRegion, RadioOption, SliderOrientation};
+        use crate::{ChoiceStyle, ControlKind, ControlRegion, SliderOrientation};
         let mut worksheet = Worksheet::new("Controls round trip");
         worksheet.add(
             Position { x: 72.0, y: 72.0 },
@@ -11518,13 +11591,12 @@ mod tests {
                 variable: "profile".into(),
                 label: "Beam profile".into(),
                 hide_name: false,
-                kind: ControlKind::ComboBox {
-                    rows: vec![
-                        ComboRow::new("IPE 100", 10.3, Some("cm^2")),
-                        ComboRow::new("IPE 300", 53.8, Some("cm^2")),
-                    ],
-                    selected: 1,
-                },
+                kind: ControlKind::choice(
+                    ChoiceStyle::DropDown,
+                    Some("cm^2"),
+                    &[("IPE 100", 10.3), ("IPE 300", 53.8)],
+                    1,
+                ),
             }),
         );
         worksheet.add(
@@ -11546,13 +11618,12 @@ mod tests {
                 variable: "material".into(),
                 label: "Material".into(),
                 hide_name: false,
-                kind: ControlKind::RadioButton {
-                    options: vec![
-                        RadioOption::new("Steel", 235.0, Some("MPa")),
-                        RadioOption::new("Titanium", 880.0, Some("MPa")),
-                    ],
-                    selected: 0,
-                },
+                kind: ControlKind::choice(
+                    ChoiceStyle::Radio,
+                    Some("MPa"),
+                    &[("Steel", 235.0), ("Titanium", 880.0)],
+                    0,
+                ),
             }),
         );
         let bytes = to_mcrab_bytes(&worksheet).unwrap();
@@ -11639,8 +11710,86 @@ mod tests {
     }
 
     #[test]
+    fn tables_of_choices_survive_saving_and_short_ones_keep_their_form() {
+        use crate::{ChoiceColumn, ChoiceRow, ChoiceStyle, ControlKind, ControlRegion};
+        let control = |kind| {
+            RegionKind::Control(ControlRegion {
+                variable: "beam".into(),
+                label: String::new(),
+                hide_name: false,
+                kind,
+            })
+        };
+        let column = |title: &str, unit: Option<&str>| ChoiceColumn {
+            title: title.into(),
+            unit: unit.map(str::to_string),
+        };
+        let row = |label: &str, values: &[Option<f64>]| ChoiceRow {
+            label: label.into(),
+            values: values.to_vec(),
+        };
+        let mut worksheet = Worksheet::new("Choices");
+        worksheet.add(
+            Position::default(),
+            control(ControlKind::Choice {
+                style: ChoiceStyle::List,
+                columns: vec![column("A", Some("cm^2")), column("W", None)],
+                rows: vec![
+                    row("IPE 100", &[Some(10.3), Some(34.2)]),
+                    row("IPE 200", &[Some(28.5), None]),
+                ],
+                selected: 1,
+            }),
+        );
+        worksheet.add(
+            Position::default(),
+            control(ControlKind::Choice {
+                style: ChoiceStyle::DropDown,
+                columns: vec![column("", None)],
+                rows: vec![row("only text", &[None])],
+                selected: 0,
+            }),
+        );
+        worksheet.add(
+            Position::default(),
+            control(ControlKind::Button { pressed: true }),
+        );
+        let text = to_mcrab_string(&worksheet).unwrap();
+        let read = from_mcrab_str(&text).unwrap();
+        assert_eq!(read, worksheet);
+        assert_eq!(to_mcrab_string(&read).unwrap(), text);
+
+        // Rows with units of their own share the unit of the first one.
+        let mut mixed = Worksheet::new("Mixed units");
+        let rows = [("short", 5.0), ("long", 2.0)];
+        mixed.add(
+            Position::default(),
+            control(ControlKind::choice(
+                ChoiceStyle::Radio,
+                Some("mm"),
+                &rows,
+                0,
+            )),
+        );
+        let text = to_mcrab_string(&mixed).unwrap();
+        assert!(!text.contains("columns"));
+        let (start, end) = text.split_at(text.rfind("\"mm\"").unwrap());
+        let of = |unit: &str| format!("{start}{}", end.replacen("mm", unit, 1));
+        let read = from_mcrab_str(&of("m")).unwrap();
+        let RegionKind::Control(ControlRegion {
+            kind: ControlKind::Choice { rows, .. },
+            ..
+        }) = &read.regions()[0].kind
+        else {
+            panic!("choices expected");
+        };
+        assert!((rows[1].values[0].unwrap() - 2000.0).abs() < 1e-9);
+        assert!(from_mcrab_str(&of("kg")).is_err());
+    }
+
+    #[test]
     fn control_schema_rejects_invalid_payloads_strictly() {
-        use crate::{ComboRow, ControlKind, ControlRegion, SliderOrientation};
+        use crate::{ChoiceStyle, ControlKind, ControlRegion, SliderOrientation};
 
         let mut worksheet = Worksheet::new("Strict controls");
         worksheet.add(
@@ -11665,13 +11814,12 @@ mod tests {
                 variable: "profile".into(),
                 label: "Profile".into(),
                 hide_name: false,
-                kind: ControlKind::ComboBox {
-                    rows: vec![
-                        ComboRow::new("IPE 100", 10.3, Some("cm^2")),
-                        ComboRow::new("IPE 300", 53.8, Some("cm^2")),
-                    ],
-                    selected: 1,
-                },
+                kind: ControlKind::choice(
+                    ChoiceStyle::DropDown,
+                    Some("cm^2"),
+                    &[("IPE 100", 10.3), ("IPE 300", 53.8)],
+                    1,
+                ),
             }),
         );
         let text = to_mcrab_string(&worksheet).unwrap();

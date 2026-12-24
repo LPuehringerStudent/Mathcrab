@@ -9296,7 +9296,7 @@ impl MathcrabApp {
                     .view
                     .center_horizontally(canvas_rect.width(), widest_page_width);
                 self.sync_zoom_preference();
-            } else if scroll_delta != Vec2::ZERO {
+            } else if scroll_delta != Vec2::ZERO && !control_block::wheel_moves_list(ui) {
                 // A page dragged below its resting position may stay there;
                 // the wheel never pushes it further down.
                 let top = self.model.view.pan().y;

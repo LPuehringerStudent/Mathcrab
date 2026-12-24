@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Drop-downs, list boxes and radio buttons choose a row of a table with one or
+  more value columns, each with a title and a unit. One column gives its value,
+  several give a vector such as area and inertia of the chosen beam, and an
+  empty value gives the text of the row. Cells copied from a spreadsheet can be
+  pasted into the table, with headings such as `A [cm^2]`. New are the list box
+  and a button that calculates again when it is clicked, also when automatic
+  calculation is off (#204).
 - Input controls read `name := [control]` and are set up on the worksheet. A new
   slider, check box, drop-down, input field or radio group starts without a
   name or sample data and opens its settings: name, label, unit, range and step,

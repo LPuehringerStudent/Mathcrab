@@ -103,34 +103,42 @@ impl RibbonTab {
 pub enum InputControlTool {
     /// Numeric slider control.
     Slider,
+    /// Field to type a value into.
+    TextBox,
     /// Boolean/numeric checkbox control.
     CheckBox,
-    /// Named-rows dropdown control.
+    /// Drop-down list.
     ComboBox,
-    /// Numeric text-box control.
-    TextBox,
+    /// List with several visible rows.
+    ListBox,
     /// Mutually exclusive radio-button group.
     RadioButton,
+    /// Push button.
+    Button,
 }
 
 impl InputControlTool {
     /// All input-control tools in Ribbon display order.
     pub const ALL: &'static [Self] = &[
         Self::Slider,
+        Self::TextBox,
         Self::CheckBox,
         Self::ComboBox,
-        Self::TextBox,
+        Self::ListBox,
         Self::RadioButton,
+        Self::Button,
     ];
 
     /// Ribbon button label.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Slider => "Slider",
+            Self::TextBox => "Input field",
             Self::CheckBox => "Check box",
             Self::ComboBox => "Drop-down",
-            Self::TextBox => "Input field",
+            Self::ListBox => "List box",
             Self::RadioButton => "Radio buttons",
+            Self::Button => "Button",
         }
     }
 }
@@ -1357,7 +1365,7 @@ mod tests {
         assert!(RibbonTab::ALL.iter().all(|tab| !tab.is_contextual()));
         assert!(RibbonTab::CONTEXTUAL.iter().all(|tab| tab.is_contextual()));
         assert_eq!(RibbonTab::default(), RibbonTab::Insert);
-        assert_eq!(InputControlTool::ALL.len(), 5);
+        assert_eq!(InputControlTool::ALL.len(), 7);
         for &tool in InputControlTool::ALL {
             assert!(!tool.label().is_empty());
         }

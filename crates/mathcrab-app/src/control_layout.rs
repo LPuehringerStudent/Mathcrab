@@ -4,7 +4,9 @@
 //! the top left corner of the control's block.
 
 use mathcrab_core::{Expr, Statement};
-use mathcrab_document::{ControlKind, ControlRegion, SliderOrientation, control_unit_expr};
+use mathcrab_document::{
+    ChoiceRow, ChoiceStyle, ControlKind, ControlRegion, SliderOrientation, control_unit_expr,
+};
 use mathcrab_render::{LayoutBox, LayoutOptions, LayoutStyle, layout_statement_with_options};
 
 use crate::domain::Size as DisplaySize;
@@ -33,7 +35,8 @@ const SHORTEST_TRACK: f32 = 40.0;
 /// Height of the line with the ends of a slider.
 const ENDS_HEIGHT: f32 = 11.0;
 const LABEL_HEIGHT: f32 = 15.0;
-const CHOICE_HEIGHT: f32 = 18.0;
+/// Height of a row of a list box or radio group.
+pub const CHOICE_HEIGHT: f32 = 18.0;
 /// Side of a check box or radio button.
 pub const MARK_SIZE: f32 = 11.0;
 const KNOB_RADIUS: f32 = 6.0;
@@ -41,6 +44,12 @@ const TRACK_WIDTH: f32 = 4.0;
 /// Width of the arrow at the end of a drop-down.
 pub const ARROW_WIDTH: f32 = 17.0;
 const WIDEST_MENU: f32 = 220.0;
+/// Rows of a list box that was not resized.
+const LIST_ROWS: usize = 5;
+/// Space between the outline of a list box and its rows.
+pub const LIST_EDGE: f32 = 2.0;
+const BUTTON_HEIGHT: f32 = 21.0;
+const BUTTON_WIDTH: f32 = 72.0;
 
 /// Typeset math inside a control.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,6 +71,17 @@ pub struct ControlText {
     pub size: f32,
     /// Drawn in a quieter color.
     pub muted: bool,
+}
+
+/// Visible row of a list box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListRow {
+    /// Place of the row.
+    pub rect: Rect,
+    /// Text of the row.
+    pub text: String,
+    /// This is the chosen row.
+    pub selected: bool,
 }
 
 /// Part of a control that reacts to the pointer.
@@ -103,6 +123,20 @@ pub enum ControlPart {
         /// This is the chosen option.
         selected: bool,
     },
+    /// Box with several rows.
+    List {
+        /// Outline of the box.
+        rect: Rect,
+        /// The rows that fit, around the chosen one.
+        rows: Vec<ListRow>,
+    },
+    /// Push button.
+    Button {
+        /// Outline of the button.
+        rect: Rect,
+        /// Text on it.
+        text: String,
+    },
     /// Drop-down list.
     Menu {
         /// Outline of the drop-down.
@@ -123,6 +157,10 @@ pub enum ControlInk {
     Track,
     /// Chosen, checked and filled parts.
     Accent,
+    /// Behind the text of a chosen row.
+    Chosen,
+    /// Surface of a button.
+    Raised,
 }
 
 /// Simple shape a control is drawn from.
@@ -220,6 +258,23 @@ impl ControlPart {
                 shapes
             }
             Self::Field { rect, .. } => vec![outlined(*rect, 3.0)],
+            Self::Button { rect, .. } => vec![ControlShape::Box {
+                rect: *rect,
+                radius: 4.0,
+                fill: ControlInk::Raised,
+                line: Some(ControlInk::Border),
+            }],
+            Self::List { rect, rows } => {
+                let chosen = rows.iter().filter(|row| row.selected);
+                std::iter::once(outlined(*rect, 3.0))
+                    .chain(chosen.map(|row| ControlShape::Box {
+                        rect: row.rect,
+                        radius: 2.0,
+                        fill: ControlInk::Chosen,
+                        line: None,
+                    }))
+                    .collect()
+            }
             Self::Check { mark, checked, .. } => {
                 if !checked {
                     return vec![outlined(*mark, 2.0)];
@@ -327,15 +382,25 @@ impl ControlPart {
         })
     }
 
-    /// Text drawn inside this part, with the box it has to fit in.
-    pub fn text(&self) -> Option<(&str, Rect)> {
+    /// Texts drawn inside this part, with the boxes they have to fit in.
+    pub fn texts(&self) -> Vec<(&str, Rect)> {
         match self {
-            Self::Field { rect, text } => Some((text, *rect)),
-            Self::Menu { rect, text } => Some((
+            Self::Field { rect, text } => vec![(text, *rect)],
+            Self::Button { rect, text } => {
+                let width = measure_default_text_width(text, CONTROL_TEXT_SIZE) + 2.0 * FIELD_PAD;
+                let left = rect.x + (rect.width - width).max(0.0) / 2.0;
+                let rect = Rect::new(left, rect.y, width.min(rect.width) + 0.1, rect.height);
+                vec![(text, rect)]
+            }
+            Self::Menu { rect, text } => vec![(
                 text,
                 Rect::new(rect.x, rect.y, rect.width - ARROW_WIDTH, rect.height),
-            )),
-            _ => None,
+            )],
+            Self::List { rows, .. } => rows
+                .iter()
+                .map(|row| (row.text.as_str(), row.rect))
+                .collect(),
+            _ => Vec::new(),
         }
     }
 }
@@ -420,25 +485,76 @@ fn body_size(control: &ControlRegion, stretch: (f32, f32)) -> (f32, f32) {
             let label = if label > 0.0 { label + 5.0 } else { 0.0 };
             (MARK_SIZE + label, FIELD_HEIGHT)
         }
-        ControlKind::RadioButton { options, .. } => {
-            let widest = widest(options.iter().map(|option| option.label.as_str()));
+        ControlKind::Button { .. } => {
+            let text = measure_default_text_width(button_text(control), CONTROL_TEXT_SIZE);
+            let natural = (text + 4.0 * FIELD_PAD).max(BUTTON_WIDTH);
             (
-                MARK_SIZE + 5.0 + widest,
-                CHOICE_HEIGHT * options.len() as f32,
+                (natural + stretch.0).max(SMALLEST_FIELD),
+                (BUTTON_HEIGHT + stretch.1).max(BUTTON_HEIGHT),
             )
         }
-        ControlKind::ComboBox { rows, .. } => {
-            let widest = widest(rows.iter().map(|row| row.label.as_str())).min(WIDEST_MENU);
-            let natural = (widest + 2.0 * FIELD_PAD + ARROW_WIDTH).max(TEXT_WIDTH);
-            ((natural + stretch.0).max(SMALLEST_FIELD), FIELD_HEIGHT)
+        ControlKind::Choice { style, rows, .. } => {
+            let widest = (rows.iter())
+                .map(|row| measure_default_text_width(&row.label, CONTROL_TEXT_SIZE))
+                .fold(0.0, f32::max);
+            let text = widest.min(WIDEST_MENU) + 2.0 * FIELD_PAD;
+            match style {
+                ChoiceStyle::DropDown => {
+                    let natural = (text + ARROW_WIDTH).max(TEXT_WIDTH);
+                    ((natural + stretch.0).max(SMALLEST_FIELD), FIELD_HEIGHT)
+                }
+                ChoiceStyle::List => {
+                    let natural = (text + 2.0 * LIST_EDGE).max(TEXT_WIDTH);
+                    let height = CHOICE_HEIGHT * rows.len().min(LIST_ROWS) as f32;
+                    (
+                        (natural + stretch.0).max(SMALLEST_FIELD),
+                        (height + stretch.1).max(CHOICE_HEIGHT) + 2.0 * LIST_EDGE,
+                    )
+                }
+                ChoiceStyle::Radio => (MARK_SIZE + 5.0 + widest, CHOICE_HEIGHT * rows.len() as f32),
+            }
         }
     }
 }
 
-fn widest<'a>(texts: impl Iterator<Item = &'a str>) -> f32 {
-    texts
-        .map(|text| measure_default_text_width(text, CONTROL_TEXT_SIZE))
-        .fold(0.0, f32::max)
+/// Text on a push button.
+fn button_text(control: &ControlRegion) -> &str {
+    if control.label.is_empty() {
+        "Button"
+    } else {
+        &control.label
+    }
+}
+
+/// How many rows of a list box fit into its outline.
+pub fn list_fit(rows: usize, outline: Rect) -> usize {
+    let inside = outline.height - 2.0 * LIST_EDGE;
+    ((inside / CHOICE_HEIGHT + 0.01) as usize).clamp(1, rows.max(1))
+}
+
+/// First visible row of a list box that shows the chosen row and was scrolled
+/// to row `first`.
+pub fn list_start(rows: usize, selected: usize, fit: usize, first: usize) -> usize {
+    first
+        .clamp((selected + 1).saturating_sub(fit), selected)
+        .min(rows.saturating_sub(fit))
+}
+
+/// The rows of a list box inside its outline when `first` is on top.
+pub fn list_rows(rows: &[ChoiceRow], selected: usize, outline: Rect, first: usize) -> Vec<ListRow> {
+    let fit = list_fit(rows.len(), outline);
+    (rows.iter().enumerate().skip(first).take(fit))
+        .map(|(index, row)| ListRow {
+            rect: Rect::new(
+                outline.x + LIST_EDGE,
+                outline.y + LIST_EDGE + CHOICE_HEIGHT * (index - first) as f32,
+                outline.width - 2.0 * LIST_EDGE,
+                CHOICE_HEIGHT,
+            ),
+            text: row.label.clone(),
+            selected: index == selected,
+        })
+        .collect()
 }
 
 /// Lay out `control`. `size` is the size the block was dragged to, if any:
@@ -466,10 +582,16 @@ fn layout_stretched(control: &ControlRegion, stretch: (f32, f32)) -> ControlLayo
         .flatten()
         .map(|math| math.height().0)
         .fold(body_height, f32::max);
-    // A check box has its label beside it, everything else above it.
+    // A check box has its label beside it, a button inside it, and everything
+    // else above it.
     let label = Some(control.label.as_str())
         .filter(|label| !label.is_empty())
-        .filter(|_| !matches!(control.kind, ControlKind::CheckBox { .. }));
+        .filter(|_| {
+            !matches!(
+                control.kind,
+                ControlKind::CheckBox { .. } | ControlKind::Button { .. }
+            )
+        });
     let top = REGION_PADDING + label.map_or(0.0, |_| LABEL_HEIGHT);
     let center = top + tallest / 2.0;
 
@@ -613,27 +735,47 @@ fn body_parts(
                 checked: *checked,
             }]
         }
-        ControlKind::RadioButton { options, selected } => options
-            .iter()
-            .enumerate()
-            .map(|(index, option)| {
-                let y = body.y + CHOICE_HEIGHT * (index as f32 + 0.5);
-                let x = body.x + MARK_SIZE + 5.0;
-                texts.push(text_at(&option.label, x, y, CONTROL_TEXT_SIZE, false));
-                ControlPart::Choice {
-                    mark: mark(y),
-                    rect: Rect::new(body.x, y - CHOICE_HEIGHT / 2.0, body.width, CHOICE_HEIGHT),
-                    index,
-                    selected: index == *selected,
-                }
-            })
-            .collect(),
-        ControlKind::ComboBox { rows, selected } => vec![ControlPart::Menu {
+        ControlKind::Button { .. } => vec![ControlPart::Button {
             rect: body,
-            text: rows
-                .get(*selected)
-                .map_or_else(String::new, |row| row.label.clone()),
+            text: button_text(control).to_string(),
         }],
+        ControlKind::Choice {
+            style,
+            rows,
+            selected,
+            ..
+        } => match style {
+            ChoiceStyle::DropDown => vec![ControlPart::Menu {
+                rect: body,
+                text: rows
+                    .get(*selected)
+                    .map_or_else(String::new, |row| row.label.clone()),
+            }],
+            ChoiceStyle::List => vec![ControlPart::List {
+                rect: body,
+                rows: {
+                    let fit = list_fit(rows.len(), body);
+                    let first = list_start(rows.len(), *selected, fit, 0);
+                    list_rows(rows, *selected, body, first)
+                },
+            }],
+            ChoiceStyle::Radio => rows
+                .iter()
+                .enumerate()
+                .map(|(index, row)| {
+                    let y = body.y + CHOICE_HEIGHT * (index as f32 + 0.5);
+                    let x = body.x + MARK_SIZE + 5.0;
+                    texts.push(text_at(&row.label, x, y, CONTROL_TEXT_SIZE, false));
+                    let top = y - CHOICE_HEIGHT / 2.0;
+                    ControlPart::Choice {
+                        mark: mark(y),
+                        rect: Rect::new(body.x, top, body.width, CHOICE_HEIGHT),
+                        index,
+                        selected: index == *selected,
+                    }
+                })
+                .collect(),
+        },
     }
 }
 
@@ -641,19 +783,28 @@ fn body_parts(
 mod tests {
     use super::*;
     use crate::controls::{
-        checkbox_control, combobox_control, default_choices, radiobutton_control, slider_control,
+        DEFAULT_CHOICES, checkbox_control, choice_control, new_control, slider_control,
         textbox_control,
     };
-    use mathcrab_document::{ComboRow, RadioOption};
+    use crate::ribbon_model::InputControlTool;
 
     fn all_kinds() -> Vec<ControlRegion> {
         vec![
             slider_control("F", "Force", 0.0, 50.0, 1.0, 25.0, Some("kN")),
             crate::controls::vertical_slider_control("p", "", -5.0, 5.0, 1.0, 0.0, Some("N/m^2")),
             checkbox_control("c", "Include wind", true, true),
-            combobox_control("A", "Section", default_choices(ComboRow::new), 1),
+            choice_control(
+                "A",
+                "Section",
+                ChoiceStyle::DropDown,
+                None,
+                &DEFAULT_CHOICES,
+                1,
+            ),
+            choice_control("L", "List", ChoiceStyle::List, None, &DEFAULT_CHOICES, 1),
+            new_control(InputControlTool::Button),
             textbox_control("n", "Count", "12", None),
-            radiobutton_control("m", "", default_choices(RadioOption::new), 0),
+            choice_control("m", "", ChoiceStyle::Radio, None, &DEFAULT_CHOICES, 0),
         ]
     }
 
@@ -663,6 +814,8 @@ mod tests {
             | ControlPart::Field { rect, .. }
             | ControlPart::Check { rect, .. }
             | ControlPart::Choice { rect, .. }
+            | ControlPart::List { rect, .. }
+            | ControlPart::Button { rect, .. }
             | ControlPart::Menu { rect, .. } => *rect,
         }
     }
@@ -714,6 +867,21 @@ mod tests {
             }),
         );
         assert!((wide.size.width - natural.width - 80.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_long_list_shows_the_rows_around_the_chosen_one() {
+        let names: Vec<String> = (0..20).map(|index| format!("Row {index}")).collect();
+        let rows: Vec<_> = names.iter().map(|name| (name.as_str(), 0.0)).collect();
+        for (selected, first) in [(0, "Row 0"), (4, "Row 0"), (12, "Row 8"), (19, "Row 15")] {
+            let control = choice_control("n", "", ChoiceStyle::List, None, &rows, selected);
+            let layout = layout_control(&control, None);
+            let ControlPart::List { rows, .. } = &layout.parts[0] else {
+                panic!("list expected");
+            };
+            assert_eq!((rows.len(), rows[0].text.as_str()), (5, first));
+            assert_eq!(rows.iter().filter(|row| row.selected).count(), 1);
+        }
     }
 
     #[test]

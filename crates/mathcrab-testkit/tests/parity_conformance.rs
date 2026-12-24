@@ -12,10 +12,10 @@ use std::collections::BTreeMap;
 
 use mathcrab_core::{Environment, Statement, Value, ValueError, format_value};
 use mathcrab_document::{
-    Area, CalculationSettings, ComboRow, ControlKind, ControlRegion, GridSize, HeaderFooterField,
-    HeaderFooterItem, HeaderFooterSet, InlineNode, ListKind, NamedTextStyle, Page, PageMargins,
-    PagePresentation, PageViewMode, Paragraph, ParagraphStyle, PlotRegion, Position, RadioOption,
-    Region, RegionKind, RichTextDocument, Settings, Size, SliderOrientation, SolveBlock,
+    Area, CalculationSettings, ChoiceStyle, ControlKind, ControlRegion, GridSize,
+    HeaderFooterField, HeaderFooterItem, HeaderFooterSet, InlineNode, ListKind, NamedTextStyle,
+    Page, PageMargins, PagePresentation, PageViewMode, Paragraph, ParagraphStyle, PlotRegion,
+    Position, Region, RegionKind, RichTextDocument, Settings, Size, SliderOrientation, SolveBlock,
     SolveBlockChild, SolveBlockRole, TableColumn, TableData, TextAlignment, TextRun, TextRunStyle,
     TextScript, UnitSystem, Worksheet, ZeroOverZeroPolicy, from_mcrab_str, to_mcrab_bytes,
     to_mcrab_string,
@@ -408,13 +408,12 @@ fn conformance_worksheet() -> Worksheet {
             variable: "profile".into(),
             label: "Profile".into(),
             hide_name: false,
-            kind: ControlKind::ComboBox {
-                rows: vec![
-                    ComboRow::new("Light", 1.0, Some("kg")),
-                    ComboRow::new("Heavy", 3.5, Some("kg")),
-                ],
-                selected: 1,
-            },
+            kind: ControlKind::choice(
+                ChoiceStyle::DropDown,
+                Some("kg"),
+                &[("Light", 1.0), ("Heavy", 3.5)],
+                1,
+            ),
         },
         ControlRegion {
             variable: "diameter".into(),
@@ -430,13 +429,12 @@ fn conformance_worksheet() -> Worksheet {
             variable: "grade".into(),
             label: "Grade".into(),
             hide_name: false,
-            kind: ControlKind::RadioButton {
-                options: vec![
-                    RadioOption::new("S235", 235.0, Some("MPa")),
-                    RadioOption::new("S355", 355.0, Some("MPa")),
-                ],
-                selected: 0,
-            },
+            kind: ControlKind::choice(
+                ChoiceStyle::Radio,
+                Some("MPa"),
+                &[("S235", 235.0), ("S355", 355.0)],
+                0,
+            ),
         },
     ];
     for (index, control) in controls.into_iter().enumerate() {
