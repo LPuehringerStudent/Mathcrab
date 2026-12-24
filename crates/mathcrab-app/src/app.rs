@@ -571,6 +571,10 @@ fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
         Statement::Define { expr, .. } | Statement::GlobalDefine { expr, .. } => {
             collect_expr_program_names(expr, out);
         }
+        Statement::DefineElements { target, expr } => {
+            collect_expr_program_names(target, out);
+            collect_expr_program_names(expr, out);
+        }
         Statement::DefineFunction { name, params, body } => {
             let _ = name;
             for param in params {
@@ -3135,25 +3139,7 @@ impl MathcrabApp {
                     && *active_id == region.id
                     && self.editor.active_region() == Some(region.id)
                 {
-                    if let MathEditStmt::Define { lhs, .. }
-                    | MathEditStmt::GlobalDefine { lhs, .. } = se.stmt().base()
-                    {
-                        match lhs {
-                            MathEditNode::Token(name) => {
-                                let trimmed = name.trim();
-                                if !trimmed.is_empty() {
-                                    defined.insert(trimmed.to_string());
-                                }
-                            }
-                            MathEditNode::Call { name, .. } => {
-                                let trimmed = name.trim();
-                                if !trimmed.is_empty() {
-                                    defined.insert(trimmed.to_string());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                    defined.extend(se.stmt().defined_name().map(str::to_string));
                     if is_target {
                         let mut locals = HashSet::new();
                         collect_edit_stmt_local_names(se.stmt(), &mut locals);
@@ -3169,13 +3155,7 @@ impl MathcrabApp {
                                 if is_target {
                                     collect_edit_stmt_local_names(se.stmt(), &mut defined);
                                 }
-                                if let MathEditStmt::Define { lhs, .. }
-                                | MathEditStmt::GlobalDefine { lhs, .. } = se.stmt().base()
-                                    && let MathEditNode::Token(name)
-                                    | MathEditNode::Call { name, .. } = lhs
-                                {
-                                    defined.insert(name.trim().to_string());
-                                }
+                                defined.extend(se.stmt().defined_name().map(str::to_string));
                                 None
                             } else {
                                 self.editor.region_last_valid_statement(region.id)

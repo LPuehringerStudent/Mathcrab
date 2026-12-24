@@ -3,6 +3,7 @@
 mod compiled;
 mod derivative;
 mod differential_block;
+mod elements;
 mod equations;
 mod lanes;
 mod quick;
@@ -571,6 +572,7 @@ impl Environment {
                 self.bind(name.clone(), value.clone());
                 Ok(value)
             }
+            Statement::DefineElements { target, expr } => self.define_elements(target, expr),
             Statement::DefineFunction { name, params, body } => {
                 validate_function_signature(name, params)?;
                 let own = NameLabel::base(name);
@@ -605,7 +607,7 @@ impl Environment {
                 }
                 let cleared = stmt.cleared_names();
                 if cleared.is_empty() || self.vars.get("clear").is_some() {
-                    return self.eval(expr);
+                    return self.eval_over_ranges(expr);
                 }
                 for name in cleared {
                     let name = NameLabel::base(name);
@@ -1249,13 +1251,13 @@ impl Environment {
         for index in indices {
             index_values.push(self.eval_in(index, ctx)?);
         }
-        // A matrix of one column is a vector as well.
+        // A matrix of one column or row is a vector as well.
         if let ([index @ Value::Number(_)], Operand::Ref(Value::Matrix(matrix))) =
             (&index_values[..], &target)
-            && matrix.cols == 1
+            && (matrix.cols == 1 || matrix.rows == 1)
         {
             validate_matrix(matrix)?;
-            let index = checked_index(index, "index", matrix.rows, self.origin)?;
+            let index = checked_index(index, "index", matrix.data.len(), self.origin)?;
             return Ok(Operand::borrowed(&matrix.data[index]));
         }
         if let ([row, col], Operand::Ref(Value::Matrix(matrix))) = (&index_values[..], &target)
@@ -1297,8 +1299,10 @@ impl Environment {
             }
             Value::Matrix(matrix) => {
                 validate_matrix(&matrix)?;
-                if let ([index], 1) = (index_values, matrix.cols) {
-                    let index = checked_index(index, "index", matrix.rows, self.origin)?;
+                if let [index] = index_values
+                    && (matrix.cols == 1 || matrix.rows == 1)
+                {
+                    let index = checked_index(index, "index", matrix.data.len(), self.origin)?;
                     return Ok(matrix.data[index].clone());
                 }
                 if index_values.len() != 2 {
@@ -5765,8 +5769,9 @@ fn assign_indexed_value(
                     assignment_index(row, "row")?,
                     assignment_index(col, "column")?,
                 ),
-                // A matrix of one column is a vector as well.
+                // A matrix of one column or row is a vector as well.
                 [index] if matrix.cols == 1 => (assignment_index(index, "index")?, origin),
+                [index] if matrix.rows == 1 => (origin, assignment_index(index, "index")?),
                 _ => {
                     return Err(ValueError::InvalidArgument(format!(
                         "matrix indexing expects 2 indices, got {}",

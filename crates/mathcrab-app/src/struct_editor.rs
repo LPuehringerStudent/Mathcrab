@@ -1478,6 +1478,17 @@ fn lhs_to_statement(lhs: &MathEditNode, rhs_expr: Expr, global: bool) -> Option<
                 body: rhs_expr,
             })
         }
+        _ if !global => {
+            let target = lhs.to_expr()?;
+            let (name, _) = target.element_target()?;
+            if !is_valid_identifier(name) || is_reserved_name(name) {
+                return None;
+            }
+            Some(Statement::DefineElements {
+                target,
+                expr: rhs_expr,
+            })
+        }
         _ => None,
     }
 }
@@ -2662,6 +2673,26 @@ impl MathEditStmt {
         }
     }
 
+    /// The variable, function or array that a definition gives a value to.
+    pub fn defined_name(&self) -> Option<&str> {
+        let (Self::Define { lhs, .. } | Self::GlobalDefine { lhs, .. }) = self.base() else {
+            return None;
+        };
+        let array = match lhs {
+            MathEditNode::Index { target, .. } => target,
+            MathEditNode::Infix {
+                op: InfixKind::MatrixColumn,
+                lhs,
+                ..
+            } => lhs,
+            other => other,
+        };
+        let (MathEditNode::Token(name) | MathEditNode::Call { name, .. }) = array else {
+            return None;
+        };
+        Some(name.trim()).filter(|name| !name.is_empty())
+    }
+
     /// True for evaluations chained behind another statement.
     pub fn is_chain(&self) -> bool {
         matches!(
@@ -3417,6 +3448,10 @@ impl StructEditor {
         let edit_stmt = match stmt {
             Statement::Define { name, expr } => MathEditStmt::Define {
                 lhs: MathEditNode::Token(name.clone()),
+                rhs: MathEditNode::from_expr(expr),
+            },
+            Statement::DefineElements { target, expr } => MathEditStmt::Define {
+                lhs: MathEditNode::from_expr(target),
                 rhs: MathEditNode::from_expr(expr),
             },
             Statement::GlobalDefine { name, expr } => MathEditStmt::GlobalDefine {

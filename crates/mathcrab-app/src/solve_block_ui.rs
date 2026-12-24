@@ -247,6 +247,7 @@ fn parse_constraint(region: &Region) -> Result<ParsedConstraint, String> {
         Statement::Evaluate(expr) => expr,
         Statement::Define { .. }
         | Statement::GlobalDefine { .. }
+        | Statement::DefineElements { .. }
         | Statement::DefineFunction { .. }
         | Statement::SymbolicEval { .. }
         | Statement::SymbolicChain { .. }
@@ -474,6 +475,17 @@ pub fn evaluate_solve_block(
                             existing.1 = value;
                         } else {
                             guess_map.push((name.clone(), value));
+                        }
+                    }
+                    base @ Statement::DefineElements { .. } => {
+                        let name = base.defined_name().unwrap_or_default().to_string();
+                        let value = guess_env
+                            .exec(base)
+                            .map_err(|error| format!("guess `{name}` error: {error}"))?;
+                        if let Some(existing) = guess_map.iter_mut().find(|(n, _)| *n == name) {
+                            existing.1 = value;
+                        } else {
+                            guess_map.push((name, value));
                         }
                     }
                     Statement::Evaluate(_)

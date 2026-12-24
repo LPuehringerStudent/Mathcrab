@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mathcrab_core::{
-    Dimension, Environment, Expr, Number, Statement, UnitInfo, Value, ValueError, lookup_unit_info,
+    Dimension, Environment, Expr, Number, RangeValue, Statement, UnitInfo, Value, ValueError,
+    lookup_unit_info,
 };
 use mathcrab_parser::parse_statement;
 
@@ -186,6 +187,7 @@ pub fn parse_expression(source: &str) -> Result<Expr, PlotError> {
         Statement::Evaluate(expr) => Ok(expr),
         Statement::Define { .. }
         | Statement::GlobalDefine { .. }
+        | Statement::DefineElements { .. }
         | Statement::DefineFunction { .. }
         | Statement::SymbolicEval { .. }
         | Statement::SymbolicChain { .. }
@@ -1607,6 +1609,11 @@ fn input_from_value(
             });
             Ok(InputEval::Labels(texts.collect()))
         }
+        // One column is a vector.
+        Value::Matrix(matrix) if matrix.cols == 1 => {
+            let column = Value::Vector(matrix.data.clone());
+            input_from_value(&column, trace, context, max_points, budget)
+        }
         Value::Matrix(matrix) if matrix.data.len() <= max_points => {
             let mut rows = Vec::with_capacity(matrix.rows);
             for row in matrix.data.chunks(matrix.cols) {
@@ -1747,6 +1754,136 @@ fn eval_against_series(
         out.push(eval_scalar_expr(&local, expr, trace, context, budget)?);
     }
     Ok(out)
+}
+
+/// A coordinate for each point, or `None` where one has no value.
+type PointList = Vec<(Option<Scalar>, Option<Scalar>)>;
+
+/// One point for each value of the range variables in two expressions, in one
+/// list for each value of the outer ranges. `None` without a range variable.
+fn points_over_ranges(
+    env: &Environment,
+    exprs: [&Expr; 2],
+    trace: usize,
+    contexts: [&'static str; 2],
+    max_points: usize,
+    budget: &mut EvalBudget,
+) -> Result<Option<Vec<PointList>>, PlotError> {
+    let mut ranges: Vec<(&str, &RangeValue)> = Vec::new();
+    // The ranges of the first expression run fastest.
+    for expr in [exprs[1], exprs[0]] {
+        for name in expr.mentioned_names() {
+            if let Some(Value::Range(range)) = env.get(name) {
+                ranges.retain(|(known, _)| *known != name);
+                ranges.push((name, range));
+            }
+        }
+    }
+    let Some((_, inner)) = ranges.last() else {
+        return Ok(None);
+    };
+    let inner = inner.len();
+    let total = ranges.iter().fold(1_usize, |total, (_, range)| {
+        total.saturating_mul(range.len())
+    });
+    if total > max_points {
+        return Err(PlotError::LimitExceeded {
+            what: "points per trace",
+            limit: max_points,
+            requested: total,
+        });
+    }
+    let mut local = env.clone();
+    let mut lists = vec![PointList::new(); total / inner.max(1)];
+    for point in 0..total {
+        let mut rest = point;
+        for (name, range) in ranges.iter().rev() {
+            let value = range
+                .element(rest % range.len())
+                .map_err(|err| PlotError::Evaluation {
+                    context: format!("trace {} {name}", trace.saturating_add(1)),
+                    message: err.to_string(),
+                })?;
+            rest /= range.len();
+            local.define((*name).to_string(), value);
+        }
+        let first = eval_scalar_expr(&local, exprs[0], trace, contexts[0], budget)?;
+        let second = eval_scalar_expr(&local, exprs[1], trace, contexts[1], budget)?;
+        lists[point / inner].push((first, second));
+    }
+    Ok(Some(lists))
+}
+
+/// Points for an expression without an `x`: over its range variable, or over
+/// the indices of a vector. `None` for anything else.
+fn without_x(
+    env: &Environment,
+    y_expr: &Expr,
+    trace: usize,
+    max_points: usize,
+    budget: &mut EvalBudget,
+) -> Result<Option<RawSegments>, PlotError> {
+    let is_range = |name: &&str| matches!(env.get(name), Some(Value::Range(_)));
+    if let Some(name) = y_expr.mentioned_names().into_iter().find(is_range) {
+        let x_expr = Expr::Ident(name.to_string());
+        let exprs = [&x_expr, y_expr];
+        let lists = points_over_ranges(env, exprs, trace, ["x", "y"], max_points, budget)?;
+        return lists.map(|lists| segments_of(lists, trace)).transpose();
+    }
+    if y_expr
+        .mentioned_names()
+        .into_iter()
+        .any(|name| env.get(name).is_none())
+    {
+        return Ok(None);
+    }
+    let Ok(InputEval::Series(ys)) = eval_input(env, y_expr, trace, "y", max_points, budget) else {
+        return Ok(None);
+    };
+    let index = |at: usize| {
+        Some(Scalar {
+            value: env.origin() as f64 + at as f64,
+            dim: Dimension::DIMENSIONLESS,
+        })
+    };
+    let xs: Vec<_> = (0..ys.len()).map(index).collect();
+    pair_series(&xs, &ys, trace).map(Some)
+}
+
+/// The variable of an expression next to data: the one of the trace, or the
+/// usual name. Another name without a value is a mistake.
+fn free_variable(
+    trace: &TraceSpec,
+    index: usize,
+    undefined: String,
+    usual: &[&str],
+) -> Result<String, PlotError> {
+    match &trace.parameter {
+        Some(parameter) => Ok(parameter.clone()),
+        None if undefined.is_empty() => Ok(usual[0].to_string()),
+        None if usual.contains(&undefined.as_str()) => Ok(undefined),
+        None => Err(PlotError::Evaluation {
+            context: format!("trace {}", index.saturating_add(1)),
+            message: ValueError::UndefinedVariable(undefined).to_string(),
+        }),
+    }
+}
+
+/// Segments of points, with a gap where a coordinate has no value.
+fn segments_of(lists: Vec<PointList>, trace: usize) -> Result<RawSegments, PlotError> {
+    let mut segments = Vec::new();
+    for list in lists {
+        let (xs, ys): (Vec<_>, Vec<_>) = list.into_iter().unzip();
+        match pair_series(&xs, &ys, trace) {
+            Ok(found) => segments.extend(found),
+            Err(PlotError::NoValidSamples { .. }) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if segments.is_empty() {
+        return Err(PlotError::NoValidSamples { trace });
+    }
+    Ok(segments)
 }
 
 fn pair_series(
@@ -2010,6 +2147,9 @@ fn evaluate_xy_trace_raw(
         }),
         (None, Some(y_source)) => {
             let y_expr = parse_expression(y_source)?;
+            if let Some(segments) = without_x(env, &y_expr, index, max_points, budget)? {
+                return Ok(segments);
+            }
             let axis = &plot.x_axes[trace.x_axis];
             let (param_name, min, max) = function_domain(axis, trace, index)?;
             let unit = axis_unit_info(axis)?;
@@ -2066,6 +2206,16 @@ fn evaluate_xy_trace_raw(
             let y_expr = parse_expression(y_source)?;
             let x_result = eval_input(env, &x_expr, index, "x", max_points, budget);
             let y_result = eval_input(env, &y_expr, index, "y", max_points, budget);
+            // Data that fits together goes first; anything else with a range
+            // variable has one point for each of its values.
+            let is_data = |input: &Result<InputEval, PlotError>| matches!(input, Ok(input) if !matches!(input, InputEval::Undefined(_)));
+            if !(is_data(&x_result) && is_data(&y_result)) {
+                let exprs = [&x_expr, &y_expr];
+                let lists = points_over_ranges(env, exprs, index, ["x", "y"], max_points, budget)?;
+                if let Some(lists) = lists {
+                    return segments_of(lists, index);
+                }
+            }
             match (x_result, y_result) {
                 (Ok(x_input), Ok(y_input)) => {
                     let (x_input, x_labels) = take_labels(x_input);
@@ -2100,26 +2250,14 @@ fn evaluate_xy_trace_raw(
                             Err(PlotError::NoValidSamples { trace: index })
                         }
                         (InputEval::Series(xs), InputEval::Undefined(undefined)) => {
-                            let parameter = trace.parameter.clone().unwrap_or_else(|| {
-                                if undefined.is_empty() {
-                                    "x".to_string()
-                                } else {
-                                    undefined
-                                }
-                            });
+                            let parameter = free_variable(trace, index, undefined, &["x"])?;
                             let ys = eval_against_series(
                                 env, &y_expr, &xs, &parameter, index, "y", budget,
                             )?;
                             pair_series(&xs, &ys, index)
                         }
                         (InputEval::Undefined(undefined), InputEval::Series(ys)) => {
-                            let parameter = trace.parameter.clone().unwrap_or_else(|| {
-                                if undefined.is_empty() {
-                                    "x".to_string()
-                                } else {
-                                    undefined
-                                }
-                            });
+                            let parameter = free_variable(trace, index, undefined, &["x"])?;
                             let xs = eval_against_series(
                                 env, &x_expr, &ys, &parameter, index, "x", budget,
                             )?;
@@ -2338,6 +2476,14 @@ fn evaluate_polar_trace_raw(
             let theta_expr = parse_expression(theta_source)?;
             let r_result = eval_input(env, &r_expr, index, "r", max_points, budget);
             let theta_result = eval_input(env, &theta_expr, index, "theta", max_points, budget);
+            if r_result.is_err() || theta_result.is_err() {
+                let exprs = [&r_expr, &theta_expr];
+                let lists =
+                    points_over_ranges(env, exprs, index, ["r", "theta"], max_points, budget)?;
+                if let Some(lists) = lists {
+                    return segments_of(lists, index);
+                }
+            }
             match (r_result, theta_result) {
                 (Ok(r_input), Ok(theta_input)) => match (r_input, theta_input) {
                     (InputEval::Labels(_) | InputEval::Table(_), _) => Err(PlotError::NonScalar {
@@ -2368,25 +2514,13 @@ fn evaluate_polar_trace_raw(
                         Err(PlotError::NoValidSamples { trace: index })
                     }
                     (InputEval::Undefined(undefined), InputEval::Series(ts)) => {
-                        let parameter = trace.parameter.clone().unwrap_or_else(|| {
-                            if undefined.is_empty() {
-                                "theta".to_string()
-                            } else {
-                                undefined
-                            }
-                        });
+                        let parameter = free_variable(trace, index, undefined, &["theta", "θ"])?;
                         let rs =
                             eval_against_series(env, &r_expr, &ts, &parameter, index, "r", budget)?;
                         pair_series(&rs, &ts, index)
                     }
                     (InputEval::Series(rs), InputEval::Undefined(undefined)) => {
-                        let parameter = trace.parameter.clone().unwrap_or_else(|| {
-                            if undefined.is_empty() {
-                                "theta".to_string()
-                            } else {
-                                undefined
-                            }
-                        });
+                        let parameter = free_variable(trace, index, undefined, &["theta", "θ"])?;
                         let ts = eval_against_series(
                             env,
                             &theta_expr,

@@ -1,5 +1,7 @@
 //! Abstract syntax tree for math regions.
 
+mod names;
+
 use crate::label::NameLabel;
 use crate::program::ProgramStep;
 
@@ -310,6 +312,25 @@ impl Expr {
         Self::operator_call(operator_names::MATRIX_COL, vec![matrix, col])
     }
 
+    /// Name and indices of an expression that may stand left of `:=` to define
+    /// elements of an array: `v[i]`, `M[i, j]` or the column `j` of `M`.
+    pub fn element_target(&self) -> Option<(&str, ElementIndices<'_>)> {
+        match self {
+            Expr::Index { target, indices } => match (&**target, indices.as_slice()) {
+                (Expr::Ident(name), [index]) => Some((name, ElementIndices::One(index))),
+                (Expr::Ident(name), [row, col]) => Some((name, ElementIndices::Two(row, col))),
+                _ => None,
+            },
+            Expr::Call { name, args } if name == operator_names::MATRIX_COL => {
+                match args.as_slice() {
+                    [Expr::Ident(name), col] => Some((name, ElementIndices::Column(col))),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Build a logical xor expression `lhs ⊕ rhs`.
     pub fn xor(lhs: Expr, rhs: Expr) -> Expr {
         Self::operator_call(operator_names::XOR, vec![lhs, rhs])
@@ -445,6 +466,17 @@ pub struct SymbolicKeyword {
     pub arguments: Vec<Expr>,
 }
 
+/// Which elements of an array a definition gives values to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ElementIndices<'a> {
+    /// An element of a vector.
+    One(&'a Expr),
+    /// The row and the column of an element of a matrix.
+    Two(&'a Expr, &'a Expr),
+    /// All elements in a column of a matrix.
+    Column(&'a Expr),
+}
+
 /// A single math region: a variable definition (`x := ...`), a function
 /// definition (`f(x, y) := ...`), a global definition (`x ≡ ...`), a symbolic
 /// evaluation (`expr → keyword ...`), or an evaluation (`x =`).
@@ -462,6 +494,16 @@ pub enum Statement {
         /// Name being defined.
         name: String,
         /// Expression to evaluate eagerly.
+        expr: Expr,
+    },
+    /// Define elements of an array: `v[i] := expr`, `M[i, j] := expr`, or a
+    /// column `matcol(M, j) := expr`, for each value of the range variables
+    /// in the indices. Elements in between that have no value become 0.
+    DefineElements {
+        /// The elements: an [`Expr::Index`] of a name, or a
+        /// [column](Expr::matrix_column) of one.
+        target: Expr,
+        /// Expression evaluated once for each element.
         expr: Expr,
     },
     /// Define a user function with lexical capture at this worksheet point.
@@ -650,12 +692,12 @@ impl Statement {
     /// statements stay as they are.
     pub fn with_shown_value(self, numeric: NumericEval) -> Self {
         match self {
-            Statement::Define { .. } | Statement::GlobalDefine { .. } => {
-                Statement::ShownDefinition {
-                    base: Box::new(self),
-                    numeric,
-                }
-            }
+            Statement::Define { .. }
+            | Statement::GlobalDefine { .. }
+            | Statement::DefineElements { .. } => Statement::ShownDefinition {
+                base: Box::new(self),
+                numeric,
+            },
             Statement::ShownDefinition { base, .. } => Statement::ShownDefinition { base, numeric },
             other => other,
         }
@@ -675,6 +717,7 @@ impl Statement {
         match self {
             Statement::Define { expr, .. }
             | Statement::GlobalDefine { expr, .. }
+            | Statement::DefineElements { expr, .. }
             | Statement::DefineFunction { body: expr, .. }
             | Statement::SymbolicEval { expr, .. }
             | Statement::Evaluate(expr) => expr,
@@ -695,6 +738,10 @@ impl Statement {
                 name: name.clone(),
                 expr,
             },
+            Statement::DefineElements { target, .. } => Statement::DefineElements {
+                target: target.clone(),
+                expr,
+            },
             Statement::DefineFunction { name, params, .. } => Statement::DefineFunction {
                 name: name.clone(),
                 params: params.clone(),
@@ -710,6 +757,7 @@ impl Statement {
             Statement::Define { name, .. }
             | Statement::GlobalDefine { name, .. }
             | Statement::DefineFunction { name, .. } => Some(name),
+            Statement::DefineElements { target, .. } => Some(target.element_target()?.0),
             _ => None,
         }
     }

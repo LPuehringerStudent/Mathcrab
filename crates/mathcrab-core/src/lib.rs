@@ -16,9 +16,10 @@ pub mod stdlib;
 pub mod value;
 
 pub use ast::{
-    BinOp, CompareOp, Expr, IntegralAlgorithm, IterationBounds, LimitDirection, LogicalOp,
-    NumericEval, PRIME_OPERATOR, Statement, SymbolicKeyword, SymbolicParts, SymbolicSpec,
-    is_reserved_name, is_valid_identifier, literal_subscript, prime_derivative_bases, unit_text,
+    BinOp, CompareOp, ElementIndices, Expr, IntegralAlgorithm, IterationBounds, LimitDirection,
+    LogicalOp, NumericEval, PRIME_OPERATOR, Statement, SymbolicKeyword, SymbolicParts,
+    SymbolicSpec, is_reserved_name, is_valid_identifier, literal_subscript, prime_derivative_bases,
+    unit_text,
 };
 pub use calculus::{
     DEFAULT_TOL, INFINITE_BOUND_THRESHOLD, MAX_DERIVATIVE_ORDER, MAX_INTEGRAL_SUBDIVISIONS,

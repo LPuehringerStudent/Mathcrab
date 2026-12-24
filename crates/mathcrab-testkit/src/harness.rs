@@ -315,6 +315,7 @@ fn check_layout_expr_internal(
 fn statement_exprs(statement: &Statement) -> Vec<&Expr> {
     match statement {
         Statement::Define { expr, .. } | Statement::GlobalDefine { expr, .. } => vec![expr],
+        Statement::DefineElements { target, expr } => vec![target, expr],
         Statement::DefineFunction { body, .. } => vec![body],
         Statement::SymbolicEval { expr, keywords, .. } => {
             let mut out = vec![expr];

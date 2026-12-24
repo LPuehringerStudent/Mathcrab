@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Definitions of array elements over range variables: `v[k] := k^2`,
+  `M[i, j] := i + j`, single elements such as `M[4, 5] := 1`, and whole columns.
+  Elements left out are 0, and later elements may use the earlier ones, as in
+  `x[k + 1] := x[k]/2`. They are read from Mathcad worksheets as well (#259).
+- An evaluation with range variables, such as `k^2 =`, shows all its values, and
+  a vector in one row takes one index (#259).
+- XY and polar plots over range variables draw a point for each value, with a
+  line for each value of a second range variable (#259).
 - Fourier, wavelet and signal processing functions: transforms (`dft`, `dftr`,
   `dht`, `dct`, `sintr`, `chirpz`, `stft` and their inverses), wavelets (`wave`,
   `wave2d`, `wavescale`, `cpt`), cepstra, time-frequency distributions
