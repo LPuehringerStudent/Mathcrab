@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Fourier, wavelet and signal processing functions: transforms (`dft`, `dftr`,
+  `dht`, `dct`, `sintr`, `chirpz`, `stft` and their inverses), wavelets (`wave`,
+  `wave2d`, `wavescale`, `cpt`), cepstra, time-frequency distributions
+  (`timecorr`, `timefreq`), windows, noise, correlations and models (`covar`,
+  `lcorr`, `plcorr`, `burg`, `yulew`, `music`), `phase`, `phasecor`, `quantize`
+  and `walsh`. A new group "Digital Filters" has the design of filters
+  (`lowpass`, `remez`, `butter`, `cheby1`, `cheby2`, `bessel`, `iirlow` and
+  others), their use (`response`, `gain`, `grpdelay`, `fftfilt`, `filtfilt`) and
+  changes of the sampling rate (`multirate`, `resample`, `upsample`) (#218).
 - Function analysis in symbolic evaluation: `discontPoints` and `isContinuous`,
   and `localMinima`, `localMaxima`, `localExtrema`, `globalMinima`,
   `globalMaxima` and `globalExtrema`, on the whole range or on an interval. With
@@ -283,6 +292,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place (#196).
 
 ### Changed
+- `pspectrum` and `cspectrum` use the same scale, tapered window and sign of the
+  phase as Mathcad.
 - The keywords `fourier` and `invfourier` use the same sign and the same
   variable `ω` as Mathcad: `exp(-2t)·Φ(t)` becomes `1/(2 - iω)` (#215).
 - `solve` keeps only the solutions that fit the assumptions, and solves systems

@@ -57,9 +57,25 @@ impl Unit {
         Ok(Self { dim, display: None })
     }
 
+    /// This unit times another one.
+    pub(crate) fn times(&self, other: &Self) -> Result<Self, ValueError> {
+        if other.is_plain() {
+            return Ok(self.clone());
+        }
+        let dim = self
+            .dim
+            .checked_mul(other.dim)
+            .ok_or(ValueError::DimensionOverflow)?;
+        Ok(Self { dim, display: None })
+    }
+
     /// `value`, given in SI units, with this unit.
     pub(crate) fn of(&self, value: f64) -> Result<Value, ValueError> {
-        let number = Number::real(value)?;
+        self.of_number(Number::real(value)?)
+    }
+
+    /// `number`, given in SI units, with this unit.
+    pub(crate) fn of_number(&self, number: Number) -> Result<Value, ValueError> {
         if self.dim.is_dimensionless() {
             Ok(Value::Number(number))
         } else {
@@ -70,29 +86,35 @@ impl Unit {
 
 /// Magnitude in SI units and unit of a real number.
 pub(crate) fn real_with_unit(value: &Value) -> Result<(f64, Unit), ValueError> {
-    let (number, dim, display) = match value {
-        Value::Number(number) => (*number, Dimension::DIMENSIONLESS, None),
-        Value::Quantity(quantity) if quantity.is_point() => {
-            return Err(ValueError::InvalidTemperatureOperation);
-        }
-        Value::Quantity(quantity) => (quantity.value, quantity.dim, quantity.display.clone()),
-        Value::Undefined => {
-            return Err(invalid(
-                "the data contains NaN; filterNaN removes the rows that do",
-            ));
-        }
-        other => {
-            return Err(ValueError::TypeMismatch {
-                expected: "a real number",
-                found: other.kind(),
-            });
-        }
-    };
-    match number {
-        Number::Real(x) => Ok((x, Unit { dim, display })),
-        Number::Complex(_) => Err(ValueError::TypeMismatch {
+    match number_with_unit(value)? {
+        (Number::Real(x), unit) => Ok((x, unit)),
+        (Number::Complex(_), _) => Err(ValueError::TypeMismatch {
             expected: "a real number",
             found: value.kind(),
+        }),
+    }
+}
+
+/// Magnitude in SI units and unit of a number.
+pub(crate) fn number_with_unit(value: &Value) -> Result<(Number, Unit), ValueError> {
+    match value {
+        Value::Number(number) => Ok((*number, Unit::plain())),
+        Value::Quantity(quantity) if quantity.is_point() => {
+            Err(ValueError::InvalidTemperatureOperation)
+        }
+        Value::Quantity(quantity) => Ok((
+            quantity.value,
+            Unit {
+                dim: quantity.dim,
+                display: quantity.display.clone(),
+            },
+        )),
+        Value::Undefined => Err(invalid(
+            "the data contains NaN; filterNaN removes the rows that do",
+        )),
+        other => Err(ValueError::TypeMismatch {
+            expected: "a real number",
+            found: other.kind(),
         }),
     }
 }
