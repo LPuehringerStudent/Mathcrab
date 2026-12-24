@@ -123,19 +123,19 @@ fn calculus_program_and_symbolic_regions_evaluate_with_typeset_results() {
     );
     let expand_id = ws.add(
         mathcrab_document::Position { x: 72.0, y: 400.0 },
-        mathcrab_document::RegionKind::Math(math("(x+1)^3 → expand")),
+        mathcrab_document::RegionKind::Math(math("(u+1)^3 → expand")),
     );
     let factor_id = ws.add(
         mathcrab_document::Position { x: 72.0, y: 444.0 },
-        mathcrab_document::RegionKind::Math(math("x^2 - 1 → factor")),
+        mathcrab_document::RegionKind::Math(math("u^2 - 1 → factor")),
     );
     let solve_id = ws.add(
         mathcrab_document::Position { x: 72.0, y: 488.0 },
-        mathcrab_document::RegionKind::Math(math("(x^2 - 1) → solve(x)")),
+        mathcrab_document::RegionKind::Math(math("(u^2 - 1) → solve(u)")),
     );
     let series_id = ws.add(
         mathcrab_document::Position { x: 72.0, y: 532.0 },
-        mathcrab_document::RegionKind::Math(math("exp(x) → series(x, 0, 3)")),
+        mathcrab_document::RegionKind::Math(math("exp(u) → series(u, 0, 3)")),
     );
 
     let regions = mathcrab_app::domain::evaluate_worksheet(&ws);
@@ -157,15 +157,15 @@ fn calculus_program_and_symbolic_regions_evaluate_with_typeset_results() {
 
     let expand = outcome_text(&regions, expand_id);
     assert!(
-        expand.contains("x^3") && expand.contains("3*x^2"),
+        expand.contains("u^3") && expand.contains("3*u^2"),
         "{expand}"
     );
     let factor = outcome_text(&regions, factor_id);
-    assert!(factor == "(x - 1)*(x + 1)", "{factor}");
+    assert!(factor == "(u - 1)*(u + 1)", "{factor}");
     let solve = outcome_text(&regions, solve_id);
     assert!(solve.contains('1') && solve.contains("-1"), "{solve}");
     let series = outcome_text(&regions, series_id);
-    assert!(series.contains("x^2") && series.contains("x^3"), "{series}");
+    assert!(series.contains("u^2") && series.contains("u^3"), "{series}");
 
     // Symbolic results are typeset inside the SymbolicBox next to the arrow.
     for id in [expand_id, factor_id, solve_id, series_id] {

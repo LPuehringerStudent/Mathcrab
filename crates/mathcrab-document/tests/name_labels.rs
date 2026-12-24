@@ -55,7 +55,7 @@ fn symbolic_results_keep_a_unit_apart_from_a_variable() {
     };
     assert_eq!(
         result(format!("m * {METRE} → simplify")),
-        format!("m*{METRE}")
+        format!("5*{METRE}")
     );
     let variable = NameLabel::Variable.apply("x");
     assert_eq!(result(format!("{variable} + x → simplify")), "2*x");

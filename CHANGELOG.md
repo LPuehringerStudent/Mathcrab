@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`Γ(1/2)` is `√π`), derivatives, series, limits, `float`, integrals such as
   `sin(x)/x`, `exp(-x^2)` and `1/ln(x)`, and equations such as `x·e^x = 5`, which
   `solve` answers with `LambertW` (#214).
+- Names defined with `:=` stand for their values in symbolic evaluation, as in
+  Mathcad: after `x := 4`, `x^2 + 2 →` is 18. `explicit` keeps the names, or puts
+  the values of the listed ones in place without calculating:
+  `a·b → explicit, a, b` is `30.7·5.9`. A decimal number gives a decimal result,
+  and `factor` splits a number into its primes.
 - `clear.sym` removes the symbolic value of a variable and keeps the number
   (#214).
 - Symbolic keywords `cauchy` (principal value of an integral), `decomp` (names

@@ -155,7 +155,10 @@ fn decimals() {
 
 #[test]
 fn clear_sym_removes_only_the_symbolic_value() {
-    assert_eq!(worksheet(&["x := 3", "x + 1 -> explicit, x"]).unwrap(), "4");
+    assert_eq!(
+        worksheet(&["x := 3", "x + 1 -> explicit, x"]).unwrap(),
+        "3 + 1"
+    );
     let cleared = worksheet(&["x := 3", "clear.sym(x)", "x + 1 -> explicit, x"]).unwrap();
     assert_eq!(cleared, "x + 1");
 }

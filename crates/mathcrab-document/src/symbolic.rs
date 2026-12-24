@@ -39,26 +39,36 @@ const UNDEFINED: &str = "undefined";
 
 /// Worksheet definitions visible to a symbolic evaluation.
 ///
-/// Scalar definitions (`a := 2`, `b := a + 1`) are used by `explicit`; user
-/// functions (`f(x) := x^2`) and names defined by a symbolic evaluation
-/// (`a := (x + 1)^2 → expand`) are expanded wherever they are used.
+/// Defined names (`a := 2`, `b := a + 1`) and functions (`f(x) := x^2`) stand
+/// for their values. With the keyword `explicit` a name stands for itself
+/// unless it is listed, and then for the definition as it was entered.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SymbolicSeeds {
-    /// Symbolic scalar definitions keyed by name in reading order.
-    pub scalars: BTreeMap<Symbol, SymbolicExpr>,
     /// User-defined worksheet functions keyed by name with parameter names and
     /// the definition body.
     pub functions: BTreeMap<String, (Vec<String>, Expr)>,
-    /// Scalars defined by a symbolic evaluation. They stand for their
-    /// expression without `explicit`.
-    pub expanded: BTreeSet<String>,
     /// Names of units and constants stand for their values, so that
     /// `1 km + 1 m` is `1001·m`. Otherwise they are names like any other.
     pub units_and_constants: bool,
+    /// Definitions of the scalars as they were entered, for `explicit`.
+    entered: BTreeMap<String, Expr>,
     /// Equations defined by `parts := … → decomp, parts`, for `substitute`.
     equations: BTreeMap<String, Vec<(SymbolicExpr, SymbolicExpr)>>,
+    /// Values of the scalars, with the names inside replaced by theirs.
+    values: BTreeMap<String, Known>,
+    /// The values a function definition used, by the name of the function.
+    /// Later definitions do not change the function.
+    captured: BTreeMap<String, BTreeMap<String, Known>>,
     /// Names the worksheet defines. They hide units and constants.
     defined: BTreeSet<String>,
+}
+
+/// Value of a defined name.
+#[derive(Debug, Clone, PartialEq)]
+struct Known {
+    expr: SymbolicExpr,
+    /// Whether a decimal number went into it, which makes results decimal.
+    decimal: bool,
 }
 
 /// A statement whose symbolic evaluation has been carried out.
@@ -140,10 +150,26 @@ impl SymbolicSeeds {
     }
 
     fn remove(&mut self, name: &str) {
-        self.scalars.remove(&symbol(name));
+        self.entered.remove(name);
         self.functions.remove(name);
-        self.expanded.remove(name);
+        self.values.remove(name);
+        self.captured.remove(name);
         self.equations.remove(name);
+    }
+
+    /// Value of a definition, or `None` when symbolic evaluation cannot carry
+    /// it out. The name then stands for itself.
+    fn value_of(&self, expr: &Expr) -> Option<Known> {
+        let context = SymbolicContext::default();
+        [false, true].into_iter().find_map(|approximate| {
+            let mut lowering = Lowering::new(&context, self);
+            lowering.approximate = approximate;
+            let expr = lowering.expression(expr).ok()?;
+            calls_only_known_functions(&expr).then_some(Known {
+                expr,
+                decimal: lowering.decimal,
+            })
+        })
     }
 
     /// Record the definition made by `statement`, resolved before by
@@ -157,8 +183,6 @@ impl SymbolicSeeds {
             let name = NameLabel::base(name).to_string();
             if let Some(equations) = value.equations() {
                 self.equations.insert(name, equations);
-            } else {
-                self.expanded.insert(name);
             }
         }
     }
@@ -166,27 +190,24 @@ impl SymbolicSeeds {
     /// Record a definition for the symbolic evaluations after it. Statements
     /// that define nothing are ignored.
     pub fn define(&mut self, statement: &Statement) {
+        // `x := x + 1` uses the value before it.
+        let value = match statement {
+            Statement::Define { expr, .. } | Statement::GlobalDefine { expr, .. } => {
+                self.value_of(expr)
+            }
+            _ => None,
+        };
         if let Some(name) = statement.defined_name() {
             self.hide(name);
         }
         match statement {
             Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
                 let name = NameLabel::base(name);
-                self.expanded.remove(name);
-                self.equations.remove(name);
-                let symbol = Symbol::new(name);
-                self.functions.remove(name);
-                let definition = expr_to_symbolic_text(expr)
-                    .ok()
-                    .and_then(|text| parse_symbolic(&text).ok());
-                match definition {
-                    Some(definition) => {
-                        self.scalars.insert(symbol, definition);
-                    }
-                    None => {
-                        self.scalars.remove(&symbol);
-                    }
+                self.remove(name);
+                if let Some(value) = value {
+                    self.values.insert(name.to_string(), value);
                 }
+                self.entered.insert(name.to_string(), expr.clone());
             }
             Statement::DefineFunction { name, params, body } => {
                 let name = NameLabel::base(name);
@@ -194,7 +215,14 @@ impl SymbolicSeeds {
                 let params = params
                     .iter()
                     .map(|param| NameLabel::base(param).to_string())
+                    .collect::<Vec<_>>();
+                let captured: BTreeMap<_, _> = self
+                    .values
+                    .iter()
+                    .filter(|(name, _)| !params.contains(name) && mentions(body, name))
+                    .map(|(name, value)| (name.clone(), value.clone()))
                     .collect();
+                self.captured.insert(name.to_string(), captured);
                 self.functions
                     .insert(name.to_string(), (params, body.clone()));
             }
@@ -232,6 +260,8 @@ struct Item {
     rhs: Option<SymbolicExpr>,
     /// How sums are written on the worksheet.
     order: TermOrder,
+    /// Text that stands for the expression where it must not be reduced.
+    entered: Option<String>,
 }
 
 impl From<SymbolicExpr> for Item {
@@ -240,6 +270,7 @@ impl From<SymbolicExpr> for Item {
             lhs,
             rhs: None,
             order: TermOrder::default(),
+            entered: None,
         }
     }
 }
@@ -253,6 +284,7 @@ impl Item {
             lhs: f(self.lhs)?,
             rhs: self.rhs.map(f).transpose()?,
             order: self.order,
+            entered: None,
         })
     }
 
@@ -290,6 +322,9 @@ impl Item {
     fn render(&self, leaf: Leaf) -> String {
         if self.contains_symbol(&Symbol::new(UNDEFINED)) {
             return UNDEFINED.to_string();
+        }
+        if let Some(text) = &self.entered {
+            return text.clone();
         }
         match &self.rhs {
             Some(rhs) => format!(
@@ -447,12 +482,28 @@ pub fn evaluate_symbolic(
     keywords: &[SymbolicKeyword],
     seeds: &SymbolicSeeds,
 ) -> Result<SymbolicValue, String> {
-    let mut context = SymbolicContext::default();
-    for (symbol, definition) in &seeds.scalars {
-        // A definition beyond the engine's limits only disables `explicit`.
-        let _ = context.define(symbol, definition.clone());
+    let mut decimal = false;
+    let exact = evaluate_with(expr, keywords, seeds, false, &mut decimal);
+    if exact.is_err() && decimal {
+        // Constants such as 6.626e-34 outgrow exact numbers.
+        return evaluate_with(expr, keywords, seeds, true, &mut decimal).or(exact);
     }
+    exact
+}
+
+/// `decimal` tells whether a decimal number is involved. With `approximate`
+/// such numbers are not turned into fractions for the calculation.
+fn evaluate_with(
+    expr: &Expr,
+    keywords: &[SymbolicKeyword],
+    seeds: &SymbolicSeeds,
+    approximate: bool,
+    decimal: &mut bool,
+) -> Result<SymbolicValue, String> {
+    let mut context = SymbolicContext::default();
     let steps = stack(keywords)?;
+    let listed = with_listed_definitions(expr, &steps, seeds);
+    let expr = listed.as_ref().unwrap_or(expr);
     // An operator inside the expression may need the assumptions, wherever
     // the statement gives them.
     for step in steps.iter().filter(|step| step.name == "assume") {
@@ -462,6 +513,10 @@ pub fn evaluate_symbolic(
     lowering.principal_value = steps
         .iter()
         .any(|step| step.name == "cauchy" || step.has("cauchy"));
+    lowering.approximate = approximate;
+    lowering.keeps_names = steps
+        .iter()
+        .any(|step| step.name == "explicit" || step.has("explicit"));
     // `solve, x` is about `x` itself, whatever it is defined as.
     for argument in steps.iter().flat_map(|step| &step.arguments) {
         match argument {
@@ -474,22 +529,56 @@ pub fn evaluate_symbolic(
             _ => {}
         }
     }
-    let mut current = lowering.value(expr)?;
+    let lowered = lowering.value(expr);
     let evaluated_operator = lowering.evaluated_operator;
+    *decimal = lowering.decimal
+        || steps
+            .iter()
+            .any(|step| step.name == "substitute" && step.arguments.iter().any(|a| has_decimal(a)));
+    let mut current = lowered?;
+    // A decimal number makes the whole result decimal, unless a keyword asks
+    // for another form.
+    let finish = |context: &SymbolicContext, value: SymbolicValue| {
+        let formed = steps
+            .iter()
+            .any(|step| matches!(step.name, "float" | "confrac"));
+        if !*decimal || formed {
+            return Ok(value);
+        }
+        value.try_map(|expr| context.float(&expr, None, &NoCancel).map_err(text))
+    };
     if lowering.principal_value && !lowering.evaluated_integral {
         return Err("cauchy needs an integral with limits".into());
     }
     let raw = steps.iter().any(|step| step.has("raw"));
-    let changes_nothing = |step: &Step<'_>| matches!(step.name, "assume" | "cauchy");
+    let changes_nothing = |step: &Step<'_>| matches!(step.name, "assume" | "cauchy" | "explicit");
+    if let (
+        [
+            Step {
+                name: "explicit", ..
+            },
+        ],
+        Some(text),
+    ) = (steps.as_slice(), entered_text(expr, 0))
+    {
+        // The values are shown in place, without calculating.
+        if let Shape::Single(item) = &mut current.0 {
+            item.entered = Some(text);
+        }
+        return Ok(current);
+    }
     if steps.iter().all(changes_nothing) {
         if evaluated_operator {
-            return if raw {
-                Ok(current)
+            let shown = if raw {
+                current
             } else {
-                present(&context, current)
+                present(&context, current)?
             };
+            return finish(&context, shown);
         }
-        return current.try_map(|expr| Ok(context.simplify(&expr, &NoCancel).map_err(text)?.expr));
+        let simplified =
+            current.try_map(|expr| Ok(context.simplify(&expr, &NoCancel).map_err(text)?.expr))?;
+        return finish(&context, simplified);
     }
     for step in &steps {
         if changes_nothing(step) {
@@ -505,7 +594,7 @@ pub fn evaluate_symbolic(
             current = present(&context, current)?;
         }
     }
-    Ok(current)
+    finish(&context, current)
 }
 
 /// Shorten computed results for display. An expression outside the limits of
@@ -576,6 +665,16 @@ fn apply(
     match step.name {
         "solve" => return solve(context, &current, step),
         "decomp" => return decomp::decompose(current, step),
+        "factor" if step.arguments.is_empty() => {
+            if let SymbolicValue(Shape::Single(item)) = &current
+                && let (SymbolicExpr::Exact(number), None) = (&item.lhs, &item.rhs)
+                && let Some(text) = prime_factors(*number)
+            {
+                let mut item = item.clone();
+                item.entered = Some(text);
+                return Ok(SymbolicValue(Shape::Single(item)));
+            }
+        }
         "using" => return rename_generated(context, current, step),
         "substitute" => {
             if let Some(equations) = named_equations(step, seeds)? {
@@ -696,7 +795,7 @@ fn named_equations(
             found.extend_from_slice(equations);
             continue;
         };
-        let origin = match seeds.scalars.get(&Symbol::new("ORIGIN")) {
+        let origin = match seeds.values.get("ORIGIN").map(|known| &known.expr) {
             Some(SymbolicExpr::Exact(origin)) => origin.as_integer().unwrap_or(0),
             _ => 0,
         };
@@ -1262,6 +1361,14 @@ struct Lowering<'a> {
     evaluated_integral: bool,
     /// Integrals over a pole have their Cauchy principal value.
     principal_value: bool,
+    /// Defined names stand for themselves (`explicit`).
+    keeps_names: bool,
+    /// Values for the body of the function being expanded.
+    scopes: Vec<&'a BTreeMap<String, Known>>,
+    /// Whether a decimal number was met.
+    decimal: bool,
+    /// Decimal numbers stay floating-point numbers.
+    approximate: bool,
 }
 
 impl<'a> Lowering<'a> {
@@ -1275,6 +1382,10 @@ impl<'a> Lowering<'a> {
             evaluated_operator: false,
             evaluated_integral: false,
             principal_value: false,
+            keeps_names: false,
+            scopes: Vec::new(),
+            decimal: false,
+            approximate: false,
         }
     }
 
@@ -1378,6 +1489,7 @@ impl<'a> Lowering<'a> {
                 lhs: self.expression(lhs)?,
                 rhs: Some(self.expression(rhs)?),
                 order: TermOrder::default(),
+                entered: None,
             }),
             other => self.expression(other).map(Item::from),
         }
@@ -1427,6 +1539,17 @@ impl<'a> Lowering<'a> {
         expr: &Expr,
         operands: &mut Vec<(SymbolicExpr, SymbolicExpr)>,
     ) -> Result<Option<Expr>, String> {
+        if let Expr::Number(number) = expr
+            && number.fract() != 0.0
+        {
+            self.decimal = true;
+            if self.approximate {
+                let name = self.placeholder();
+                let value = SymbolicExpr::approx(*number).map_err(text)?;
+                operands.push((SymbolicExpr::symbol(name.as_str()), value));
+                return Ok(Some(Expr::Ident(name)));
+            }
+        }
         if let Some(value) = self.evaluate_operator(expr)? {
             let name = self.placeholder();
             operands.push((SymbolicExpr::symbol(name.as_str()), value));
@@ -1551,10 +1674,16 @@ impl<'a> Lowering<'a> {
             }
             Expr::Ident(name)
                 if let name = meaning(name)
-                    && self.seeds.expanded.contains(name)
-                    && !self.bound.iter().any(|bound| bound == name) =>
+                    && !self.keeps_names
+                    && !self.bound.iter().any(|bound| bound == name)
+                    && let Some(known) = self.known(name) =>
             {
-                return Ok(self.seeds.scalars.get(&symbol(name)).cloned());
+                self.decimal |= known.decimal;
+                if known.decimal && self.approximate {
+                    let value = self.context.float(&known.expr, None, &NoCancel);
+                    return value.map(Some).map_err(text);
+                }
+                return Ok(Some(known.expr.clone()));
             }
             Expr::Ident(name) => {
                 let base = NameLabel::base(name);
@@ -1570,6 +1699,12 @@ impl<'a> Lowering<'a> {
         };
         self.evaluated_operator = true;
         Ok(Some(value))
+    }
+
+    /// Value of a name here.
+    fn known(&self, name: &str) -> Option<&'a Known> {
+        let values = self.scopes.last().copied().unwrap_or(&self.seeds.values);
+        values.get(name)
     }
 
     fn derivative_order(&mut self, order: &Expr) -> Result<u32, String> {
@@ -1627,6 +1762,10 @@ impl<'a> Lowering<'a> {
         let Some((params, body)) = seeds.functions.get(name) else {
             return Ok(None);
         };
+        // `explicit` has put the listed functions in place already.
+        if self.keeps_names {
+            return Ok(None);
+        }
         if params.len() != args.len() || self.expanding.iter().any(|active| active == name) {
             return Ok(None);
         }
@@ -1635,7 +1774,12 @@ impl<'a> Lowering<'a> {
             .map(|arg| self.expression(arg))
             .collect::<Result<Vec<_>, _>>()?;
         self.expanding.push(name.to_string());
+        let scope = seeds.captured.get(name);
+        self.scopes.extend(scope);
         let expanded = self.expand_body(params, body, args, &arguments);
+        if scope.is_some() {
+            self.scopes.pop();
+        }
         self.expanding.pop();
         expanded.map(Some)
     }
@@ -1758,6 +1902,218 @@ fn bind(expr: &Expr, bindings: &BTreeMap<&str, &Expr>) -> Option<Expr> {
         Expr::Number(_) | Expr::Bool(_) => expr.clone(),
         _ => return None,
     })
+}
+
+/// Prime factors of a number, such as `2^2*3/5`. `None` when it has a factor
+/// too large to find.
+fn prime_factors(number: ExactRational) -> Option<String> {
+    let product = |value: i128| {
+        let mut rest = value.unsigned_abs();
+        let mut factors = Vec::new();
+        let mut divisor = 2_u128;
+        while divisor * divisor <= rest {
+            if divisor > 1_000_000 {
+                return None;
+            }
+            let mut power = 0;
+            while rest.is_multiple_of(divisor) {
+                rest /= divisor;
+                power += 1;
+            }
+            match power {
+                0 => {}
+                1 => factors.push(divisor.to_string()),
+                power => factors.push(format!("{divisor}^{power}")),
+            }
+            divisor += if divisor == 2 { 1 } else { 2 };
+        }
+        if rest != 1 || factors.is_empty() {
+            factors.push(rest.to_string());
+        }
+        Some(factors)
+    };
+    let above = product(number.numerator_i128())?;
+    let sign = if number.is_negative() { "-" } else { "" };
+    let above = format!("{sign}{}", above.join("*"));
+    if number.is_integer() {
+        return Some(above);
+    }
+    let below = product(number.denominator_i128())?;
+    Some(match below.as_slice() {
+        [one] => format!("{above}/{one}"),
+        many => format!("{above}/({})", many.join("*")),
+    })
+}
+
+/// `expr` with the names listed behind `explicit` replaced by their
+/// definitions as entered, or `None` when there is nothing to replace.
+fn with_listed_definitions(expr: &Expr, steps: &[Step<'_>], seeds: &SymbolicSeeds) -> Option<Expr> {
+    let mut listed = BTreeSet::new();
+    for argument in steps
+        .iter()
+        .filter(|step| step.name == "explicit")
+        .flat_map(|step| &step.arguments)
+    {
+        match argument {
+            Expr::Ident(name) if name == "ALL" => {
+                let names = seeds.entered.keys().chain(seeds.functions.keys());
+                listed.extend(names.map(String::as_str));
+            }
+            Expr::Ident(name) => {
+                listed.insert(meaning(name));
+            }
+            _ => {}
+        }
+    }
+    let mut result: Option<Expr> = None;
+    // A definition can use other listed names, but a name is replaced once.
+    while !listed.is_empty() {
+        let current = result.as_ref().unwrap_or(expr);
+        let round: Vec<_> = listed
+            .iter()
+            .copied()
+            .filter(|name| mentions(current, name) || calls(current, name))
+            .collect();
+        let bindings: BTreeMap<_, _> = round
+            .iter()
+            .filter_map(|name| Some((*name, seeds.entered.get(*name)?)))
+            .collect();
+        if round.is_empty() {
+            break;
+        }
+        let mut next = bind(current, &bindings)?;
+        for name in &round {
+            if let Some((params, body)) = seeds.functions.get(*name) {
+                next = with_function_body(&next, name, params, body)?;
+            }
+        }
+        result = Some(next);
+        for name in round {
+            listed.remove(name);
+        }
+    }
+    result
+}
+
+/// Whether `expr` calls the function `name` outside of an operator.
+fn calls(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::Call { name: found, args } => {
+            meaning(found) == name || args.iter().any(|arg| calls(arg, name))
+        }
+        Expr::Neg(inner) => calls(inner, name),
+        Expr::Binary { lhs, rhs, .. } | Expr::Compare { lhs, rhs, .. } => {
+            calls(lhs, name) || calls(rhs, name)
+        }
+        _ => false,
+    }
+}
+
+/// `expr` with every call of `name` replaced by the body of the function.
+fn with_function_body(expr: &Expr, name: &str, params: &[String], body: &Expr) -> Option<Expr> {
+    let inside = |expr: &Expr| with_function_body(expr, name, params, body);
+    let boxed = |expr: &Expr| inside(expr).map(Box::new);
+    Some(match expr {
+        Expr::Call { name: found, args } => {
+            let args = args.iter().map(inside).collect::<Option<Vec<_>>>()?;
+            if meaning(found) == name && args.len() == params.len() {
+                bind(
+                    body,
+                    &params.iter().map(String::as_str).zip(&args).collect(),
+                )?
+            } else {
+                Expr::Call {
+                    name: found.clone(),
+                    args,
+                }
+            }
+        }
+        Expr::Neg(inner) => Expr::Neg(boxed(inner)?),
+        Expr::Binary { op, lhs, rhs } => Expr::Binary {
+            op: *op,
+            lhs: boxed(lhs)?,
+            rhs: boxed(rhs)?,
+        },
+        Expr::Compare { op, lhs, rhs } => Expr::Compare {
+            op: *op,
+            lhs: boxed(lhs)?,
+            rhs: boxed(rhs)?,
+        },
+        other => other.clone(),
+    })
+}
+
+/// Worksheet text of an expression exactly as entered, or `None` for forms
+/// that are not written on one line. `outside` is the binding strength of the
+/// operator around it.
+fn entered_text(expr: &Expr, outside: u8) -> Option<String> {
+    let (text, strength) = match expr {
+        // The debug form writes small and large numbers with an exponent.
+        Expr::Number(value) => (format!("{value:?}").trim_end_matches(".0").to_string(), 5),
+        Expr::Ident(name) => (name.clone(), 5),
+        Expr::Neg(inner) => (format!("-{}", entered_text(inner, 2)?), 1),
+        Expr::Binary { op, lhs, rhs } => {
+            // Strength, and what each side needs to go without parentheses.
+            let (symbol, strength, left, right) = match op {
+                BinOp::Add => (" + ", 1, 1, 1),
+                BinOp::Sub => (" - ", 1, 1, 2),
+                BinOp::Mul => ("*", 2, 2, 2),
+                BinOp::Div => ("/", 2, 2, 3),
+                BinOp::Pow => ("^", 4, 5, 4),
+            };
+            let (lhs, rhs) = (entered_text(lhs, left)?, entered_text(rhs, right)?);
+            (format!("{lhs}{symbol}{rhs}"), strength)
+        }
+        Expr::Compare {
+            op: CompareOp::Eq,
+            lhs,
+            rhs,
+        } => (
+            format!("{} == {}", entered_text(lhs, 1)?, entered_text(rhs, 1)?),
+            0,
+        ),
+        Expr::Call { name, args } => {
+            let args: Option<Vec<_>> = args.iter().map(|arg| entered_text(arg, 0)).collect();
+            (format!("{name}({})", args?.join(", ")), 5)
+        }
+        _ => return None,
+    };
+    Some(if strength < outside {
+        format!("({text})")
+    } else {
+        text
+    })
+}
+
+/// Whether every call in `expr` is of a function the engine works with.
+fn calls_only_known_functions(expr: &SymbolicExpr) -> bool {
+    match expr {
+        SymbolicExpr::Call { function, args } => {
+            mathcrab_symbolic::is_known_function(&function.name())
+                && args.iter().all(calls_only_known_functions)
+        }
+        SymbolicExpr::Add(children) | SymbolicExpr::Mul(children) => {
+            children.iter().all(calls_only_known_functions)
+        }
+        SymbolicExpr::Pow { base, exponent } => {
+            calls_only_known_functions(base) && calls_only_known_functions(exponent)
+        }
+        SymbolicExpr::Quantity { magnitude, .. } => calls_only_known_functions(magnitude),
+        _ => true,
+    }
+}
+
+/// Whether a keyword argument contains a decimal number.
+fn has_decimal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(value) => value.fract() != 0.0,
+        Expr::Neg(inner) => has_decimal(inner),
+        Expr::Binary { lhs, rhs, .. } | Expr::Compare { lhs, rhs, .. } => {
+            has_decimal(lhs) || has_decimal(rhs)
+        }
+        Expr::Call { args, .. } => args.iter().any(has_decimal),
+        _ => false,
+    }
 }
 
 /// Whether `name` may occur in `expr`; unknown forms count as mentioning it.
