@@ -1454,6 +1454,73 @@ fn pdf_xref_trailer_and_page_tree_are_consistent_for_mixed_page_sizes() {
     assert_eq!(texts, ["page alpha", "page beta", "page gamma"]);
 }
 
+/// Hints such as `type math…` belong to the screen. No export and no saved
+/// file may contain them, or the old content of a block that was emptied.
+#[test]
+fn empty_blocks_leave_nothing_in_any_export_or_saved_file() {
+    let dir = temp_dir("empty-blocks");
+    let mut worksheet = Worksheet::new("Hints");
+    let at = |y| Position { x: 90.0, y };
+    worksheet.add(at(90.0), RegionKind::Text("Kept".into()));
+    let emptied = worksheet.add(
+        at(130.0),
+        RegionKind::Math(mathcrab_parser::parse_statement("oldname := 4711").unwrap()),
+    );
+    worksheet.add(at(170.0), RegionKind::Text(String::new()));
+    worksheet.add(
+        at(210.0),
+        RegionKind::RichText(mathcrab_document::RichTextDocument::default()),
+    );
+    worksheet.add(
+        at(250.0),
+        RegionKind::Plot(mathcrab_document::PlotRegion::new(
+            mathcrab_plot::Plot::default(),
+        )),
+    );
+    let sheet = dir.join("sheet.mcrab");
+    fs::write(&sheet, to_mcrab_string(&worksheet).unwrap()).unwrap();
+    let mut app = app_in(&dir, Some(sheet.clone()));
+
+    let live = app.document().worksheet.clone();
+    assert!(app.editor_mut().open_region(&live, emptied));
+    app.editor_mut().select_all();
+    app.editor_mut().backspace();
+    assert_eq!(app.editor().region_source(emptied), Some(""));
+
+    let check = |text: &str, what: &str| {
+        assert!(text.contains("Kept"), "{what}: {text}");
+        for hint in ["type", "math…", "…", "oldname", "4711", "y(x)", "▯"] {
+            assert!(!text.contains(hint), "{what} shows {hint:?}: {text}");
+        }
+    };
+    let pdf_text = |app: &mut MathcrabApp| {
+        let bytes = app.export_pdf_bytes(PageSelection::AllPages).unwrap();
+        parse_pdf(bytes).pages()[0].content.joined_text()
+    };
+    check(&pdf_text(&mut app), "PDF while editing");
+    app.editor_mut().close_region();
+    check(&pdf_text(&mut app), "PDF after leaving");
+
+    let (html, rtf) = (dir.join("sheet.html"), dir.join("sheet.rtf"));
+    assert!(app.export_html_to_path(&html));
+    assert!(app.export_rtf_to_path(&rtf));
+    for path in [&html, &rtf] {
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.contains("Kept"));
+        assert!(
+            !text.contains("oldname") && !text.contains("math…"),
+            "{text}"
+        );
+    }
+
+    assert!(app.save_to_path(&sheet));
+    // The block on screen stays, only the file leaves it out.
+    assert_eq!(app.editor().region_source(emptied), Some(""));
+    let mut reopened = app_in(&dir, Some(sheet.clone()));
+    assert!(reopened.document().worksheet.region(emptied).is_none());
+    check(&pdf_text(&mut reopened), "PDF after reopening");
+}
+
 #[test]
 fn pdf_leaves_out_the_hidden_parts_of_a_symbolic_result() {
     let text = |source: &str| {

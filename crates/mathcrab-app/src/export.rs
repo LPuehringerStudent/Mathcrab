@@ -1532,14 +1532,13 @@ fn draw_region(
             source,
             layout,
             outcome,
-            editing,
             result_embedded,
             look,
             ..
         } => {
-            // An empty region being edited only shows the UI placeholder;
-            // keep that chrome out of exported documents.
-            if *editing && source.trim().is_empty() {
+            // An empty block only shows a hint, which is not part of the
+            // document.
+            if source.trim().is_empty() {
                 return Ok(());
             }
             let block = Rect::new(pos_x, pos_y, region.bounds.width, region.bounds.height);

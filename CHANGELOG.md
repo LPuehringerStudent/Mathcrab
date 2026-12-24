@@ -250,6 +250,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Empty blocks leave nothing on paper. The hint `type math…` is no longer in a
+  PDF or a print, and an equation that was emptied no longer comes back with
+  its old content in a saved, HTML or RTF file (#192).
 - A plot, table or text block keeps its size when it moves into or out of an
   area, and the size is saved with the file (#190).
 - The result of a solve block is shown behind the solver instead of being cut

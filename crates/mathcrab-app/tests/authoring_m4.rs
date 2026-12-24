@@ -13,7 +13,6 @@ use mathcrab_app::domain::{EvalOutcome, RegionDisplayKind};
 use mathcrab_app::prefs::load_preferences;
 use mathcrab_app::startup::StartupOptions;
 use mathcrab_app::worksheet_authoring::{MOVE_STEP_PT, RESIZE_STEP_PT, RegionTool};
-use mathcrab_core::Statement;
 use mathcrab_document::{Position, RegionKind, read_mcrab_path, to_mcrab_string};
 use mathcrab_parser::parse_statement;
 
@@ -420,12 +419,10 @@ fn save_reopen_canonical_roundtrip_recent_files_and_source_lossiness() {
         "invalid draft is not persisted; last valid AST is written"
     );
     assert!(
-        matches!(
-            lossy_ws.region(empty_math).unwrap().kind,
-            RegionKind::Math(Statement::Evaluate(_))
-        ),
-        "empty math placeholder keeps a valid placeholder AST"
+        lossy_ws.region(empty_math).is_none(),
+        "an empty math block is not part of the file"
     );
+    assert!(app2.document().worksheet.region(empty_math).is_some());
 
     // Failed save reports an error, leaves the target intact and stays dirty.
     assert!(app2.select_region(empty_math));
