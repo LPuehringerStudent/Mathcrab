@@ -77,8 +77,12 @@ impl RenderText for Statement {
         match self {
             Statement::Define { name, expr } => format!("{name} := {}", render_expr(expr)),
             Statement::GlobalDefine { name, expr } => format!("{name} ≡ {}", render_expr(expr)),
-            Statement::DefineElements { target, expr } => {
+            Statement::DefineElements { target, expr }
+            | Statement::DefineDestructure { target, expr } => {
                 format!("{} := {}", render_expr(target), render_expr(expr))
+            }
+            Statement::GlobalDefineDestructure { target, expr } => {
+                format!("{} ≡ {}", render_expr(target), render_expr(expr))
             }
             Statement::DefineFunction { name, params, body } => {
                 format!("{name}({}) := {}", params.join(", "), render_expr(body))
@@ -413,7 +417,8 @@ fn render_program_steps_body(steps: &[ProgramStep]) -> String {
 #[inline(never)]
 fn render_program_step(step: &ProgramStep) -> String {
     match step {
-        ProgramStep::LocalAssign { target, expr } => render_local_assign_step(target, expr),
+        ProgramStep::LocalAssign { target, expr }
+        | ProgramStep::LocalDestructure { target, expr } => render_local_assign_step(target, expr),
         ProgramStep::If {
             condition,
             then_body,

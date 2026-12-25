@@ -1479,8 +1479,27 @@ fn lhs_to_statement(lhs: &MathEditNode, rhs_expr: Expr, global: bool) -> Option<
                 body: rhs_expr,
             })
         }
-        _ if !global => {
+        _ => {
             let target = lhs.to_expr()?;
+            if target.destructure_entries().is_some() {
+                if !valid_destructure_target(&target) {
+                    return None;
+                }
+                return Some(if global {
+                    Statement::GlobalDefineDestructure {
+                        target,
+                        expr: rhs_expr,
+                    }
+                } else {
+                    Statement::DefineDestructure {
+                        target,
+                        expr: rhs_expr,
+                    }
+                });
+            }
+            if global {
+                return None;
+            }
             let (name, _) = target.element_target()?;
             if !is_valid_identifier(name) || is_reserved_name(name) {
                 return None;
@@ -1490,8 +1509,21 @@ fn lhs_to_statement(lhs: &MathEditNode, rhs_expr: Expr, global: bool) -> Option<
                 expr: rhs_expr,
             })
         }
-        _ => None,
     }
+}
+
+fn valid_destructure_target(target: &Expr) -> bool {
+    target.destructure_entries().is_some_and(|entries| {
+        entries.iter().all(|entry| match entry {
+            Expr::Ident(name) => is_valid_identifier(name) && !is_reserved_name(name),
+            Expr::Index { target, indices } => {
+                matches!(target.as_ref(), Expr::Ident(name)
+                    if is_valid_identifier(name) && !is_reserved_name(name))
+                    && matches!(indices.len(), 1 | 2)
+            }
+            _ => false,
+        })
+    })
 }
 
 /// Caret positions behind the first character of a token. A label at its end
@@ -1910,7 +1942,8 @@ fn program_steps_from_core(steps: &[ProgramStep]) -> Vec<ProgramStepEdit> {
 fn program_step_from_core(step: &ProgramStep) -> ProgramStepEdit {
     match step {
         ProgramStep::Expr(expr) => ProgramStepEdit::Expr(MathEditNode::from_expr(expr)),
-        ProgramStep::LocalAssign { target, expr } => ProgramStepEdit::LocalAssign {
+        ProgramStep::LocalAssign { target, expr }
+        | ProgramStep::LocalDestructure { target, expr } => ProgramStepEdit::LocalAssign {
             target: MathEditNode::from_expr(target),
             expr: MathEditNode::from_expr(expr),
         },
@@ -1969,10 +2002,15 @@ fn program_steps_to_core(steps: &[ProgramStepEdit]) -> Option<Vec<ProgramStep>> 
 fn program_step_to_core(step: &ProgramStepEdit) -> Option<ProgramStep> {
     match step {
         ProgramStepEdit::Expr(expr) => Some(ProgramStep::Expr(expr.to_expr()?)),
-        ProgramStepEdit::LocalAssign { target, expr } => Some(ProgramStep::LocalAssign {
-            target: target.to_expr()?,
-            expr: expr.to_expr()?,
-        }),
+        ProgramStepEdit::LocalAssign { target, expr } => {
+            let target = target.to_expr()?;
+            let expr = expr.to_expr()?;
+            Some(if target.destructure_entries().is_some() {
+                ProgramStep::LocalDestructure { target, expr }
+            } else {
+                ProgramStep::LocalAssign { target, expr }
+            })
+        }
         ProgramStepEdit::If {
             condition,
             then_body,
@@ -2692,6 +2730,39 @@ impl MathEditStmt {
             return None;
         };
         Some(name.trim()).filter(|name| !name.is_empty())
+    }
+
+    /// Every name bound by this statement, including each target of a
+    /// destructuring definition matrix.
+    pub fn defined_names(&self) -> Vec<String> {
+        let (Self::Define { lhs, .. } | Self::GlobalDefine { lhs, .. }) = self.base() else {
+            return Vec::new();
+        };
+        if let Some(target) = lhs.to_expr() {
+            if let Some(entries) = target.destructure_entries() {
+                return entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Expr::Ident(name) => Some(name.clone()),
+                        Expr::Index { target, .. } => match target.as_ref() {
+                            Expr::Ident(name) => Some(name.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect();
+            }
+            if let Some((name, _)) = target.element_target() {
+                return vec![name.to_string()];
+            }
+            if let Some(name) = self.defined_name() {
+                return vec![name.to_string()];
+            }
+        }
+        self.defined_name()
+            .map(str::to_string)
+            .into_iter()
+            .collect()
     }
 
     /// True for evaluations chained behind another statement.
@@ -3451,12 +3522,17 @@ impl StructEditor {
                 lhs: MathEditNode::Token(name.clone()),
                 rhs: MathEditNode::from_expr(expr),
             },
-            Statement::DefineElements { target, expr } => MathEditStmt::Define {
+            Statement::DefineElements { target, expr }
+            | Statement::DefineDestructure { target, expr } => MathEditStmt::Define {
                 lhs: MathEditNode::from_expr(target),
                 rhs: MathEditNode::from_expr(expr),
             },
             Statement::GlobalDefine { name, expr } => MathEditStmt::GlobalDefine {
                 lhs: MathEditNode::Token(name.clone()),
+                rhs: MathEditNode::from_expr(expr),
+            },
+            Statement::GlobalDefineDestructure { target, expr } => MathEditStmt::GlobalDefine {
+                lhs: MathEditNode::from_expr(target),
                 rhs: MathEditNode::from_expr(expr),
             },
             Statement::DefineFunction { name, params, body } => MathEditStmt::Define {

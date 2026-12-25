@@ -1951,6 +1951,12 @@ fn mathml_definition_head(statement: &Statement) -> String {
         Statement::DefineElements { target, .. } => {
             format!("{}<mo>:=</mo>", mathml_expr(target))
         }
+        Statement::DefineDestructure { target, .. } => {
+            format!("{}<mo>:=</mo>", mathml_expr(target))
+        }
+        Statement::GlobalDefineDestructure { target, .. } => {
+            format!("{}<mo>≡</mo>", mathml_expr(target))
+        }
         Statement::DefineFunction { name, params, .. } => {
             let params = params
                 .iter()
@@ -2004,6 +2010,8 @@ fn mathml_statement(statement: &Statement) -> String {
         Statement::Define { expr, .. }
         | Statement::GlobalDefine { expr, .. }
         | Statement::DefineElements { expr, .. }
+        | Statement::DefineDestructure { expr, .. }
+        | Statement::GlobalDefineDestructure { expr, .. }
         | Statement::DefineFunction { body: expr, .. } => format!(
             "<mrow>{}{}</mrow>",
             mathml_definition_head(statement),
@@ -2348,7 +2356,8 @@ fn mathml_program(steps: &[ProgramStep]) -> String {
 
 fn mathml_program_step(step: &ProgramStep) -> String {
     match step {
-        ProgramStep::LocalAssign { target, expr } => format!(
+        ProgramStep::LocalAssign { target, expr }
+        | ProgramStep::LocalDestructure { target, expr } => format!(
             "<mrow>{}<mo>←</mo>{}</mrow>",
             mathml_expr(target),
             mathml_expr(expr)
@@ -2935,6 +2944,12 @@ fn statement_linear(statement: &Statement) -> String {
         Statement::DefineElements { target, expr } => {
             format!("{} := {}", expr_linear(target), expr_linear(expr))
         }
+        Statement::DefineDestructure { target, expr } => {
+            format!("{} := {}", expr_linear(target), expr_linear(expr))
+        }
+        Statement::GlobalDefineDestructure { target, expr } => {
+            format!("{} ≡ {}", expr_linear(target), expr_linear(expr))
+        }
         Statement::DefineFunction { name, params, body } => {
             format!("{name}({}) := {}", params.join(", "), expr_linear(body))
         }
@@ -2944,6 +2959,12 @@ fn statement_linear(statement: &Statement) -> String {
                 Statement::Define { name, .. } => format!("{name} := "),
                 Statement::GlobalDefine { name, .. } => format!("{name} ≡ "),
                 Statement::DefineElements { target, .. } => format!("{} := ", expr_linear(target)),
+                Statement::DefineDestructure { target, .. } => {
+                    format!("{} := ", expr_linear(target))
+                }
+                Statement::GlobalDefineDestructure { target, .. } => {
+                    format!("{} ≡ ", expr_linear(target))
+                }
                 Statement::DefineFunction { name, params, .. } => {
                     format!("{name}({}) := ", params.join(", "))
                 }
@@ -3207,6 +3228,9 @@ fn program_step_linear(step: &ProgramStep) -> String {
     match step {
         ProgramStep::LocalAssign { target, expr } => {
             format!("{} := {}", expr_linear(target), expr_linear(expr))
+        }
+        ProgramStep::LocalDestructure { target, expr } => {
+            format!("{} ← {}", expr_linear(target), expr_linear(expr))
         }
         ProgramStep::If {
             condition,

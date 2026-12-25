@@ -1346,6 +1346,8 @@ impl FreshFeatureStats {
             }
             Statement::GlobalDefine { .. }
             | Statement::DefineElements { .. }
+            | Statement::DefineDestructure { .. }
+            | Statement::GlobalDefineDestructure { .. }
             | Statement::SymbolicEval { .. }
             | Statement::SymbolicChain { .. }
             | Statement::ShownDefinition { .. } => {}

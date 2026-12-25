@@ -6,15 +6,119 @@ use crate::error::ValueError;
 use crate::label::NameLabel;
 use crate::linalg::MAX_MATRIX_LEN;
 use crate::numeric::Number;
-use crate::value::{RangeValue, Value, ValueKind};
+use crate::value::{RangeValue, Value, ValueKind, is_scalar_element};
 
 use super::{
     Environment, array_limit_error, assign_indexed_value, assignment_index, create_indexed_value,
-    is_valid_identifier, zero_fill_for,
+    is_valid_identifier, origin_from_value, tol_from_value, zero_fill_for,
 };
 
 /// Range variables with their values, the slowest first.
 type Ranges = Vec<(String, RangeValue)>;
+
+/// One validated target entry of a destructuring definition or assignment.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum DestructureTarget<'a> {
+    /// A variable bound to the corresponding value.
+    Variable(&'a str),
+    /// An indexed element of a named array set to the corresponding value.
+    Element(&'a str, &'a [Expr]),
+}
+
+/// Validate the target matrix of a destructuring definition.
+pub(super) fn destructure_targets(target: &Expr) -> Result<Vec<DestructureTarget<'_>>, ValueError> {
+    let entries = target.destructure_entries().ok_or_else(|| {
+        ValueError::InvalidArgument(
+            "destructuring target must be a non-empty matrix or vector".into(),
+        )
+    })?;
+    let mut targets = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            Expr::Ident(name) => {
+                validate_destructure_name(name)?;
+                targets.push(DestructureTarget::Variable(name));
+            }
+            Expr::Index {
+                target: base,
+                indices,
+            } => {
+                let Expr::Ident(name) = base.as_ref() else {
+                    return Err(ValueError::InvalidArgument(
+                        "destructuring target entries must be variables or indexed elements".into(),
+                    ));
+                };
+                validate_destructure_name(name)?;
+                if indices.is_empty() || indices.len() > 2 {
+                    return Err(ValueError::InvalidArgument(
+                        "a destructuring index expects one or two indices".into(),
+                    ));
+                }
+                targets.push(DestructureTarget::Element(name, indices.as_slice()));
+            }
+            _ => {
+                return Err(ValueError::InvalidArgument(
+                    "destructuring target entries must be variables or indexed elements".into(),
+                ));
+            }
+        }
+    }
+    Ok(targets)
+}
+
+fn validate_destructure_name(name: &str) -> Result<(), ValueError> {
+    if is_valid_identifier(name) {
+        Ok(())
+    } else {
+        Err(ValueError::InvalidArgument(format!(
+            "invalid name in destructuring target: {name}"
+        )))
+    }
+}
+
+/// Values of a right-hand side matched to the shape of `target`.
+pub(super) fn destructure_values(rhs: &Value, target: &Expr) -> Result<Vec<Value>, ValueError> {
+    let (rows, cols) = target.destructure_shape().ok_or_else(|| {
+        ValueError::InvalidArgument(
+            "destructuring target must be a non-empty matrix or vector".into(),
+        )
+    })?;
+    match rhs {
+        Value::Vector(items) => {
+            let matches_column = cols == 1 && rows == items.len();
+            let matches_row = rows == 1 && cols == items.len();
+            if matches_column || matches_row {
+                Ok(items.clone())
+            } else {
+                Err(ValueError::DimensionMismatch)
+            }
+        }
+        Value::Matrix(matrix) => {
+            if matrix.rows == 0
+                || matrix.cols == 0
+                || matrix.rows.saturating_mul(matrix.cols) != matrix.data.len()
+            {
+                return Err(ValueError::InvalidArgument(
+                    "matrix data length does not match its shape".into(),
+                ));
+            }
+            let vector_like = matches!(target, Expr::Vector(_));
+            let matches_shape = (matrix.rows == rows && matrix.cols == cols)
+                || (vector_like
+                    && ((matrix.rows == rows && matrix.cols == 1)
+                        || (matrix.rows == 1 && matrix.cols == rows)));
+            if matches_shape {
+                Ok(matrix.data.clone())
+            } else {
+                Err(ValueError::DimensionMismatch)
+            }
+        }
+        other => Err(ValueError::TypeMismatch {
+            expected: "a vector or matrix",
+            found: other.kind(),
+        }),
+    }
+}
 
 impl Environment {
     /// The range variables that some expressions mention, in this order.
@@ -249,6 +353,101 @@ impl Environment {
         match shape.as_slice() {
             [rows, cols] => Value::matrix(*rows, *cols, values),
             _ => Value::vector(values),
+        }
+    }
+
+    /// `[a; b] := expr`, `[a, b] := expr`, or destructuring into indexed
+    /// elements. The right-hand side is evaluated fully before targets are
+    /// assigned, and target indices over range variables iterate like
+    /// [`Self::define_elements`].
+    pub(super) fn define_destructure(
+        &mut self,
+        target: &Expr,
+        expr: &Expr,
+    ) -> Result<Value, ValueError> {
+        let targets = destructure_targets(target)?;
+        let index_exprs: Vec<&Expr> = targets
+            .iter()
+            .filter_map(|target| match target {
+                DestructureTarget::Element(_, indices) => Some(indices.iter()),
+                DestructureTarget::Variable(_) => None,
+            })
+            .flatten()
+            .collect();
+        let ranges = self.ranges_in(index_exprs);
+        let saved_vars = self.vars.clone();
+        let saved_has_labels = self.has_labels;
+        let saved_settings = (self.origin, self.tol, self.ctol);
+        let mut scalar_flags: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
+        let mut result = None;
+        let outcome = self.for_each_value(ranges, |env| {
+            let rhs = env.eval(expr)?;
+            let values = destructure_values(&rhs, target)?;
+            enum Planned<'a> {
+                Variable(&'a str, Value),
+                Element(&'a str, Vec<Value>, Value),
+            }
+            let mut plan = Vec::with_capacity(targets.len());
+            for (target, value) in targets.iter().zip(values) {
+                match target {
+                    DestructureTarget::Variable(name) => {
+                        plan.push(Planned::Variable(name, value));
+                    }
+                    DestructureTarget::Element(name, indices) => {
+                        let mut index_values = Vec::with_capacity(indices.len());
+                        for index in *indices {
+                            index_values.push(env.eval(index)?);
+                        }
+                        plan.push(Planned::Element(name, index_values, value));
+                    }
+                }
+            }
+            for target in plan {
+                match target {
+                    Planned::Variable(name, value) => {
+                        match NameLabel::base(name) {
+                            "ORIGIN" => env.origin = origin_from_value(&value)?,
+                            "TOL" => env.tol = tol_from_value(&value)?,
+                            "CTOL" => env.ctol = tol_from_value(&value)?,
+                            _ => {}
+                        }
+                        env.bind(name.to_string(), value);
+                    }
+                    Planned::Element(name, indices, value) => {
+                        let mut array = match env.vars.get(name).cloned() {
+                            None | Some(Value::Undefined | Value::Function(_)) => {
+                                let scalars = is_scalar_element(&value);
+                                let array = create_indexed_value(&indices, value, env.origin)?;
+                                scalar_flags.insert(name.to_string(), scalars);
+                                env.bind(name.to_string(), array);
+                                continue;
+                            }
+                            Some(array @ (Value::Vector(_) | Value::Matrix(_))) => array,
+                            Some(other) => {
+                                return Err(ValueError::TypeMismatch {
+                                    expected: "a vector or matrix",
+                                    found: other.kind(),
+                                });
+                            }
+                        };
+                        let scalars = scalar_flags.entry(name.to_string()).or_insert(false);
+                        assign_indexed_value(&mut array, scalars, &indices, value, env.origin)?;
+                        env.bind(name.to_string(), array);
+                    }
+                }
+            }
+            result = Some(rhs);
+            Ok(())
+        });
+        match outcome {
+            Ok(()) => Ok(result.unwrap_or(Value::Undefined)),
+            Err(error) => {
+                self.vars = saved_vars;
+                self.has_labels = saved_has_labels;
+                (self.origin, self.tol, self.ctol) = saved_settings;
+                Err(error)
+            }
         }
     }
 }

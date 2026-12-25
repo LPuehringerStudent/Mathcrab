@@ -54,6 +54,11 @@
 //!   `Statement::DefineElements` is
 //!   `{"kind":"define_elements","target":...,"expr":...}` with an `index` of a
 //!   name or a call of `matcol` as `target`,
+//!   `Statement::DefineDestructure` is
+//!   `{"kind":"define_destructure","target":...,"expr":...}` with a matrix or
+//!   vector of target identifiers or indexed elements as `target`,
+//!   `Statement::GlobalDefineDestructure` is
+//!   `{"kind":"global_define_destructure","target":...,"expr":...}`,
 //!   `Statement::DefineFunction` is
 //!   `{"kind":"define_function","name":...,"params":[...],"body":...}`,
 //!   `Statement::SymbolicEval` is
@@ -78,6 +83,7 @@
 //!   `body`), `program` (`steps` array of program step objects), and `call`:
 //!   `{"kind":"call","name":...,"args":[...]}`.
 //! - Program steps are tagged with `kind`: `local_assign` (`target`, `expr`),
+//!   `local_destructure` (`target`, `expr`),
 //!   `if` (`condition`, `then_body`, `branches` of `else_if`/`also_if` objects
 //!   with `condition` and `body`, optional `else_body`), `for` (`var`,
 //!   `iterable`, `body`), `while` (`condition`, `body`), `try` (`body`,
@@ -5642,6 +5648,22 @@ fn parse_statement(value: &JsonValue, path: &JsonPath<'_>) -> Result<Statement, 
             )?;
             Ok(Statement::DefineElements { target, expr })
         }
+        "define_destructure" | "global_define_destructure" => {
+            check_unknown_fields(object, &["kind", "target", "expr"], path)?;
+            let target_path = child_path(path, "target");
+            let target = parse_expr(require_field(object, "target", path)?, &target_path, 1)?;
+            validate_destructure_target(&target, &target_path)?;
+            let expr = parse_expr(
+                require_field(object, "expr", path)?,
+                &child_path(path, "expr"),
+                1,
+            )?;
+            Ok(if kind == "global_define_destructure" {
+                Statement::GlobalDefineDestructure { target, expr }
+            } else {
+                Statement::DefineDestructure { target, expr }
+            })
+        }
         "global_define" => {
             check_unknown_fields(object, &["kind", "name", "expr"], path)?;
             let name = require_string(object, "name", path)?;
@@ -5762,6 +5784,8 @@ fn parse_statement(value: &JsonValue, path: &JsonPath<'_>) -> Result<Statement, 
                 Statement::Define { .. }
                     | Statement::GlobalDefine { .. }
                     | Statement::DefineElements { .. }
+                    | Statement::DefineDestructure { .. }
+                    | Statement::GlobalDefineDestructure { .. }
             ) {
                 return Err(validation(base_path, "expected a definition of a variable"));
             }
@@ -5832,11 +5856,76 @@ fn parse_symbolic_keyword(
 fn validate_assignment_target(target: &Expr, path: &JsonPath<'_>) -> Result<(), McrabError> {
     match target {
         Expr::Ident(_) | Expr::Index { .. } => Ok(()),
+        Expr::Call { name, args }
+            if name == mathcrab_core::ast::operator_names::MATRIX_COL
+                && args.len() == 2
+                && matches!(args.first(), Some(Expr::Ident(_))) =>
+        {
+            Ok(())
+        }
         _ => Err(validation(
             path,
             "local assignment target must be an identifier or indexed expression",
         )),
     }
+}
+
+fn validate_destructure_target(target: &Expr, path: &JsonPath<'_>) -> Result<(), McrabError> {
+    let entries = target.destructure_entries().ok_or_else(|| {
+        validation(
+            path,
+            "destructuring target must be a non-empty matrix or vector of targets",
+        )
+    })?;
+    for (index, entry) in entries.iter().enumerate() {
+        let entry_path = index_path(path, index);
+        match entry {
+            Expr::Ident(name) => validate_identifier(name, &entry_path)?,
+            Expr::Index { target, indices } => {
+                let Expr::Ident(name) = target.as_ref() else {
+                    return Err(validation(
+                        entry_path,
+                        "destructuring target entries must be variables or indexed elements",
+                    ));
+                };
+                validate_identifier(name, &entry_path)?;
+                if indices.is_empty() || indices.len() > 2 {
+                    return Err(validation(
+                        entry_path,
+                        "destructuring target index expects one or two indices",
+                    ));
+                }
+            }
+            _ => {
+                return Err(validation(
+                    entry_path,
+                    "destructuring target entries must be variables or indexed elements",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_local_destructure_step(
+    object: &JsonObject,
+    path: &JsonPath<'_>,
+    depth: usize,
+) -> Result<ProgramStep, McrabError> {
+    check_unknown_fields(object, &["kind", "target", "expr"], path)?;
+    let target_path = child_path(path, "target");
+    let target = parse_expr(
+        require_field(object, "target", path)?,
+        &target_path,
+        depth + 1,
+    )?;
+    validate_destructure_target(&target, &target_path)?;
+    let expr = parse_expr(
+        require_field(object, "expr", path)?,
+        &child_path(path, "expr"),
+        depth + 1,
+    )?;
+    Ok(ProgramStep::LocalDestructure { target, expr })
 }
 
 #[inline(never)]
@@ -6083,6 +6172,7 @@ fn parse_program_step(
         .ok_or_else(|| validation(kind_path, "expected a string"))?;
     match kind {
         "local_assign" => parse_local_assign_step(object, path, depth),
+        "local_destructure" => parse_local_destructure_step(object, path, depth),
         "if" => parse_if_step(object, path, depth),
         "for" => parse_for_step(object, path, depth),
         "while" => parse_while_step(object, path, depth),
@@ -9794,6 +9884,32 @@ impl CanonicalWriter {
                 )?;
                 self.out.push('\n');
             }
+            Statement::DefineDestructure { target, expr }
+            | Statement::GlobalDefineDestructure { target, expr } => {
+                let target_path = child_path(path, "target");
+                validate_destructure_target(target, &target_path)?;
+                let kind = if matches!(statement, Statement::GlobalDefineDestructure { .. }) {
+                    "global_define_destructure"
+                } else {
+                    "define_destructure"
+                };
+                self.push_indent(field_indent);
+                self.out.push_str(&format!("\"kind\": \"{kind}\",\n"));
+                self.push_indent(field_indent);
+                self.out.push_str("\"target\": ");
+                self.write_expr(target, field_indent, json_depth + 1, 1, &target_path)?;
+                self.out.push_str(",\n");
+                self.push_indent(field_indent);
+                self.out.push_str("\"expr\": ");
+                self.write_expr(
+                    expr,
+                    field_indent,
+                    json_depth + 1,
+                    1,
+                    &child_path(path, "expr"),
+                )?;
+                self.out.push('\n');
+            }
             Statement::GlobalDefine { name, expr } => {
                 validate_identifier(name, &child_path(path, "name"))?;
                 self.push_indent(field_indent);
@@ -10208,6 +10324,16 @@ impl CanonicalWriter {
                     path,
                 )?;
             }
+            ProgramStep::LocalDestructure { target, expr } => {
+                self.write_destructure_step(
+                    target,
+                    expr,
+                    field_indent,
+                    json_depth,
+                    ast_depth,
+                    path,
+                )?;
+            }
             ProgramStep::If {
                 condition,
                 then_body,
@@ -10294,6 +10420,42 @@ impl CanonicalWriter {
         validate_assignment_target(target, &child_path(path, "target"))?;
         self.push_indent(field_indent);
         self.out.push_str("\"kind\": \"local_assign\",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"target\": ");
+        self.write_expr(
+            target,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "target"),
+        )?;
+        self.out.push_str(",\n");
+        self.push_indent(field_indent);
+        self.out.push_str("\"expr\": ");
+        self.write_expr(
+            expr,
+            field_indent,
+            json_depth + 1,
+            ast_depth + 1,
+            &child_path(path, "expr"),
+        )?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_destructure_step(
+        &mut self,
+        target: &Expr,
+        expr: &Expr,
+        field_indent: usize,
+        json_depth: usize,
+        ast_depth: usize,
+        path: &JsonPath<'_>,
+    ) -> Result<(), McrabError> {
+        validate_destructure_target(target, &child_path(path, "target"))?;
+        self.push_indent(field_indent);
+        self.out.push_str("\"kind\": \"local_destructure\",\n");
         self.push_indent(field_indent);
         self.out.push_str("\"target\": ");
         self.write_expr(

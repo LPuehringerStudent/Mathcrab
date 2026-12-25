@@ -264,6 +264,24 @@ fn collect_program_step_names(step: &mathcrab_core::ProgramStep, out: &mut HashS
             }
             collect_expr_program_names(expr, out);
         }
+        ProgramStep::LocalDestructure { target, expr } => {
+            if let Some(entries) = target.destructure_entries() {
+                for entry in entries {
+                    match entry {
+                        Expr::Ident(name) => {
+                            out.insert(name.clone());
+                        }
+                        Expr::Index { target, .. } => {
+                            if let Expr::Ident(name) = target.as_ref() {
+                                out.insert(name.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            collect_expr_program_names(expr, out);
+        }
         ProgramStep::If {
             condition,
             then_body,
@@ -579,7 +597,9 @@ fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
         Statement::Define { expr, .. } | Statement::GlobalDefine { expr, .. } => {
             collect_expr_program_names(expr, out);
         }
-        Statement::DefineElements { target, expr } => {
+        Statement::DefineElements { target, expr }
+        | Statement::DefineDestructure { target, expr }
+        | Statement::GlobalDefineDestructure { target, expr } => {
             collect_expr_program_names(target, out);
             collect_expr_program_names(expr, out);
         }
@@ -3210,7 +3230,7 @@ impl MathcrabApp {
                     && *active_id == region.id
                     && self.editor.active_region() == Some(region.id)
                 {
-                    defined.extend(se.stmt().defined_name().map(str::to_string));
+                    defined.extend(se.stmt().defined_names());
                     if is_target {
                         let mut locals = HashSet::new();
                         collect_edit_stmt_local_names(se.stmt(), &mut locals);
@@ -3226,7 +3246,7 @@ impl MathcrabApp {
                                 if is_target {
                                     collect_edit_stmt_local_names(se.stmt(), &mut defined);
                                 }
-                                defined.extend(se.stmt().defined_name().map(str::to_string));
+                                defined.extend(se.stmt().defined_names());
                                 None
                             } else {
                                 self.editor.region_last_valid_statement(region.id)
@@ -3235,7 +3255,7 @@ impl MathcrabApp {
                         None => Some(ws_stmt),
                     };
                     if let Some(stmt) = stmt {
-                        defined.extend(stmt.defined_name().map(str::to_string));
+                        defined.extend(stmt.defined_names().into_iter().map(str::to_string));
                         if is_target {
                             let mut locals = HashSet::new();
                             collect_statement_local_names(stmt, &mut locals);

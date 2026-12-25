@@ -837,12 +837,9 @@ fn unsupported_elements_operators_function_calls_and_region_families_return_expl
         }
     }
 
-    // Unsupported <define> target (real target, matrix target, and apply with a
-    // non-id parameter entry).
-    let define_targets = [
-        ("<ml:real>1</ml:real>", "real"),
-        ("<ml:matrix><ml:real>1</ml:real></ml:matrix>", "matrix"),
-    ];
+    // Unsupported <define> target (a real target, and apply with a non-id
+    // parameter entry). Matrix targets are destructuring definitions.
+    let define_targets = [("<ml:real>1</ml:real>", "real")];
     for (target_xml, expected_elem) in define_targets {
         let xml = worksheet_xml(&format!(
             "<region><math><ml:define>{target_xml}<ml:real>1</ml:real></ml:define></math></region>"
