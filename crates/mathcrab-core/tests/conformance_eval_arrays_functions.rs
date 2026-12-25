@@ -1697,10 +1697,22 @@ fn builtins_sqrt_real_complex_units_and_errors() {
     assert_eq!(q.display, None);
     assert_eq!(q.value, Number::complex(0.0, 1.0).unwrap());
 
-    // Odd exponent and affine temperature errors.
+    // Fractional unit exponents follow Mathcad's rational dimension grid.
+    let odd_root = eval_top(call("sqrt", vec![qty_expr(4.0, "m")])).unwrap();
+    let Value::Quantity(odd_q) = odd_root else {
+        panic!("expected fractional quantity");
+    };
+    assert_eq!(odd_q.value, Number::Real(2.0));
+    assert_eq!(odd_q.dim, Dimension::LENGTH.checked_powf(0.5).unwrap());
+    assert_eq!(odd_q.display, None);
     assert_eq!(
-        eval_top(call("sqrt", vec![qty_expr(4.0, "m")])),
-        Err(ValueError::NonScalarExponent)
+        eval_top(call("cbrt", vec![qty_expr(8.0, "m").clone()])).unwrap(),
+        Value::quantity(
+            Number::Real(2.0),
+            Dimension::LENGTH.checked_pow_ratio(1, 3).unwrap(),
+            None,
+        )
+        .unwrap()
     );
     assert_eq!(
         eval_top(call("sqrt", vec![affine_expr(20.0, "°C")])),

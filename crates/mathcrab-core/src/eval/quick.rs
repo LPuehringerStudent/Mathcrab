@@ -86,8 +86,11 @@ impl Tag {
     const PLAIN: Self = Self(0);
 
     #[inline]
-    fn new(dimension: Dimension, display: u64) -> Self {
-        Self(dimension.to_bits() | display << DISPLAY_SHIFT)
+    fn new(dimension: Dimension, display: u64) -> Option<Self> {
+        if !dimension.is_integral() {
+            return None;
+        }
+        Some(Self(dimension.to_bits() | display << DISPLAY_SHIFT))
     }
 
     #[inline]
@@ -181,7 +184,7 @@ fn combine_tags(op: BinOp, a: Tag, b: Tag, exponent: f64) -> Option<Tag> {
             (a.dimension().checked_powi(exponent as i8)?, 0)
         }
     };
-    Some(Tag::new(dimension, display))
+    Tag::new(dimension, display)
 }
 
 impl Environment {
@@ -413,7 +416,10 @@ fn scalar_of<'v>(value: Option<&'v Value>, displays: &mut Displays<'v>) -> Scala
             };
             let display = quantity.display.as_deref();
             let display = display.map_or(0, |unit| displays.insert(unit));
-            (x, Tag::new(quantity.dim, display))
+            match Tag::new(quantity.dim, display) {
+                Some(tag) => (x, tag),
+                None => NOT_COVERED,
+            }
         }
         _ => NOT_COVERED,
     }

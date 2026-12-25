@@ -226,10 +226,9 @@ fn unitful_quantity_and_temperature_worked_examples() {
         ))
     );
     assert_eq!(formatted("sqrt(-1 m^2) ="), "i m");
-    assert_eq!(
-        run_lines(&["sqrt(1 m) ="]),
-        Err(ValueError::NonScalarExponent)
-    );
+    assert_eq!(formatted("sqrt(1 m) ="), "1 m^0.5");
+    assert_eq!(formatted("(100 m^2)^(1/2) ="), "10 m");
+    assert_eq!(formatted("(8 m^3)^(1/3) ="), "2 m");
     assert_eq!(formatted("(1 m)^2 ="), "1 m^2");
     assert_eq!(formatted("(1 m)^0 ="), "1");
     assert_eq!(

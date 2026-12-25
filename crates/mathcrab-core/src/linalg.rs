@@ -377,14 +377,7 @@ fn dim_pow_usize(base: Dimension, exponent: usize) -> Result<Dimension, ValueErr
 }
 
 fn dim_sqrt(dim: Dimension) -> Result<Dimension, ValueError> {
-    let mut out = [0i8; 7];
-    for (slot, exponent) in out.iter_mut().zip(dim.0) {
-        if exponent % 2 != 0 {
-            return Err(ValueError::NonScalarExponent);
-        }
-        *slot = exponent / 2;
-    }
-    Ok(Dimension(out))
+    dim.checked_powf(0.5).ok_or(ValueError::DimensionOverflow)
 }
 
 fn invalid_argument(message: impl Into<String>) -> ValueError {

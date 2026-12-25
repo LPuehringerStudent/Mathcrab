@@ -91,10 +91,14 @@
   Addition/subtraction require identical dimensions; multiplication/division
   add/subtract dimensions with checked `i8` exponents (`DimensionOverflow`);
   unary negation preserves dimension/display.- Dimensionless bases accept real/complex exponents using principal-branch
-  complex powers; dimensioned bases require a real dimensionless integer
-  exponent that fits in `i8` (`NonScalarExponent` otherwise; for example
-  `(1 m)^200` is rejected because 200 exceeds `i8`), and checked exponent
-  multiplication yields `DimensionOverflow` (for example `(1 m^100)^2`).
+  complex powers; dimensioned bases accept real exponents (whole powers fit in
+  `i8`, while fractional/rational powers multiply exponents on Mathcad's
+  rational `1/60000` dimension grid, so `(m^2)^0.5` is `m` and
+  `(Pa·m^2)^0.5` keeps its fractional base exponents; complex or non-real
+  exponents are `NonScalarExponent`; checked exponent multiplication yields
+  `DimensionOverflow`, e.g. `(1 m^100)^2`, while `(1 m)^200` is
+  `NonScalarExponent` because the whole exponent exceeds `i8`). `sqrt`/`cbrt`
+  follow the same rational dimension rule (`sqrt(1 m)` is `m^0.5`).
   `0^0 = 1`; `0^negative` is `DivisionByZero`; Mathcad's `mcpwr` overflow
   guard rejects result components above `1e307`; `(-b)^0.5` for `b > 0` yields
   the exact imaginary root `i*sqrt(b)`.

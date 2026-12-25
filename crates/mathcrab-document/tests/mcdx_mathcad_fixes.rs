@@ -592,3 +592,132 @@ fn blocks_below_an_area_make_room_for_it() {
         "{c}"
     );
 }
+
+#[test]
+fn scale_applications_import_and_evaluate_affine_temperature_units() {
+    let ws = parse_regions(
+        r#"
+        <region top="0" left="0">
+          <math><ml:apply><ml:scale /><ml:real>25</ml:real><ml:id labels="UNIT">°C</ml:id></ml:apply></math>
+        </region>
+        <region top="10" left="0">
+          <math><ml:eval><ml:apply><ml:scale /><ml:real>60</ml:real><ml:id labels="UNIT">°F</ml:id></ml:apply><ml:unitOverride><ml:placeholder /></ml:unitOverride></ml:eval></math>
+        </region>
+        <region top="20" left="0">
+          <math><ml:define><ml:id labels="VARIABLE">T</ml:id><ml:apply><ml:mult /><ml:real>25</ml:real><ml:id labels="UNIT">°C</ml:id></ml:apply></ml:define></math>
+        </region>
+        <region top="30" left="0">
+          <math><ml:eval><ml:id labels="VARIABLE">T</ml:id><ml:unitOverride><ml:placeholder /></ml:unitOverride></ml:eval></math>
+        </region>
+        "#,
+    );
+    assert_eq!(
+        ws.regions()[0].kind,
+        RegionKind::Math(Statement::Evaluate(Expr::AffineQuantity {
+            value: 25.0,
+            unit: "°C".into(),
+        }))
+    );
+    let values = eval_worksheet(&ws);
+    let options = FormatOptions::default();
+    let Value::Quantity(celsius) = values[0].as_ref().unwrap() else {
+        panic!("expected Celsius quantity");
+    };
+    assert!((celsius.value.re() - 298.15).abs() < 1e-12);
+    assert_eq!(celsius.display.as_deref(), Some("°C"));
+    assert_eq!(format_value(values[0].as_ref().unwrap(), &options), "25 °C");
+    let Value::Quantity(fahrenheit) = values[1].as_ref().unwrap() else {
+        panic!("expected Fahrenheit quantity");
+    };
+    assert!((fahrenheit.value.re() - 288.705_555_555_555_5).abs() < 1e-10);
+    assert_eq!(format_value(values[1].as_ref().unwrap(), &options), "60 °F");
+    let Value::Quantity(t) = values[2].as_ref().unwrap() else {
+        panic!("expected defined point");
+    };
+    assert!((t.value.re() - 298.15).abs() < 1e-12);
+    assert!(t.is_point());
+    assert_eq!(values[3].as_ref().unwrap(), values[2].as_ref().unwrap());
+}
+
+#[test]
+fn contextual_unit_labels_keep_stepped_range_definitions_linear() {
+    let ws = parse_regions(
+        r#"
+        <region top="0" left="0">
+          <math><ml:define><ml:id labels="VARIABLE">V</ml:id><ml:range>
+            <ml:sequence>
+              <ml:apply><ml:scale /><ml:real>0</ml:real><ml:id labels="UNIT">V</ml:id></ml:apply>
+              <ml:apply><ml:scale /><ml:real>0.1</ml:real><ml:id labels="UNIT">V</ml:id></ml:apply>
+            </ml:sequence>
+            <ml:apply><ml:scale /><ml:real>16</ml:real><ml:id labels="UNIT">V</ml:id></ml:apply>
+          </ml:range></ml:define></math>
+        </region>
+        <region top="10" left="0">
+          <math><ml:define><ml:id labels="VARIABLE">i</ml:id><ml:range><ml:real>1</ml:real><ml:real>33</ml:real></ml:range></ml:define></math>
+        </region>
+        <region top="20" left="0">
+          <math><ml:define>
+            <ml:apply><ml:indexer /><ml:id labels="VARIABLE">V</ml:id><ml:id labels="*">i</ml:id></ml:apply>
+            <ml:apply><ml:mult />
+              <ml:apply><ml:mult /><ml:parens><ml:apply><ml:minus /><ml:id>i</ml:id><ml:real>1</ml:real></ml:apply></ml:parens><ml:real>0.5</ml:real></ml:apply>
+              <ml:id labels="UNIT" label-is-contextual="true">V</ml:id>
+            </ml:apply>
+          </ml:define></math>
+        </region>
+        <region top="30" left="0">
+          <math><ml:define><ml:id labels="VARIABLE">R</ml:id><ml:apply><ml:mult /><ml:real>1000</ml:real><ml:id labels="UNIT">Ω</ml:id></ml:apply></ml:define></math>
+        </region>
+        <region top="40" left="0">
+          <math><ml:define><ml:id labels="VARIABLE">j</ml:id><ml:range><ml:real>2</ml:real><ml:real>32</ml:real></ml:range></ml:define></math>
+        </region>
+        <region top="50" left="0">
+          <math><ml:define>
+            <ml:apply><ml:indexer /><ml:id labels="VARIABLE">R</ml:id><ml:id labels="*">j</ml:id></ml:apply>
+            <ml:apply><ml:mult /><ml:real>2</ml:real><ml:apply><ml:mult /><ml:id>j</ml:id><ml:id labels="UNIT">Ω</ml:id></ml:apply></ml:apply>
+          </ml:define></math>
+        </region>
+        "#,
+    );
+    let values = eval_worksheet(&ws);
+    let Value::Range(voltage_range) = values[0].as_ref().unwrap() else {
+        panic!("expected voltage range");
+    };
+    assert_eq!(voltage_range.len(), 161);
+    assert!((voltage_range.step - 0.1).abs() < 1e-15);
+    assert_eq!(voltage_range.display.as_deref(), Some("V"));
+    assert_eq!(
+        voltage_range.dim,
+        Dimension::LENGTH.powi(2) * Dimension::MASS / Dimension::TIME.powi(3) / Dimension::CURRENT
+    );
+
+    let Value::Vector(v) = values[2].as_ref().unwrap() else {
+        panic!("expected voltage vector");
+    };
+    assert_eq!(v.len(), 34);
+    let Value::Quantity(last) = &v[33] else {
+        panic!("expected final voltage");
+    };
+    assert!((last.value.re() - 16.0).abs() < 1e-12);
+    assert_eq!(last.display.as_deref(), Some("V"));
+    let Value::Quantity(mid) = &v[2] else {
+        panic!("expected mid voltage");
+    };
+    assert!((mid.value.re() - 0.5).abs() < 1e-12);
+
+    let Value::Quantity(scalar_r) = values[3].as_ref().unwrap() else {
+        panic!("expected scalar resistance");
+    };
+    assert!((scalar_r.value.re() - 1000.0).abs() < 1e-12);
+    let Value::Vector(r) = values[5].as_ref().unwrap() else {
+        panic!("expected resistance vector");
+    };
+    assert_eq!(r.len(), 33);
+    let Value::Quantity(first_r) = &r[2] else {
+        panic!("expected first resistance");
+    };
+    assert!((first_r.value.re() - 4.0).abs() < 1e-12);
+    let Value::Quantity(last_r) = &r[32] else {
+        panic!("expected last resistance");
+    };
+    assert!((last_r.value.re() - 64.0).abs() < 1e-12);
+}

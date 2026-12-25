@@ -491,11 +491,13 @@ fn mark_labels(xml: String) -> Result<String, McdxError> {
     Ok(marked)
 }
 
-/// Label stored with a name, unless Prime found it from the context.
+/// Label stored with a name.
+///
+/// Prime marks labels it resolved from context with `label-is-contextual`, but
+/// they are still the labels its evaluator used: a unit such as `V` can share
+/// its spelling with an array being defined (`V_i := ... V`), so dropping the
+/// contextual label would change the expression's meaning.
 fn explicit_label(node: Node<'_, '_>) -> Option<NameLabel> {
-    if attr_local(node, "label-is-contextual") == Some("true") {
-        return None;
-    }
     let label = attr_local(node, "labels").or_else(|| attr_local(node, "label"))?;
     // Several labels mean that any of them will do.
     Some(match label.trim().to_ascii_uppercase().as_str() {
@@ -3444,6 +3446,11 @@ fn parse_binary_apply(
     }
     let lhs = parse_expr(operands[0], depth + 1)?;
     let rhs = parse_expr(operands[1], depth + 1)?;
+    if operator == "mult"
+        && let Some(affine) = affine_quantity_operands(&lhs, &rhs)
+    {
+        return Ok(affine);
+    }
     Ok(match operator {
         "plus" | "minus" | "mult" | "div" | "pow" => Expr::Binary {
             op: match operator {
@@ -3588,11 +3595,15 @@ fn parse_scale_apply(operands: &[Node<'_, '_>], depth: usize) -> Result<Expr, Mc
         Some(parse_expr(operands[1], depth + 1)?)
     };
     match (lhs, rhs) {
-        (Some(lhs), Some(rhs)) => Ok(Expr::Binary {
-            op: BinOp::Mul,
-            lhs: Box::new(lhs),
-            rhs: Box::new(rhs),
-        }),
+        (Some(lhs), Some(rhs)) => {
+            Ok(
+                affine_quantity_operands(&lhs, &rhs).unwrap_or_else(|| Expr::Binary {
+                    op: BinOp::Mul,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                }),
+            )
+        }
         (Some(value), None) | (None, Some(value)) => Ok(value),
         (None, None) => Err(McdxError::Invalid(
             "scale operator has no operands".to_string(),
@@ -4198,6 +4209,24 @@ fn signed_real_literal(expr: &Expr) -> Option<f64> {
         Expr::Neg(inner) => signed_real_literal(inner).map(|value| -value),
         _ => None,
     }
+}
+
+/// `20 °C` arrives from Prime as an application of `scale` (or `mult`) to a
+/// real literal and an affine unit identifier. Map that directly to an
+/// [`Expr::AffineQuantity`] so it keeps the offset conversion to Kelvin.
+fn affine_quantity_operands(lhs: &Expr, rhs: &Expr) -> Option<Expr> {
+    let (value, unit) = match (lhs, rhs) {
+        (value, Expr::Ident(unit)) => (signed_real_literal(value)?, unit),
+        (Expr::Ident(unit), value) => (signed_real_literal(value)?, unit),
+        _ => return None,
+    };
+    let unit = NameLabel::base(unit);
+    lookup_unit_info(unit)
+        .filter(|info| info.scale.is_affine())
+        .map(|_| Expr::AffineQuantity {
+            value,
+            unit: unit.to_string(),
+        })
 }
 
 struct ParsedUnitMonomial {

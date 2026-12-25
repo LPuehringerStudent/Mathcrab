@@ -426,8 +426,8 @@ fn value_arithmetic_errors_for_bad_kinds() {
         Err(ValueError::DimensionOverflow)
     );
     assert_eq!(
-        overflow_base.checked_pow(&real(1.5)),
-        Err(ValueError::NonScalarExponent)
+        overflow_base.checked_pow(&real(1.5)).unwrap(),
+        Value::quantity(Number::Real(1.0), Dimension([15, 0, 0, 0, 0, 0, 0]), None,).unwrap()
     );
     assert_eq!(
         expr_eval(Expr::Binary {

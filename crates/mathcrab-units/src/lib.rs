@@ -1,6 +1,6 @@
 //! Dimensional analysis and unit definitions for Mathcrab.
 //!
-//! Every quantity carries a [`Dimension`]: the exponents of the seven SI base
+//! Every quantity carries a [`struct@Dimension`]: the exponents of the seven SI base
 //! dimensions. Values are always stored in SI base units internally; display
 //! units are a presentation concern. [`lookup_unit`] resolves a unit symbol
 //! (including SI-prefixed metric units) to its SI value and dimension, and
@@ -31,25 +31,75 @@ pub use systems::{BaseUnitSystem, CustomUnitSystem, UnitSystem, canonical_unit_f
 
 /// Exponents of the SI base dimensions:
 /// length, mass, time, electric current, temperature, amount of substance, luminous intensity.
+///
+/// Like Mathcad's dimension vectors, exponents are stored as exact multiples
+/// of `1/60000`, so rational powers such as `(m^2)^0.5` or `(Pa·m^2)^0.5`
+/// keep their fractional unit exponents instead of being rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct Dimension(pub [i8; 7]);
+pub struct Dimension {
+    scaled: [i32; 7],
+}
 
-/// Sign bit of every byte lane used by the packed exponent arithmetic.
-const SIGN_BITS: u64 = 0x8080_8080_8080_8080;
+/// Resolution of dimension exponents, matching Mathcad's `Dim` vectors.
+const SCALE: i32 = 60_000;
+const MIN_SCALED: i32 = i8::MIN as i32 * SCALE;
+const MAX_SCALED: i32 = i8::MAX as i32 * SCALE;
+
+/// Constructs a dimension from integer base exponents.
+///
+/// This preserves the historical `Dimension([l, m, t, i, th, n, j])`
+/// spelling while fractional exponents are created with
+/// [`Dimension::checked_powf`] and [`Dimension::checked_pow_ratio`].
+#[allow(non_snake_case)]
+pub const fn Dimension(exponents: [i8; 7]) -> Dimension {
+    let mut scaled = [0i32; 7];
+    let mut index = 0;
+    while index < 7 {
+        scaled[index] = exponents[index] as i32 * SCALE;
+        index += 1;
+    }
+    Dimension { scaled }
+}
+
+fn clamp_scaled(value: i64) -> i32 {
+    value.clamp(i64::from(MIN_SCALED), i64::from(MAX_SCALED)) as i32
+}
 
 impl Dimension {
-    pub const DIMENSIONLESS: Self = Self([0; 7]);
-    pub const LENGTH: Self = Self([1, 0, 0, 0, 0, 0, 0]);
-    pub const MASS: Self = Self([0, 1, 0, 0, 0, 0, 0]);
-    pub const TIME: Self = Self([0, 0, 1, 0, 0, 0, 0]);
-    pub const CURRENT: Self = Self([0, 0, 0, 1, 0, 0, 0]);
-    pub const TEMPERATURE: Self = Self([0, 0, 0, 0, 1, 0, 0]);
-    pub const AMOUNT: Self = Self([0, 0, 0, 0, 0, 1, 0]);
-    pub const LUMINOSITY: Self = Self([0, 0, 0, 0, 0, 0, 1]);
+    pub const DIMENSIONLESS: Self = Dimension([0; 7]);
+    pub const LENGTH: Self = Dimension([1, 0, 0, 0, 0, 0, 0]);
+    pub const MASS: Self = Dimension([0, 1, 0, 0, 0, 0, 0]);
+    pub const TIME: Self = Dimension([0, 0, 1, 0, 0, 0, 0]);
+    pub const CURRENT: Self = Dimension([0, 0, 0, 1, 0, 0, 0]);
+    pub const TEMPERATURE: Self = Dimension([0, 0, 0, 0, 1, 0, 0]);
+    pub const AMOUNT: Self = Dimension([0, 0, 0, 0, 0, 1, 0]);
+    pub const LUMINOSITY: Self = Dimension([0, 0, 0, 0, 0, 0, 1]);
 
     #[inline]
     pub fn is_dimensionless(self) -> bool {
-        self.to_bits() == 0
+        self.scaled.iter().all(|&exponent| exponent == 0)
+    }
+
+    /// Whether every base exponent is a whole number.
+    pub fn is_integral(self) -> bool {
+        self.integral_exponents().is_some()
+    }
+
+    /// Whole-number base exponents, or `None` when any exponent is fractional.
+    pub fn integral_exponents(self) -> Option<[i8; 7]> {
+        let mut out = [0i8; 7];
+        for (slot, exponent) in out.iter_mut().zip(self.scaled) {
+            if exponent % SCALE != 0 {
+                return None;
+            }
+            *slot = i8::try_from(exponent / SCALE).ok()?;
+        }
+        Some(out)
+    }
+
+    /// Exponents in the internal Mathcad-compatible `1/60000` units.
+    pub fn scaled_exponents(self) -> [i32; 7] {
+        self.scaled
     }
 
     /// Multiplies every exponent by `n`, saturating at `i8` bounds.
@@ -57,13 +107,27 @@ impl Dimension {
     /// This infallible operator preserves the historical API for callers with
     /// known-safe exponents; use [`Self::checked_powi`] for untrusted values.
     pub fn powi(self, n: i8) -> Self {
-        Self(self.0.map(|e| e.saturating_mul(n)))
+        Self {
+            scaled: self
+                .scaled
+                .map(|exponent| clamp_scaled(i64::from(exponent) * i64::from(n))),
+        }
     }
 
     /// The exponents as the low seven bytes of a word, zero when dimensionless.
+    ///
+    /// Fractional exponents are rounded to the nearest whole value for this
+    /// packed legacy representation; use [`Self::integral_exponents`] when
+    /// exactness matters.
     #[inline]
     pub fn to_bits(self) -> u64 {
-        let [a, b, c, d, e, f, g] = self.0.map(|exponent| exponent as u8);
+        let exponents = self.integral_exponents().unwrap_or_else(|| {
+            self.scaled.map(|exponent| {
+                let whole = (f64::from(exponent) / f64::from(SCALE)).round_ties_even();
+                whole.clamp(f64::from(i8::MIN), f64::from(i8::MAX)) as i8
+            })
+        });
+        let [a, b, c, d, e, f, g] = exponents.map(|exponent| exponent as u8);
         u64::from_le_bytes([a, b, c, d, e, f, g, 0])
     }
 
@@ -71,36 +135,89 @@ impl Dimension {
     #[inline]
     pub fn from_bits(bits: u64) -> Self {
         let [a, b, c, d, e, f, g, _] = bits.to_le_bytes();
-        Self([a, b, c, d, e, f, g].map(|byte| byte as i8))
+        Dimension([a, b, c, d, e, f, g].map(|byte| byte as i8))
     }
 
     /// Checked component-wise addition of dimension exponents.
     #[inline]
     pub fn checked_mul(self, rhs: Self) -> Option<Self> {
-        // Add all lanes at once, keeping carries inside each byte.
-        let (a, b) = (self.to_bits(), rhs.to_bits());
-        let sum = ((a & !SIGN_BITS) + (b & !SIGN_BITS)) ^ ((a ^ b) & SIGN_BITS);
-        let overflow = !(a ^ b) & (a ^ sum) & SIGN_BITS;
-        (overflow == 0).then(|| Self::from_bits(sum))
+        let mut out = [0i32; 7];
+        for (slot, (left, right)) in out.iter_mut().zip(self.scaled.into_iter().zip(rhs.scaled)) {
+            let sum = i64::from(left) + i64::from(right);
+            if sum < i64::from(MIN_SCALED) || sum > i64::from(MAX_SCALED) {
+                return None;
+            }
+            *slot = sum as i32;
+        }
+        Some(Self { scaled: out })
     }
 
     /// Checked component-wise subtraction of dimension exponents.
     #[inline]
     pub fn checked_div(self, rhs: Self) -> Option<Self> {
-        let (a, b) = (self.to_bits(), rhs.to_bits());
-        let difference = ((a | SIGN_BITS) - (b & !SIGN_BITS)) ^ ((a ^ !b) & SIGN_BITS);
-        let overflow = (a ^ b) & (a ^ difference) & SIGN_BITS;
-        (overflow == 0).then(|| Self::from_bits(difference))
+        let mut out = [0i32; 7];
+        for (slot, (left, right)) in out.iter_mut().zip(self.scaled.into_iter().zip(rhs.scaled)) {
+            let difference = i64::from(left) - i64::from(right);
+            if difference < i64::from(MIN_SCALED) || difference > i64::from(MAX_SCALED) {
+                return None;
+            }
+            *slot = difference as i32;
+        }
+        Some(Self { scaled: out })
     }
 
     /// Checked multiplication of every exponent by an integer power.
     pub fn checked_powi(self, n: i8) -> Option<Self> {
-        let mut out = [0i8; 7];
-        for (slot, e) in out.iter_mut().zip(self.0) {
-            let product = i32::from(e) * i32::from(n);
-            *slot = i8::try_from(product).ok()?;
+        if n == 0 {
+            return Some(Self::DIMENSIONLESS);
         }
-        Some(Self(out))
+        let mut out = [0i32; 7];
+        for (slot, exponent) in out.iter_mut().zip(self.scaled) {
+            let product = i64::from(exponent) * i64::from(n);
+            if product < i64::from(MIN_SCALED) || product > i64::from(MAX_SCALED) {
+                return None;
+            }
+            *slot = product as i32;
+        }
+        Some(Self { scaled: out })
+    }
+
+    /// Checked multiplication of every exponent by a real power.
+    ///
+    /// Mirrors Mathcad's `Dim.Pwr`, rounding each scaled exponent to the
+    /// nearest representable `1/60000` step (ties to even).
+    pub fn checked_powf(self, exponent: f64) -> Option<Self> {
+        if !exponent.is_finite() {
+            return None;
+        }
+        if exponent == 0.0 {
+            return Some(Self::DIMENSIONLESS);
+        }
+        if exponent == 1.0 {
+            return Some(self);
+        }
+        let mut out = [0i32; 7];
+        for (slot, coordinate) in out.iter_mut().zip(self.scaled) {
+            let product = f64::from(coordinate) * exponent;
+            if !product.is_finite() {
+                return None;
+            }
+            let rounded = product.round_ties_even();
+            if rounded < f64::from(MIN_SCALED) || rounded > f64::from(MAX_SCALED) {
+                return None;
+            }
+            *slot = rounded as i32;
+        }
+        Some(Self { scaled: out })
+    }
+
+    /// Checked multiplication of every exponent by an exact rational power.
+    pub fn checked_pow_ratio(self, numerator: i128, denominator: i128) -> Option<Self> {
+        if denominator == 0 {
+            return None;
+        }
+        let exponent = numerator as f64 / denominator as f64;
+        self.checked_powf(exponent)
     }
 }
 
@@ -111,15 +228,33 @@ impl Dimension {
 impl Mul for Dimension {
     type Output = Self;
     fn mul(self, rhs: Self) -> Self {
-        Self(std::array::from_fn(|i| self.0[i].saturating_add(rhs.0[i])))
+        Self {
+            scaled: std::array::from_fn(|i| {
+                clamp_scaled(i64::from(self.scaled[i]) + i64::from(rhs.scaled[i]))
+            }),
+        }
     }
 }
 
 impl Div for Dimension {
     type Output = Self;
     fn div(self, rhs: Self) -> Self {
-        Self(std::array::from_fn(|i| self.0[i].saturating_sub(rhs.0[i])))
+        Self {
+            scaled: std::array::from_fn(|i| {
+                clamp_scaled(i64::from(self.scaled[i]) - i64::from(rhs.scaled[i]))
+            }),
+        }
     }
+}
+
+fn format_exponent(scaled: i32) -> String {
+    if scaled % SCALE == 0 {
+        return (scaled / SCALE).to_string();
+    }
+    let text = format!("{:.6}", f64::from(scaled) / f64::from(SCALE));
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    let trimmed = if trimmed == "-0" { "0" } else { trimmed };
+    trimmed.to_string()
 }
 
 impl fmt::Display for Dimension {
@@ -127,13 +262,13 @@ impl fmt::Display for Dimension {
         const SYMBOLS: [&str; 7] = ["m", "kg", "s", "A", "K", "mol", "cd"];
         let parts: Vec<String> = SYMBOLS
             .iter()
-            .zip(self.0)
+            .zip(self.scaled)
             .filter(|(_, e)| *e != 0)
             .map(|(s, e)| {
-                if e == 1 {
+                if e == SCALE {
                     (*s).to_string()
                 } else {
-                    format!("{s}^{e}")
+                    format!("{s}^{}", format_exponent(e))
                 }
             })
             .collect();
@@ -1705,7 +1840,7 @@ pub fn unit_symbols() -> Vec<&'static str> {
 /// magnetic flux, magnetic flux density, and inductance) to their standard
 /// symbols.
 pub fn canonical_si_unit_for_dimension(dim: Dimension) -> Option<&'static str> {
-    match dim.0 {
+    match dim.integral_exponents()? {
         [1, 1, -2, 0, 0, 0, 0] => Some("N"),
         [2, 1, -2, 0, 0, 0, 0] => Some("J"),
         [2, 1, -3, 0, 0, 0, 0] => Some("W"),

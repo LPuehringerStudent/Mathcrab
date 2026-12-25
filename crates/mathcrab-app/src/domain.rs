@@ -1464,8 +1464,11 @@ fn format_region_value(
     };
     let system_unit = common_dimension(value)
         .filter(|dimension| {
-            let exponents = dimension.0.iter().filter(|&&exponent| exponent != 0);
-            !base_only || exponents.copied().eq([1])
+            let exponents = dimension
+                .scaled_exponents()
+                .into_iter()
+                .filter(|&exponent| exponent != 0);
+            !base_only || exponents.eq([60_000])
         })
         .and_then(|dimension| unit_system.canonical_unit(dimension));
     if matches!(value, Value::Vector(_) | Value::Matrix(_))

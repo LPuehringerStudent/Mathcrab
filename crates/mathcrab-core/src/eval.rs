@@ -2030,7 +2030,7 @@ impl Environment {
             "log10" => unary_number(name, args, Number::log10),
             "log2" => unary_number(name, args, Number::log2),
             "sqrt" => builtin_sqrt(args),
-            "cbrt" => unary_number(name, args, Number::cbrt),
+            "cbrt" => builtin_cbrt(args),
             "abs" => builtin_abs(args),
             "re" => builtin_re(args),
             "im" => builtin_im(args),
@@ -4982,15 +4982,34 @@ fn builtin_sqrt(args: &[Value]) -> Result<Value, ValueError> {
             if q.is_point() {
                 return Err(ValueError::InvalidTemperatureOperation);
             }
-            let mut out = [0i8; 7];
-            for (slot, exponent) in out.iter_mut().zip(q.dim.0) {
-                if exponent % 2 != 0 {
-                    return Err(ValueError::NonScalarExponent);
-                }
-                *slot = exponent / 2;
-            }
+            let dim = q
+                .dim
+                .checked_powf(0.5)
+                .ok_or(ValueError::DimensionOverflow)?;
             let result = q.value.sqrt()?;
-            Value::quantity(result, Dimension(out), None)
+            Value::quantity(result, dim, None)
+        }
+        other => Err(ValueError::TypeMismatch {
+            expected: "a number or quantity",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn builtin_cbrt(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("cbrt", args)?;
+    match value {
+        Value::Number(number) => number.cbrt().map(Value::Number),
+        Value::Quantity(q) => {
+            if q.is_point() {
+                return Err(ValueError::InvalidTemperatureOperation);
+            }
+            let dim = q
+                .dim
+                .checked_pow_ratio(1, 3)
+                .ok_or(ValueError::DimensionOverflow)?;
+            let result = q.value.cbrt()?;
+            Value::quantity(result, dim, None)
         }
         other => Err(ValueError::TypeMismatch {
             expected: "a number or quantity",

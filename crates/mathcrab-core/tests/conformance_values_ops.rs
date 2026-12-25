@@ -1319,7 +1319,7 @@ fn quantity_display_preservation_dimension_collapse_and_exponent_limits() {
     assert_eq!(rq.dim, Dimension([0, 0, -1, 0, 0, 0, 0]));
     assert_eq!(rq.display, None);
 
-    // Dimensioned powers: 0 collapses to Number(1), i8 extremes allowed, out-of-i8 / complex / fractional rejected.
+    // Dimensioned powers: 0 collapses to Number(1), i8 extremes allowed, out-of-i8 / complex rejected.
     assert_eq!(m1.checked_pow(&real(0.0)).unwrap(), real(1.0));
     assert_eq!(
         qty(0.0, Dimension::LENGTH, Some("m"))

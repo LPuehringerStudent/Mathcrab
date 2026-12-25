@@ -297,14 +297,15 @@ fn units_preservation_and_errors() {
             mathcrab_symbolic::DomainError::DimensionMismatch { .. }
         ))
     ));
-    let non_scalar =
-        parse_symbolic("sqrt(unit(\"m\"))").and_then(|expr| context.canonicalize(&expr, &NoCancel));
-    assert!(matches!(
-        non_scalar,
-        Err(SymbolicError::Domain(
-            mathcrab_symbolic::DomainError::NonScalarExponent
-        ))
-    ));
+    let fractional_root = parse_symbolic("sqrt(unit(\"m\"))")
+        .and_then(|expr| context.canonicalize(&expr, &NoCancel))
+        .unwrap();
+    match fractional_root {
+        SymbolicExpr::Quantity { dimension, .. } => {
+            assert_eq!(dimension, Dimension::LENGTH.checked_powf(0.5).unwrap());
+        }
+        other => panic!("expected fractional quantity, got {other:?}"),
+    }
     let affine = parse_symbolic("unit(\"°C\")");
     assert!(matches!(
         affine,
