@@ -282,6 +282,7 @@ pub(crate) fn maps_over_vectors(name: &str, args: &[Value]) -> bool {
 pub(crate) fn real_scalar(value: &Value, expected: &'static str) -> Result<f64, ValueError> {
     match value {
         Value::Number(Number::Real(x)) => Ok(*x),
+        Value::Bool(flag) => Ok(f64::from(u8::from(*flag))),
         Value::Number(Number::Complex(_)) => Err(ValueError::TypeMismatch {
             expected: "a real number",
             found: ValueKind::Number,
@@ -298,6 +299,7 @@ pub(crate) fn real_scalar(value: &Value, expected: &'static str) -> Result<f64, 
 pub(crate) fn complex_scalar(value: &Value) -> Result<(f64, f64), ValueError> {
     match value {
         Value::Number(Number::Real(x)) => Ok((*x, 0.0)),
+        Value::Bool(flag) => Ok((f64::from(u8::from(*flag)), 0.0)),
         Value::Number(Number::Complex(c)) => Ok((c.re, c.im)),
         Value::Quantity(_) => Err(ValueError::DimensionMismatch),
         other => Err(ValueError::TypeMismatch {

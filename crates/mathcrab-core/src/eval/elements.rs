@@ -9,8 +9,8 @@ use crate::numeric::Number;
 use crate::value::{RangeValue, Value, ValueKind, is_scalar_element};
 
 use super::{
-    Environment, array_limit_error, assign_indexed_value, assignment_index, create_indexed_value,
-    is_valid_identifier, origin_from_value, tol_from_value, zero_fill_for,
+    Environment, EvalContext, array_limit_error, assign_indexed_value, assignment_index,
+    create_indexed_value, is_valid_identifier, origin_from_value, tol_from_value, zero_fill_for,
 };
 
 /// Range variables with their values, the slowest first.
@@ -209,7 +209,7 @@ impl Environment {
         let result = if expr.mentioned_names().contains(&name) {
             self.define_step_by_step(name, array, (indices, &index_exprs), expr, ranges)
         } else {
-            self.define_at_once(array, (indices, &index_exprs), expr, ranges)
+            self.define_at_once(name, array, (indices, &index_exprs), expr, ranges)
         };
         match result {
             Ok(value) => {
@@ -237,8 +237,9 @@ impl Environment {
     ) -> Result<Value, ValueError> {
         let mut has_array = array.is_some();
         let mut scalars = false;
+        let permissive = (!ranges.is_empty()).then_some(name);
         self.for_each_value(ranges, |env| {
-            for (indices, value) in env.elements_here(indices, index_exprs, expr)? {
+            for (indices, value) in env.elements_here(indices, index_exprs, expr, permissive)? {
                 match env.vars.get_mut(name).filter(|_| has_array) {
                     Some(array) => {
                         let origin = env.origin;
@@ -262,14 +263,16 @@ impl Environment {
     /// All values first, so that the array gets its size once.
     fn define_at_once(
         &mut self,
+        name: &str,
         mut array: Option<Value>,
         (indices, index_exprs): (ElementIndices<'_>, &[&Expr]),
         expr: &Expr,
         ranges: Ranges,
     ) -> Result<Value, ValueError> {
         let mut found = Vec::new();
+        let permissive = (!ranges.is_empty()).then_some(name);
         self.for_each_value(ranges, |env| {
-            found.extend(env.elements_here(indices, index_exprs, expr)?);
+            found.extend(env.elements_here(indices, index_exprs, expr, permissive)?);
             if found.len() > MAX_MATRIX_LEN {
                 return Err(array_limit_error());
             }
@@ -310,12 +313,16 @@ impl Environment {
         indices: ElementIndices<'_>,
         index_exprs: &[&Expr],
         expr: &Expr,
+        permissive_target: Option<&str>,
     ) -> Result<Vec<(Vec<Value>, Value)>, ValueError> {
+        let budget = self.budget();
+        let mut ctx = EvalContext::top_level(&budget);
+        ctx.missing_reads_except = permissive_target;
         let at = index_exprs
             .iter()
-            .map(|index| self.eval(index))
+            .map(|index| self.eval_in(index, &ctx))
             .collect::<Result<Vec<_>, _>>()?;
-        let value = self.eval(expr)?;
+        let value = self.eval_in(expr, &ctx)?;
         if !matches!(indices, ElementIndices::Column(_)) {
             return Ok(vec![(at, value)]);
         }

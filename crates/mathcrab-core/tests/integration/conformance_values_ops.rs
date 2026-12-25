@@ -2314,10 +2314,7 @@ fn comparisons_cover_real_complex_quantity_bool_string_and_errors() {
             &env,
             compare(CompareOp::Lt, Expr::Bool(false), Expr::Bool(true))
         ),
-        Err(ValueError::TypeMismatch {
-            expected: "a number or quantity",
-            found: ValueKind::Bool
-        })
+        Ok(Value::Bool(true))
     );
     assert_eq!(
         eval_with_env(

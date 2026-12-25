@@ -229,7 +229,10 @@ fn log_space(args: &[Value]) -> Result<Value, ValueError> {
             10_f64.powf(start + (end - start) * index as f64 / (count - 1) as f64)
         }
     };
-    let points = (0..count).map(|index| min.with(point(index)));
+    // `logspace` is declared `{a}->{a}->{}->{}`: the scale of the endpoints
+    // is checked, but the returned grid is dimensionless (worksheets scale it
+    // again explicitly, e.g. `logspace(fmin, fmax, n) * Hz`).
+    let points = (0..count).map(|index| Number::real(point(index)).map(Value::Number));
     Value::vector(points.collect::<Result<_, _>>()?)
 }
 

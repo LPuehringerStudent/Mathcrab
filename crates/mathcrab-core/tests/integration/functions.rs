@@ -568,12 +568,10 @@ fn type_and_unit_errors_propagate_through_calls() {
         ),
         Err(ValueError::DimensionMismatch)
     );
+    // Comparison/boolean results act as 0/1 in arithmetic.
     assert_eq!(
         eval(&env, call("add", vec![Expr::Bool(true), num(1.0)])),
-        Err(ValueError::TypeMismatch {
-            expected: "a number or quantity",
-            found: ValueKind::Bool
-        })
+        Ok(Value::Number(Number::Real(2.0)))
     );
 
     define_fn(

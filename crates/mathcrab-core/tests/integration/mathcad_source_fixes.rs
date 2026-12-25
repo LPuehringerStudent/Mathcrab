@@ -253,10 +253,7 @@ fn approximate_comparisons_follow_the_tolerance_of_mathcad() {
     );
     assert_eq!(
         approximate(compare(CompareOp::Lt, Expr::Bool(false), Expr::Bool(true))),
-        Err(ValueError::TypeMismatch {
-            expected: "a number or quantity",
-            found: mathcrab_core::ValueKind::Bool,
-        })
+        Ok(Value::Bool(true))
     );
 }
 

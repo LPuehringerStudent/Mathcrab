@@ -494,6 +494,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   functions, complex roots from real guesses, unit-aware constraints and
   differential-algebraic constraints. Their solutions and functions propagate
   to later regions, and `.mcdx` solve-block constraints stay enabled (#279).
+- Mathcad evaluator parity batch 2 (#280): boolean comparison results coerce to
+  0/1 in arithmetic and nested comparisons, and chained inequalities such as
+  `a <= b < c` compare each adjacent pair; range-indexed array definitions
+  grow arrays, fill missing reads with zero and update enclosing arrays from
+  nested program blocks; `lspline`/`cspline`/`pspline`, `linterp` and `interp`
+  keep units and support two-dimensional grid splines; `regress` accepts a
+  coordinate matrix for multivariate planes; `logspace` returns a dimensionless
+  grid that can be scaled again; and flat rich-text constant names `NA`, `ec`
+  and `R_` resolve to the built-in physical constants.
 - Mathcad `.mcdx` worksheets with empty `<placeholder/>` slots, stacked or
   multi-argument symbolic keywords (`<sequence>`), and bare display formulas
   now import cleanly. Bare and disabled math regions, including inline display
