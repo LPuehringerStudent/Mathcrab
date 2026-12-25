@@ -336,6 +336,9 @@ pub enum InlineNode {
         id: u64,
         /// Statement AST evaluated at this point in reading order.
         statement: Statement,
+        /// True for a display-only formula imported from a bare Mathcad
+        /// inline math object, which is rendered but not calculated.
+        display_only: bool,
     },
 }
 
@@ -366,7 +369,20 @@ impl InlineNode {
 
     /// Construct an inline embedded math node.
     pub fn embedded_math(id: u64, statement: Statement) -> Self {
-        Self::EmbeddedMath { id, statement }
+        Self::EmbeddedMath {
+            id,
+            statement,
+            display_only: false,
+        }
+    }
+
+    /// Construct a display-only inline math node (rendered without calculation).
+    pub fn embedded_display_math(id: u64, statement: Statement) -> Self {
+        Self::EmbeddedMath {
+            id,
+            statement,
+            display_only: true,
+        }
     }
 
     /// Text content of a run or hyperlink; embedded math contributes an empty
@@ -382,9 +398,20 @@ impl InlineNode {
     /// Embedded math payload when this inline node is [`Self::EmbeddedMath`].
     pub fn embedded_math_parts(&self) -> Option<(u64, &Statement)> {
         match self {
-            Self::EmbeddedMath { id, statement } => Some((*id, statement)),
+            Self::EmbeddedMath { id, statement, .. } => Some((*id, statement)),
             Self::Run { .. } | Self::Hyperlink { .. } => None,
         }
+    }
+
+    /// Whether this node is a display-only embedded math formula.
+    pub fn is_display_only_math(&self) -> bool {
+        matches!(
+            self,
+            Self::EmbeddedMath {
+                display_only: true,
+                ..
+            }
+        )
     }
 
     /// True when this node is [`Self::EmbeddedMath`].
@@ -446,6 +473,8 @@ pub struct EmbeddedMathRef<'a> {
     pub id: u64,
     /// Statement AST evaluated at this document position.
     pub statement: &'a Statement,
+    /// True for a display-only formula that is rendered but not calculated.
+    pub display_only: bool,
 }
 
 /// Ordered rich text document: a sequence of paragraphs.
@@ -543,11 +572,16 @@ impl RichTextDocument {
                     .iter()
                     .enumerate()
                     .filter_map(move |(inline_index, inline)| match inline {
-                        InlineNode::EmbeddedMath { id, statement } => Some(EmbeddedMathRef {
+                        InlineNode::EmbeddedMath {
+                            id,
+                            statement,
+                            display_only,
+                        } => Some(EmbeddedMathRef {
                             paragraph: paragraph_index,
                             inline: inline_index,
                             id: *id,
                             statement,
+                            display_only: *display_only,
                         }),
                         InlineNode::Run { .. } | InlineNode::Hyperlink { .. } => None,
                     })

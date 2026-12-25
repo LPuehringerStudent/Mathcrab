@@ -390,11 +390,12 @@ fn evaluate_worksheet(worksheet: &Worksheet, render_plots: bool) -> Evaluation {
     let mut results = HashMap::new();
     let mut symbolic = HashMap::new();
     let mut plots = HashMap::new();
+    let disabled = worksheet.disabled_region_ids();
     // Definitions are kept in symbolic form only when something reads them.
     let mut seeds = worksheet
         .evaluation_order_math()
         .iter()
-        .any(|item| item.statement().symbolic().is_some())
+        .any(|item| !disabled.contains(&item.region().id) && item.statement().symbolic().is_some())
         .then(|| SymbolicSeeds::for_settings(&worksheet.calculation));
     let mut run = |env: &mut Environment, id: u64, statement: &Statement| {
         let resolved = match &seeds {
@@ -424,10 +425,16 @@ fn evaluate_worksheet(worksheet: &Worksheet, render_plots: bool) -> Evaluation {
         results.insert(id, outcome);
     };
     for region in worksheet.evaluation_order() {
+        if disabled.contains(&region.id) {
+            continue;
+        }
         match &region.kind {
             RegionKind::Math(statement) => run(&mut env, region.id, statement),
             RegionKind::RichText(document) => {
                 for embedded in document.embedded_math() {
+                    if embedded.display_only {
+                        continue;
+                    }
                     run(&mut env, embedded.id, embedded.statement);
                 }
             }
@@ -1386,10 +1393,18 @@ fn render_rich_text_html(
                     }
                     out.push_str("</a>");
                 }
-                InlineNode::EmbeddedMath { id, statement } => {
+                InlineNode::EmbeddedMath {
+                    id,
+                    statement,
+                    display_only,
+                } => {
                     out.push_str("<span class=\"inline-math\">");
                     out.push_str(&mathml_statement(statement));
-                    append_html_statement_results(statement, None, *id, evaluation, options, out);
+                    if !*display_only {
+                        append_html_statement_results(
+                            statement, None, *id, evaluation, options, out,
+                        );
+                    }
                     out.push_str("</span>");
                 }
             }

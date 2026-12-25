@@ -1066,8 +1066,16 @@ pub fn merge_adjacent_runs(paragraph: &mut Paragraph) {
                 }
                 merged.push(InlineNode::Hyperlink { url, runs });
             }
-            InlineNode::EmbeddedMath { id, statement } => {
-                merged.push(InlineNode::EmbeddedMath { id, statement });
+            InlineNode::EmbeddedMath {
+                id,
+                statement,
+                display_only,
+            } => {
+                merged.push(InlineNode::EmbeddedMath {
+                    id,
+                    statement,
+                    display_only,
+                });
             }
         }
     }
@@ -2678,9 +2686,14 @@ impl RichTextEditor {
             }
             running += inline_flat_len(inline);
         }
-        paragraph
-            .inlines
-            .insert(inline_index, InlineNode::EmbeddedMath { id, statement });
+        paragraph.inlines.insert(
+            inline_index,
+            InlineNode::EmbeddedMath {
+                id,
+                statement,
+                display_only: false,
+            },
+        );
         let after = RichTextPosition::new(caret.paragraph, caret.offset + EMBEDDED_MATH_MARKER_LEN);
         self.selection = self.clamp_selection(RichTextSelection::caret(after));
         self.sync_typing_style_from_caret();
@@ -3768,7 +3781,7 @@ pub fn layout_rich_text(
                         running += run.text.len();
                     }
                 }
-                InlineNode::EmbeddedMath { id, statement } => {
+                InlineNode::EmbeddedMath { id, statement, .. } => {
                     let result_text = options.embedded_results.get(id).cloned();
                     // The result text brings its own equals sign.
                     let statement = &match statement {

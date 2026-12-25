@@ -1175,6 +1175,7 @@ fn embedded_statements<'a>(
         .and_then(|editor| editor.region_rich_text_document(region_id))
         .unwrap_or(document)
         .embedded_math()
+        .filter(|embedded| !embedded.display_only)
         .map(|embedded| embedded.statement)
         .filter(|statement| !crate::struct_editor::statement_has_placeholders(statement))
 }
@@ -1812,7 +1813,9 @@ pub fn region_specs_with_base(
                 };
                 specs.push(RegionSpec::text(text_id, live_document.plain_text()));
                 for embedded in live_document.embedded_math() {
-                    if crate::struct_editor::statement_has_placeholders(embedded.statement) {
+                    if embedded.display_only
+                        || crate::struct_editor::statement_has_placeholders(embedded.statement)
+                    {
                         continue;
                     }
                     let embedded_id = if used_ids.insert(embedded.id) {
@@ -2457,6 +2460,7 @@ fn build_region_display(
                     .chained_numeric()
                     .and_then(NumericEval::unit_text);
                 let outcome = if is_disabled
+                    || embedded.display_only
                     || crate::struct_editor::statement_has_placeholders(embedded.statement)
                 {
                     None

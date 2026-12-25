@@ -1512,8 +1512,8 @@ fn check_and_convert_singular_plural_summaries() {
         "d2.mcdx",
         mcdx_with_regions(
             r#"
-            <region region-id="0" top="10" left="0"><math><ml:real>1</ml:real></math></region>
-            <region region-id="1" top="20" left="0"><math><ml:real>2</ml:real></math></region>
+            <region region-id="0" top="10" left="0"><math><ml:eval><ml:real>1</ml:real></ml:eval></math></region>
+            <region region-id="1" top="20" left="0"><math><ml:eval><ml:real>2</ml:real></ml:eval></math></region>
             "#,
         ),
     );

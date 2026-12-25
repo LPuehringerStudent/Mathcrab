@@ -20,8 +20,12 @@
 //!   `continue`), extended operators (`factorial`, `percent`, `conjugate`,
 //!   `transpose`, `determinant`, `crossProduct`, `matrow`, `matcol`,
 //!   `vectorize`, `vectorSum`, `polar`, `xor`, `elementOf`), symbolic
-//!   evaluation (`symEval` plus `command` keyword stacks), and solver calls
-//!   (`Find`, `Minimize`, `Maximize`, `Minerr`, `Odesolve`, `polyroots`).
+//!   evaluation (`symEval` plus `command` keyword stacks, including
+//!   `<sequence>`-encoded stacked and multi-argument keywords), empty
+//!   `<placeholder/>` slots, and solver calls (`Find`, `Minimize`, `Maximize`,
+//!   `Minerr`, `Odesolve`, `polyroots`). Bare math expressions, regions marked
+//!   `disable-calc`, and incomplete placeholder regions import as display-only
+//!   and are not calculated.
 //! - Text regions: inline XAML `FlowDocument`/`Section`/`Paragraph`/`Run`
 //!   trees or external `*.XamlPackage` parts (via `item-idref`) are mapped to
 //!   styled [`crate::RichTextDocument`]s with paragraphs, runs, hyperlinks,
@@ -152,6 +156,12 @@ const MAX_REGION_DEPTH: usize = 64;
 
 /// Maximum nesting depth of math expressions.
 const MAX_EXPR_DEPTH: usize = 256;
+
+/// Canonical identifier used for an empty `<ml:placeholder/>` slot.
+///
+/// The app's structural editor and renderer recognize this token and draw a
+/// placeholder box, mirroring the `MathEditNode::Placeholder` convention.
+const PLACEHOLDER_TOKEN: &str = "__mathcrab_placeholder__";
 
 /// Errors produced while reading or parsing an `.mcdx` worksheet.
 #[derive(Debug)]
@@ -1070,6 +1080,12 @@ fn parse_bool_ci(node: Node<'_, '_>, name: &str) -> Option<bool> {
     }
 }
 
+/// Mathcad spells the calculation-disable flag `disable-calc`; accept the
+/// descriptive `disable-calculation` alias seen in hand-written fixtures too.
+fn parse_calc_disabled_attr(node: Node<'_, '_>) -> Option<bool> {
+    parse_bool_attr(node, "disable-calc").or_else(|| parse_bool_attr(node, "disable-calculation"))
+}
+
 fn push_warning(
     warnings: &mut Vec<McdxWarning>,
     region_id: Option<&str>,
@@ -1961,11 +1977,12 @@ fn insert_embedded_math(
     offset_chars: Option<usize>,
     id: u64,
     statement: Statement,
+    display_only: bool,
 ) {
     if document.paragraphs.is_empty() {
         document.paragraphs.push(Paragraph {
             style: ParagraphStyle::default(),
-            inlines: vec![InlineNode::EmbeddedMath { id, statement }],
+            inlines: vec![inline_from_parts(id, statement, display_only)],
         });
         return;
     }
@@ -1975,7 +1992,7 @@ fn insert_embedded_math(
         {
             paragraph
                 .inlines
-                .push(InlineNode::EmbeddedMath { id, statement });
+                .push(inline_from_parts(id, statement, display_only));
         }
         return;
     };
@@ -1997,6 +2014,7 @@ fn insert_embedded_math(
             remaining,
             id,
             statement,
+            display_only,
         );
         return;
     }
@@ -2005,7 +2023,15 @@ fn insert_embedded_math(
     {
         paragraph
             .inlines
-            .push(InlineNode::EmbeddedMath { id, statement });
+            .push(inline_from_parts(id, statement, display_only));
+    }
+}
+
+fn inline_from_parts(id: u64, statement: Statement, display_only: bool) -> InlineNode {
+    if display_only {
+        InlineNode::embedded_display_math(id, statement)
+    } else {
+        InlineNode::embedded_math(id, statement)
     }
 }
 
@@ -2014,6 +2040,7 @@ fn insert_embedded_math_in_paragraph(
     offset_chars: usize,
     id: u64,
     statement: Statement,
+    display_only: bool,
 ) {
     if paragraph.inlines.len() >= MAX_RICH_TEXT_INLINES_PER_PARAGRAPH {
         return;
@@ -2066,7 +2093,7 @@ fn insert_embedded_math_in_paragraph(
     let index = insert_at.unwrap_or(paragraph.inlines.len());
     paragraph
         .inlines
-        .insert(index, InlineNode::EmbeddedMath { id, statement });
+        .insert(index, inline_from_parts(id, statement, display_only));
 }
 
 /// Remove the one-space placeholder at `offset_chars` and insert `statement`
@@ -2077,12 +2104,13 @@ fn insert_embedded_math_replacing_placeholder(
     offset_chars: usize,
     id: u64,
     statement: Statement,
+    display_only: bool,
 ) {
     let Some(paragraph) = document.paragraphs.get_mut(paragraph_index) else {
         return;
     };
     remove_placeholder_space_at(paragraph, offset_chars);
-    insert_embedded_math_in_paragraph(paragraph, offset_chars, id, statement);
+    insert_embedded_math_in_paragraph(paragraph, offset_chars, id, statement, display_only);
 }
 
 /// Remove a single placeholder space character at `offset_chars`.
@@ -2158,6 +2186,10 @@ fn remove_placeholder_space_at(paragraph: &mut Paragraph, offset_chars: usize) -
 struct MathRegionMeta {
     optimize: bool,
     disable_calc: Option<bool>,
+    /// True when the region's top-level math element is a bare expression
+    /// rather than a definition or evaluation. Mathcad Prime displays such
+    /// regions without calculating them.
+    display_only: bool,
     display_unit: Option<String>,
     result_format: Option<ResultFormatOverride>,
     math_format: MathFormat,
@@ -2189,6 +2221,10 @@ fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), 
 
     let expression_node = expression_node
         .ok_or_else(|| McdxError::Invalid("math region has no expression".to_string()))?;
+    let display_only = !matches!(
+        local_name(expression_node),
+        "define" | "globalDefine" | "eval" | "symEval"
+    );
     let statement = match local_name(expression_node) {
         "define" | "localDefine" => parse_define(expression_node, 0)?,
         "globalDefine" => parse_global_define(expression_node, 0)?,
@@ -2203,12 +2239,164 @@ fn parse_math_region(node: Node<'_, '_>) -> Result<(Statement, MathRegionMeta), 
     };
     let meta = MathRegionMeta {
         optimize: parse_bool_attr(node, "optimize").unwrap_or(false),
-        disable_calc: parse_bool_attr(node, "disable-calc"),
+        disable_calc: parse_calc_disabled_attr(node),
+        display_only,
         display_unit,
         result_format,
         math_format,
     };
     Ok((statement, meta))
+}
+
+fn statement_contains_placeholder(statement: &Statement) -> bool {
+    let symbolic_contains = |keywords: &[SymbolicKeyword]| {
+        keywords.iter().any(|keyword| {
+            keyword.name == PLACEHOLDER_TOKEN
+                || keyword.arguments.iter().any(expr_contains_placeholder)
+        })
+    };
+    let numeric_contains = |numeric: Option<&NumericEval>| {
+        numeric
+            .and_then(|numeric| numeric.unit.as_ref())
+            .is_some_and(expr_contains_placeholder)
+    };
+    match statement {
+        Statement::Evaluate(expr) => expr_contains_placeholder(expr),
+        Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
+            name == PLACEHOLDER_TOKEN || expr_contains_placeholder(expr)
+        }
+        Statement::DefineElements { target, expr } => {
+            expr_contains_placeholder(target) || expr_contains_placeholder(expr)
+        }
+        Statement::DefineFunction { name, params, body } => {
+            name == PLACEHOLDER_TOKEN
+                || params.iter().any(|param| param == PLACEHOLDER_TOKEN)
+                || expr_contains_placeholder(body)
+        }
+        Statement::SymbolicEval { expr, keywords, .. } => {
+            expr_contains_placeholder(expr) || symbolic_contains(keywords)
+        }
+        Statement::SymbolicChain {
+            base,
+            symbolic,
+            numeric,
+        } => {
+            statement_contains_placeholder(base)
+                || symbolic_contains(&symbolic.keywords)
+                || numeric_contains(numeric.as_ref())
+        }
+        Statement::ShownDefinition { base, numeric } => {
+            statement_contains_placeholder(base) || numeric_contains(Some(numeric))
+        }
+    }
+}
+
+fn bounds_contains_placeholder(bounds: &IterationBounds) -> bool {
+    match bounds {
+        IterationBounds::Bounds { lower, upper } => {
+            expr_contains_placeholder(lower) || expr_contains_placeholder(upper)
+        }
+        IterationBounds::Range(range) => expr_contains_placeholder(range),
+    }
+}
+
+fn steps_contain_placeholder(steps: &[ProgramStep]) -> bool {
+    steps.iter().any(|step| match step {
+        ProgramStep::LocalAssign { target, expr } => {
+            expr_contains_placeholder(target) || expr_contains_placeholder(expr)
+        }
+        ProgramStep::If {
+            condition,
+            then_body,
+            branches,
+            else_body,
+        } => {
+            expr_contains_placeholder(condition)
+                || steps_contain_placeholder(then_body)
+                || branches.iter().any(|branch| {
+                    expr_contains_placeholder(&branch.condition)
+                        || steps_contain_placeholder(&branch.body)
+                })
+                || else_body.as_deref().is_some_and(steps_contain_placeholder)
+        }
+        ProgramStep::For {
+            var,
+            iterable,
+            body,
+        } => {
+            var == PLACEHOLDER_TOKEN
+                || expr_contains_placeholder(iterable)
+                || steps_contain_placeholder(body)
+        }
+        ProgramStep::While { condition, body } => {
+            expr_contains_placeholder(condition) || steps_contain_placeholder(body)
+        }
+        ProgramStep::Try { body, on_error } => {
+            steps_contain_placeholder(body) || steps_contain_placeholder(on_error)
+        }
+        ProgramStep::Break | ProgramStep::Continue => false,
+        ProgramStep::Return(expr) | ProgramStep::Expr(expr) => expr_contains_placeholder(expr),
+    })
+}
+
+fn expr_contains_placeholder(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::AffineQuantity { .. } => false,
+        Expr::Ident(name) => name == PLACEHOLDER_TOKEN,
+        Expr::Neg(inner) | Expr::Not(inner) => expr_contains_placeholder(inner),
+        Expr::Call { name, args } => {
+            name == PLACEHOLDER_TOKEN || args.iter().any(expr_contains_placeholder)
+        }
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::Compare { lhs, rhs, .. }
+        | Expr::Logical { lhs, rhs, .. } => {
+            expr_contains_placeholder(lhs) || expr_contains_placeholder(rhs)
+        }
+        Expr::Vector(items) | Expr::Matrix { data: items, .. } => {
+            items.iter().any(expr_contains_placeholder)
+        }
+        Expr::Range { start, next, end } => {
+            expr_contains_placeholder(start)
+                || next.as_deref().is_some_and(expr_contains_placeholder)
+                || expr_contains_placeholder(end)
+        }
+        Expr::Index { target, indices } => {
+            expr_contains_placeholder(target) || indices.iter().any(expr_contains_placeholder)
+        }
+        Expr::Derivative { var, order, body } | Expr::PartialDerivative { var, order, body } => {
+            var == PLACEHOLDER_TOKEN
+                || order.as_deref().is_some_and(expr_contains_placeholder)
+                || expr_contains_placeholder(body)
+        }
+        Expr::Integral {
+            var,
+            lower,
+            upper,
+            body,
+            ..
+        } => {
+            var == PLACEHOLDER_TOKEN
+                || expr_contains_placeholder(lower)
+                || expr_contains_placeholder(upper)
+                || expr_contains_placeholder(body)
+        }
+        Expr::Summation { var, bounds, body } | Expr::Product { var, bounds, body } => {
+            var == PLACEHOLDER_TOKEN
+                || bounds_contains_placeholder(bounds)
+                || expr_contains_placeholder(body)
+        }
+        Expr::Gradient { vars, body } => {
+            vars.iter().any(|var| var == PLACEHOLDER_TOKEN) || expr_contains_placeholder(body)
+        }
+        Expr::Limit {
+            var, target, body, ..
+        } => {
+            var == PLACEHOLDER_TOKEN
+                || expr_contains_placeholder(target)
+                || expr_contains_placeholder(body)
+        }
+        Expr::Program(steps) => steps_contain_placeholder(steps),
+    }
 }
 
 fn parse_eval(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
@@ -2360,13 +2548,15 @@ fn parse_function_define(
     let mut params = Vec::new();
     for param_node in bound_vars.children().filter(Node::is_element) {
         let param_node = unwrap_parens(param_node)?;
-        if local_name(param_node) != "id" {
-            return Err(McdxError::Invalid(format!(
-                "function parameter must be an <id>, found <{}>",
-                local_name(param_node)
-            )));
-        }
-        let param_name = definition_name(&parse_id(param_node)?);
+        let param_name = match local_name(param_node) {
+            "id" => definition_name(&parse_id(param_node)?),
+            "placeholder" => PLACEHOLDER_TOKEN.to_string(),
+            other => {
+                return Err(McdxError::Invalid(format!(
+                    "function parameter must be an <id>, found <{other}>"
+                )));
+            }
+        };
         if params.iter().any(|existing| existing == &param_name) {
             return Err(McdxError::Invalid(format!(
                 "duplicate function parameter '{param_name}' in define"
@@ -2486,13 +2676,28 @@ fn parse_sym_eval(node: Node<'_, '_>, depth: usize) -> Result<(Expr, SymbolicSpe
     Ok((expr, symbolic))
 }
 
+/// Flatten Prime's left-nested `<sequence>` argument-separator tree into its
+/// comma-separated items, preserving source order.
+fn collect_command_items<'a, 'input>(node: Node<'a, 'input>, out: &mut Vec<Node<'a, 'input>>) {
+    for child in node.children().filter(Node::is_element) {
+        if local_name(child) == "sequence" {
+            collect_command_items(child, out);
+        } else if local_name(child) != "placeholder" {
+            out.push(child);
+        }
+    }
+}
+
 fn parse_command_keyword(node: Node<'_, '_>) -> Result<Option<SymbolicKeyword>, McdxError> {
-    let children: Vec<Node<'_, '_>> = node.children().filter(Node::is_element).collect();
-    if children.is_empty()
-        || children
-            .iter()
-            .all(|child| local_name(*child) == "placeholder")
-    {
+    let mut children = Vec::new();
+    for child in node.children().filter(Node::is_element) {
+        if local_name(child) == "sequence" {
+            collect_command_items(child, &mut children);
+        } else if local_name(child) != "placeholder" {
+            children.push(child);
+        }
+    }
+    if children.is_empty() {
         return Ok(None);
     }
     let first = children[0];
@@ -2543,16 +2748,7 @@ fn parse_command_keyword(node: Node<'_, '_>) -> Result<Option<SymbolicKeyword>, 
         }
     }
     for child in &children[1..] {
-        if local_name(*child) == "placeholder" {
-            continue;
-        }
-        if local_name(*child) == "sequence" {
-            for item in child.children().filter(Node::is_element) {
-                arguments.push(parse_expr(item, 2)?);
-            }
-        } else {
-            arguments.push(parse_expr(*child, 2)?);
-        }
+        arguments.push(parse_expr(*child, 2)?);
     }
     let Some(name) = name else {
         return Ok(None);
@@ -2604,6 +2800,7 @@ fn parse_expr(node: Node<'_, '_>, depth: usize) -> Result<Expr, McdxError> {
         "eval" => parse_eval(node, depth),
         "provenance" => parse_provenance(node, depth),
         "id" => parse_id_expr(node),
+        "placeholder" => Ok(Expr::Ident(PLACEHOLDER_TOKEN.to_string())),
         "apply" => parse_apply(node, depth),
         "matrix" => parse_matrix(node, depth),
         "mixed" => parse_mixed(node, depth),
@@ -3490,13 +3687,15 @@ fn parse_lambda(node: Node<'_, '_>, depth: usize) -> Result<(String, Expr), Mcdx
         .find(Node::is_element)
         .ok_or_else(|| McdxError::Invalid("lambda boundVars is empty".to_string()))?;
     let var_node = unwrap_parens(var_node)?;
-    if local_name(var_node) != "id" {
-        return Err(McdxError::Invalid(format!(
-            "lambda bound variable must be an <id>, found <{}>",
-            local_name(var_node)
-        )));
-    }
-    let var = definition_name(&parse_id(var_node)?);
+    let var = match local_name(var_node) {
+        "id" => definition_name(&parse_id(var_node)?),
+        "placeholder" => PLACEHOLDER_TOKEN.to_string(),
+        other => {
+            return Err(McdxError::Invalid(format!(
+                "lambda bound variable must be an <id>, found <{other}>"
+            )));
+        }
+    };
     let body = parse_expr(children[1], depth + 1)?;
     Ok((var, body))
 }
@@ -5875,7 +6074,7 @@ fn parse_region_node<R: Read + Seek>(
 
 fn base_region_flags(region: Node<'_, '_>) -> RegionFlags {
     RegionFlags {
-        disable_calc: parse_bool_attr(region, "disable-calc").unwrap_or(false),
+        disable_calc: parse_calc_disabled_attr(region).unwrap_or(false),
         show_border: parse_bool_attr(region, "show-border").unwrap_or(false),
         optimize: false,
         display_unit: None,
@@ -5986,7 +6185,10 @@ fn handle_region_math(
             flags.math_format = meta.math_format;
             flags.display_unit = meta.display_unit;
             if let Some(disable) = meta.disable_calc {
-                flags.disable_calc = disable;
+                flags.disable_calc |= disable;
+            }
+            if meta.display_only || statement_contains_placeholder(&statement) {
+                flags.disable_calc = true;
             }
             if let Some((raw, name)) = renamed_definition(child) {
                 push_warning(
@@ -6045,7 +6247,7 @@ fn handle_region_text<R: Read + Seek>(
     depth: usize,
 ) -> Result<Vec<ParsedRegion>, McdxError> {
     let mut flags = base_region_flags(region);
-    if let Some(disable) = parse_bool_attr(child, "disable-calc") {
+    if let Some(disable) = parse_calc_disabled_attr(child) {
         flags.disable_calc = disable;
     }
     parse_text_content(
@@ -6066,7 +6268,7 @@ fn handle_region_plot<R: Read + Seek>(
     warnings: &mut Vec<McdxWarning>,
 ) -> Result<Vec<ParsedRegion>, McdxError> {
     let mut flags = base_region_flags(region);
-    if let Some(disable) = parse_bool_attr(child, "disable-calc") {
+    if let Some(disable) = parse_calc_disabled_attr(child) {
         flags.disable_calc = disable;
     }
     let plot_size = size.or_else(|| parse_plot_dimensions(child));
@@ -6149,7 +6351,7 @@ fn handle_region_solveblock<R: Read + Seek>(
         region_id,
     )?;
     let mut flags = base_region_flags(region);
-    if let Some(disable) = parse_bool_attr(child, "disable-calc") {
+    if let Some(disable) = parse_calc_disabled_attr(child) {
         flags.disable_calc = disable;
     }
     Ok(vec![build_parsed_region(
@@ -6174,7 +6376,7 @@ fn handle_region_spec_table(
     depth: usize,
 ) -> Result<Vec<ParsedRegion>, McdxError> {
     let mut flags = base_region_flags(region);
-    if let Some(disable) = parse_bool_attr(child, "disable-calc") {
+    if let Some(disable) = parse_calc_disabled_attr(child) {
         flags.disable_calc = disable;
     }
     match parse_spec_table_content(child, depth) {
@@ -6222,7 +6424,7 @@ fn handle_region_picture<R: Read + Seek>(
     warnings: &mut Vec<McdxWarning>,
 ) -> Result<Vec<ParsedRegion>, McdxError> {
     let mut flags = base_region_flags(region);
-    if let Some(disable) = parse_bool_attr(child, "disable-calc") {
+    if let Some(disable) = parse_calc_disabled_attr(child) {
         flags.disable_calc = disable;
     }
     match parse_picture_content(child, WORKSHEET_PART, parts, size)? {
@@ -6257,7 +6459,7 @@ fn handle_region_reference(
     warnings: &mut Vec<McdxWarning>,
 ) -> Result<Vec<ParsedRegion>, McdxError> {
     let mut flags = base_region_flags(region);
-    if let Some(disable) = parse_bool_attr(child, "disable-calc") {
+    if let Some(disable) = parse_calc_disabled_attr(child) {
         flags.disable_calc = disable;
     }
     match parse_reference_content(child) {
@@ -6434,6 +6636,7 @@ fn parse_text_content<R: Read + Seek>(
             offset: Option<usize>,
             id: u64,
             statement: Statement,
+            display_only: bool,
             consumed: bool,
         }
         let mut embedded: Vec<InlineMath> = Vec::new();
@@ -6442,7 +6645,9 @@ fn parse_text_content<R: Read + Seek>(
                 let offset = attr_local(*nested, "text-caret-position")
                     .and_then(|raw| raw.trim().parse::<usize>().ok());
                 match parse_math_region(math_node) {
-                    Ok((statement, _)) => {
+                    Ok((statement, meta)) => {
+                        let display_only =
+                            meta.display_only || statement_contains_placeholder(&statement);
                         let id = worksheet.allocate_region_id().ok_or_else(|| {
                             McdxError::Invalid("too many regions in worksheet".to_string())
                         })?;
@@ -6450,6 +6655,7 @@ fn parse_text_content<R: Read + Seek>(
                             offset,
                             id,
                             statement,
+                            display_only,
                             consumed: false,
                         });
                     }
@@ -6491,7 +6697,7 @@ fn parse_text_content<R: Read + Seek>(
                 .filter_map(|(index, item)| item.offset.map(|offset| (offset, index)))
                 .collect();
             carets.sort_by_key(|(offset, _)| *offset);
-            let mut inserts: Vec<(usize, usize, u64, Statement)> = Vec::new();
+            let mut inserts: Vec<(usize, usize, u64, Statement, bool)> = Vec::new();
             let mut ordered_placeholders = placeholders.clone();
             ordered_placeholders.sort_by_key(|&(paragraph, offset)| (paragraph, offset));
             for ((_, index), (paragraph, char_offset)) in
@@ -6499,22 +6705,35 @@ fn parse_text_content<R: Read + Seek>(
             {
                 let item = &mut embedded[index];
                 item.consumed = true;
-                inserts.push((paragraph, char_offset, item.id, item.statement.clone()));
+                inserts.push((
+                    paragraph,
+                    char_offset,
+                    item.id,
+                    item.statement.clone(),
+                    item.display_only,
+                ));
             }
             inserts.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
-            for (paragraph, char_offset, id, statement) in inserts {
+            for (paragraph, char_offset, id, statement, display_only) in inserts {
                 insert_embedded_math_replacing_placeholder(
                     &mut document,
                     paragraph,
                     char_offset,
                     id,
                     statement,
+                    display_only,
                 );
             }
         }
         for item in embedded {
             if !item.consumed {
-                insert_embedded_math(&mut document, item.offset, item.id, item.statement);
+                insert_embedded_math(
+                    &mut document,
+                    item.offset,
+                    item.id,
+                    item.statement,
+                    item.display_only,
+                );
             }
         }
         items.push(build_parsed_region(

@@ -290,6 +290,7 @@ pub fn resolved_paragraph_to_rich_text(
                     inlines.push(InlineNode::EmbeddedMath {
                         id: index as u64,
                         statement: statement.clone(),
+                        display_only: false,
                     });
                 }
             }

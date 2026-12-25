@@ -488,7 +488,9 @@ fn collect_worksheet_definitions(
             },
             RegionKind::RichText(document) => {
                 for embedded in document.embedded_math() {
-                    if crate::struct_editor::statement_has_placeholders(embedded.statement) {
+                    if embedded.display_only
+                        || crate::struct_editor::statement_has_placeholders(embedded.statement)
+                    {
                         continue;
                     }
                     definitions.push((

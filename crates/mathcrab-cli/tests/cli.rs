@@ -623,15 +623,71 @@ fn malformed_mcdx_imports_fail_cleanly() {
 
     let unsupported = temp.write(
         "unsupported.mcdx",
-        mcdx_with_regions(r#"<region region-id="0"><math><ml:placeholder/></math></region>"#),
+        mcdx_with_regions(
+            r#"<region region-id="0"><math><ml:chem><ml:real>1</ml:real></ml:chem></math></region>"#,
+        ),
     );
     let out = mathcrab(&["import", utf8_path(&unsupported)]);
     assert_eq!(exit_code(&out), 4);
     assert!(
-        stderr_text(&out).contains("unsupported math element: placeholder"),
+        stderr_text(&out).contains("unsupported math element: chem"),
         "stderr={}",
         stderr_text(&out)
     );
+}
+
+#[test]
+fn mcdx_bare_and_disabled_regions_skip_evaluation() {
+    let temp = TempDir::new();
+    let path = temp.write(
+        "display-only.mcdx",
+        mcdx_with_regions(
+            r#"
+            <region region-id="0" top="10" left="0">
+              <math><ml:id>M</ml:id></math>
+            </region>
+            <region region-id="1" top="20" left="0">
+              <math>
+                <ml:apply>
+                  <ml:equal/>
+                  <ml:id>W</ml:id>
+                  <ml:apply><ml:mult/><ml:id>M</ml:id><ml:id>g</ml:id></ml:apply>
+                </ml:apply>
+              </math>
+            </region>
+            <region region-id="2" top="30" left="0">
+              <math><ml:eval><ml:apply><ml:plus/><ml:real>1</ml:real><ml:real>2</ml:real></ml:apply></ml:eval></math>
+            </region>
+            <region region-id="3" top="40" left="0" disable-calculation="true">
+              <math><ml:eval><ml:id>missing</ml:id></ml:eval></math>
+            </region>
+            <region region-id="4" top="50" left="0">
+              <math><ml:define><ml:id>x</ml:id><ml:real>2</ml:real></ml:define></math>
+            </region>
+            <region region-id="5" top="60" left="0">
+              <math>
+                <ml:symEval>
+                  <ml:apply><ml:plus/><ml:id>x</ml:id><ml:id>x</ml:id></ml:apply>
+                  <ml:command><ml:sequence>
+                    <ml:id>explicit</ml:id><ml:id>simplify</ml:id>
+                  </ml:sequence></ml:command>
+                </ml:symEval>
+              </math>
+            </region>
+            "#,
+        ),
+    );
+    let path_str = utf8_path(&path);
+    let out = mathcrab(&["check", path_str]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "ok: 3 regions\n");
+    assert_eq!(stderr_text(&out), "");
+
+    let out = mathcrab(&["check", "--format=json", path_str]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    let json = stdout_text(&out);
+    assert!(json.contains("\"checked\":3"), "stdout={json}");
+    assert!(json.contains("\"errors\":[]"), "stdout={json}");
 }
 
 #[test]
@@ -1537,11 +1593,13 @@ fn convert_json_and_overwrite_and_write_failures() {
 
     let unsupported = temp.write(
         "unsupported.mcdx",
-        mcdx_with_regions(r#"<region region-id="0"><math><ml:placeholder/></math></region>"#),
+        mcdx_with_regions(
+            r#"<region region-id="0"><math><ml:chem><ml:real>1</ml:real></ml:chem></math></region>"#,
+        ),
     );
     let out = mathcrab(&["convert", utf8_path(&unsupported), new_output_str]);
     assert_eq!(exit_code(&out), 4);
-    assert!(stderr_text(&out).contains("unsupported math element: placeholder"));
+    assert!(stderr_text(&out).contains("unsupported math element: chem"));
     assert!(!new_output.exists());
 
     let no_parent = temp.path().join("missing-dir").join("out.mcrab");
@@ -1687,15 +1745,17 @@ fn valid_mcdx_fixture() -> Vec<u8> {
         </region>
         <region region-id="4" top="220" left="0">
           <math>
-            <ml:apply>
-              <ml:mult/>
+            <ml:eval>
               <ml:apply>
-                <ml:plus/>
-                <ml:id>y</ml:id>
-                <ml:id>x</ml:id>
+                <ml:mult/>
+                <ml:apply>
+                  <ml:plus/>
+                  <ml:id>y</ml:id>
+                  <ml:id>x</ml:id>
+                </ml:apply>
+                <ml:id>m</ml:id>
               </ml:apply>
-              <ml:id>m</ml:id>
-            </ml:apply>
+            </ml:eval>
           </math>
         </region>
         "#,
@@ -1845,7 +1905,7 @@ fn convert_html_and_rtf_exports_and_reports_mcdx_warnings() {
               <math><ml:define><ml:id>x</ml:id><ml:real>6</ml:real></ml:define></math>
             </region>
             <region region-id="1" top="40" left="0">
-              <math><ml:apply><ml:mult/><ml:id>x</ml:id><ml:real>7</ml:real></ml:apply></math>
+              <math><ml:eval><ml:apply><ml:mult/><ml:id>x</ml:id><ml:real>7</ml:real></ml:apply></ml:eval></math>
             </region>
             <region region-id="2" top="80" left="0">
               <text><FlowDocument xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"><Paragraph><Run>Styled note</Run></Paragraph></FlowDocument></text>

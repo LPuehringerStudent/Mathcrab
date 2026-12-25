@@ -386,7 +386,7 @@ pub fn find_matches(
                     }
                     if options.find_in_math {
                         for (inline_index, inline) in paragraph.inlines.iter().enumerate() {
-                            let InlineNode::EmbeddedMath { id, statement } = inline else {
+                            let InlineNode::EmbeddedMath { id, statement, .. } = inline else {
                                 continue;
                             };
                             let source = linear_source_for_statement(statement);

@@ -21,7 +21,8 @@
 //!   when at its default/absent), `kind`, then the kind payload (`statement`
 //!   for math, `text` for plain text, `rich_text` for styled rich text
 //!   (`{"background":...?,"paragraphs":[...]}` with paragraph styles, runs, hyperlinks, and
-//!   embedded math statements), `collapsed`/`height`/`locked`/`children` for
+//!   embedded math statements, with optional `"display_only": true` for
+//!   display-only imported inline formulas), `collapsed`/`height`/`locked`/`children` for
 //!   areas, `source`/`display_*` for images, `columns`/`rows` for tables,
 //!   `children` for solve blocks, `path` for includes (with an optional `copy` of the definitions), and the full plot model
 //!   (`plot_kind`, `title`, `x_expression`, axis styles/limits, traces,
@@ -5400,7 +5401,7 @@ fn parse_inline(
             Ok(InlineNode::Hyperlink { url, runs })
         }
         "embedded_math" => {
-            check_unknown_fields(object, &["kind", "id", "statement"], path)?;
+            check_unknown_fields(object, &["kind", "id", "statement", "display_only"], path)?;
             let id = require_u64(object, "id", path)?;
             let id_path = child_path(path, "id");
             if id == u64::MAX {
@@ -5429,7 +5430,12 @@ fn parse_inline(
                 require_field(object, "statement", path)?,
                 &child_path(path, "statement"),
             )?;
-            Ok(InlineNode::EmbeddedMath { id, statement })
+            let display_only = optional_bool(object, "display_only", path)?.unwrap_or(false);
+            Ok(InlineNode::EmbeddedMath {
+                id,
+                statement,
+                display_only,
+            })
         }
         other => Err(unsupported_feature(
             kind_path,
@@ -8284,7 +8290,11 @@ impl CanonicalWriter {
                     self.out.push_str("]\n");
                 }
             }
-            InlineNode::EmbeddedMath { id, statement } => {
+            InlineNode::EmbeddedMath {
+                id,
+                statement,
+                display_only,
+            } => {
                 self.push_indent(field_indent);
                 self.out.push_str("\"kind\": \"embedded_math\",\n");
                 self.push_indent(field_indent);
@@ -8299,6 +8309,11 @@ impl CanonicalWriter {
                     json_depth + 1,
                     &child_path(path, "statement"),
                 )?;
+                if *display_only {
+                    self.out.push_str(",\n");
+                    self.push_indent(field_indent);
+                    self.out.push_str("\"display_only\": true");
+                }
                 self.out.push('\n');
             }
         }

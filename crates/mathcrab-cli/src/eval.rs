@@ -275,10 +275,11 @@ pub(crate) fn evaluate_text(src: &str, path: &Path) -> EvalReport {
 pub(crate) fn evaluate_worksheet(worksheet: &Worksheet, path: &Path) -> EvalReport {
     let env =
         environment_for_settings(&worksheet.calculation).with_io_policy(worksheet_io_policy(path));
+    let disabled = worksheet.disabled_region_ids();
     let items = worksheet.evaluation_order_math();
     let symbolic = items
         .iter()
-        .any(|item| item.statement().symbolic().is_some());
+        .any(|item| !disabled.contains(&item.region().id) && item.statement().symbolic().is_some());
     let mut session = Session::new(env, symbolic);
     let mut report = EvalReport {
         options: worksheet_format_options(worksheet),
@@ -286,6 +287,9 @@ pub(crate) fn evaluate_worksheet(worksheet: &Worksheet, path: &Path) -> EvalRepo
     };
     for item in items {
         let region = item.region();
+        if disabled.contains(&region.id) {
+            continue;
+        }
         let location = Location::Region {
             id: item.id(),
             x: region.pos.x,

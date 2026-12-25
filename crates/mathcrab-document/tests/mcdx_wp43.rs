@@ -1089,7 +1089,7 @@ fn full_synthetic_mcdx_maps_every_region_and_round_trips_mcrab() {
                 assert_eq!(runs[0].text, "link");
                 saw_hyperlink = true;
             }
-            InlineNode::EmbeddedMath { id, statement } => {
+            InlineNode::EmbeddedMath { id, statement, .. } => {
                 embedded_math = Some((*id, statement.clone()));
             }
         }

@@ -268,10 +268,6 @@ fn flattens_nested_regions_in_text_recursively() {
 fn unsupported_math_elements_return_explicit_error() {
     let cases = [
         (
-            r#"<region region-id="0"><math><ml:placeholder/></math></region>"#,
-            "placeholder",
-        ),
-        (
             r#"<region region-id="0"><math><ml:chem><ml:real>1</ml:real></ml:chem></math></region>"#,
             "chem",
         ),

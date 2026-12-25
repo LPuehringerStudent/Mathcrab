@@ -475,6 +475,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Mathcad `.mcdx` worksheets with empty `<placeholder/>` slots, stacked or
+  multi-argument symbolic keywords (`<sequence>`), and bare display formulas
+  now import cleanly. Bare and disabled math regions, including inline display
+  math in text, are drawn without being calculated and no longer report
+  undefined-variable errors (#271).
 - Areas from Mathcad worksheets: their content starts below the title bar, and
   blocks below an open or closed area no longer overlap it.
 - Messages about files say what is wrong in plain words, without system error

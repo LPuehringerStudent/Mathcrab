@@ -300,14 +300,15 @@ fn error_variants_display_and_source_contracts() {
     assert!(missing_part_err.to_string().contains(WORKSHEET_PART));
 
     // Unsupported
-    let unsupported_xml = worksheet_xml("<region><math><ml:placeholder/></math></region>");
+    let unsupported_xml =
+        worksheet_xml("<region><math><ml:chem><ml:real>1</ml:real></ml:chem></math></region>");
     let unsupported_err = read_mcdx_bytes(&mcdx_with_xml(&unsupported_xml)).unwrap_err();
     assert!(matches!(
         unsupported_err,
-        McdxError::Unsupported { ref element } if element == "placeholder"
+        McdxError::Unsupported { ref element } if element == "chem"
     ));
     assert!(unsupported_err.source().is_none());
-    assert!(unsupported_err.to_string().contains("placeholder"));
+    assert!(unsupported_err.to_string().contains("chem"));
 
     // Invalid
     let invalid_xml = "<notWorksheet><regions/></notWorksheet>";
@@ -759,14 +760,7 @@ fn parens_function_calls_and_function_definitions_map_to_ast() {
 #[test]
 fn unsupported_elements_operators_function_calls_and_region_families_return_explicit_error() {
     // Unsupported expression elements
-    let expr_elements = [
-        "placeholder",
-        "sequence",
-        "indexer",
-        "lambda",
-        "function",
-        "boundVars",
-    ];
+    let expr_elements = ["sequence", "indexer", "lambda", "function", "boundVars"];
     for elem in expr_elements {
         let xml = worksheet_xml(&format!("<region><math><ml:{elem}/></math></region>"));
         match read_mcdx_bytes(&mcdx_with_xml(&xml)).unwrap_err() {

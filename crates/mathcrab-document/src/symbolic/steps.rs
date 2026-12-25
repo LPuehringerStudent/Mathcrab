@@ -17,7 +17,41 @@ const BELONGS_TO: &[(&str, &[&str])] = &[
 ];
 
 /// Keywords that may follow others on one line: `solve, x, assume, x > 0`.
-const INLINE: &[&str] = &["assume", "decomp", "explicit", "float", "simplify", "using"];
+///
+/// Mathcad's `.mcdx` command stack encodes comma-separated keywords as a
+/// single flat `<sequence>`, e.g. `explicit, solve, t` or `explicit, simplify`.
+/// All symbolic keywords therefore split at a keyword token when they appear
+/// where an argument could start.
+const INLINE: &[&str] = &[
+    "assume",
+    "coeffs",
+    "collect",
+    "combine",
+    "confrac",
+    "decomp",
+    "diff",
+    "differentiate",
+    "explicit",
+    "expand",
+    "factor",
+    "float",
+    "fourier",
+    "int",
+    "integrate",
+    "invfourier",
+    "invlaplace",
+    "invztrans",
+    "laplace",
+    "limit",
+    "parfrac",
+    "rewrite",
+    "series",
+    "simplify",
+    "solve",
+    "substitute",
+    "using",
+    "ztrans",
+];
 
 /// A word that changes what a keyword does: `fully`, `nfact = 1/2` or
 /// `coeff = c, 6`.
