@@ -951,6 +951,22 @@ impl Environment {
         self.vars.get(name)
     }
 
+    /// Call a function value with already evaluated scalar or array arguments.
+    ///
+    /// This is the host entry point used by solve-block callbacks so they get
+    /// the same argument checks, limits, and captured snapshot as a worksheet
+    /// call.
+    pub fn call_function_value(
+        &self,
+        call_name: &str,
+        function: &Arc<FunctionValue>,
+        args: Vec<Value>,
+    ) -> Result<Value, ValueError> {
+        let budget = self.budget();
+        let ctx = EvalContext::top_level(&budget);
+        self.call_function(call_name, function, args, &ctx)
+    }
+
     /// Bind a value directly (used by hosts and worksheet adapters).
     pub fn define(&mut self, name: impl Into<String>, value: Value) {
         let name = name.into();
@@ -1620,6 +1636,9 @@ impl Environment {
     ) -> Result<Value, ValueError> {
         self.check_stopped()?;
         check_call(function, call_name, args.len(), ctx.depth)?;
+        if let Some(native) = function.native() {
+            return native(&args);
+        }
         let recursive = ctx
             .frame
             .is_some_and(|caller| Arc::ptr_eq(caller.function, function));

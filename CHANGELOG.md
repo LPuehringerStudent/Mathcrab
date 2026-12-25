@@ -488,6 +488,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Solve blocks now evaluate in the CLI and desktop worksheets with
+  case-insensitive solver keywords (`Find`/`find`, `Minerr`, `Minimize`,
+  `Maximize`, `Odesolve`), top-level guess values, parameterized solve-block
+  functions, complex roots from real guesses, unit-aware constraints and
+  differential-algebraic constraints. Their solutions and functions propagate
+  to later regions, and `.mcdx` solve-block constraints stay enabled (#279).
 - Mathcad `.mcdx` worksheets with empty `<placeholder/>` slots, stacked or
   multi-argument symbolic keywords (`<sequence>`), and bare display formulas
   now import cleanly. Bare and disabled math regions, including inline display

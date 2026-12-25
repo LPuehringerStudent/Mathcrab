@@ -45,8 +45,8 @@ pub use stdlib::{
 };
 pub use value::{
     Complex, ComplexForm, FormatOptions, FunctionValue, MAX_CALL_DEPTH, MAX_RANGE_LEN, Matrix,
-    Number, QuantityValue, RangeValue, Value, ValueKind, format_unicode_exponents, format_value,
-    format_value_in_unit,
+    NativeFunction, Number, QuantityValue, RangeValue, Value, ValueKind, format_unicode_exponents,
+    format_value, format_value_in_unit,
 };
 
 /// True when `symbol` is an affine temperature unit symbol.

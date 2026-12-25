@@ -4562,10 +4562,13 @@ fn parse_imag_parts(node: Node<'_, '_>) -> Result<(bool, f64, String), McdxError
 }
 
 fn imag_literal(magnitude: f64, symbol: &str) -> Expr {
+    // `<ml:imag>` is an imaginary literal even if the worksheet defines a
+    // variable with the same spelling, so mark its constant label.
+    let imaginary = Expr::Ident(NameLabel::Constant.apply(symbol));
     Expr::Binary {
         op: BinOp::Mul,
         lhs: Box::new(Expr::Number(magnitude)),
-        rhs: Box::new(Expr::Ident(symbol.to_string())),
+        rhs: Box::new(imaginary),
     }
 }
 
@@ -7273,6 +7276,11 @@ fn parse_solveblock_content<R: Read + Seek>(
                 Some("solver") => Some(SolveBlockRole::Solver),
                 _ => None,
             };
+            let explicitly_disabled = parse_calc_disabled_attr(child).is_some()
+                || child
+                    .children()
+                    .filter(Node::is_element)
+                    .any(|content| parse_calc_disabled_attr(content).is_some());
             let mut parsed = parse_region_node(
                 child,
                 worksheet,
@@ -7281,21 +7289,75 @@ fn parse_solveblock_content<R: Read + Seek>(
                 depth + 1,
                 Some(parent_position),
             )?;
-            for item in parsed.drain(..) {
+            for mut item in parsed.drain(..) {
                 let role = explicit_role.unwrap_or_else(|| match &item.region.kind {
-                    RegionKind::Math(
-                        Statement::Define { .. } | Statement::DefineElements { .. },
-                    ) => SolveBlockRole::Guess,
-                    RegionKind::Math(Statement::Evaluate(Expr::Call { name, .. }))
-                        if matches!(
-                            name.to_ascii_lowercase().as_str(),
-                            "find" | "minimize" | "maximize" | "minerr" | "odesolve" | "pdesolve"
-                        ) =>
+                    RegionKind::Math(Statement::Evaluate(Expr::Call { name, .. })) => {
+                        match NameLabel::base(name).to_ascii_lowercase().as_str() {
+                            "find" | "minimize" | "maximize" | "minerr" | "odesolve"
+                            | "pdesolve" => SolveBlockRole::Solver,
+                            _ => SolveBlockRole::Constraint,
+                        }
+                    }
+                    RegionKind::Math(Statement::Define {
+                        expr: Expr::Call { name, .. },
+                        ..
+                    })
+                    | RegionKind::Math(Statement::GlobalDefine {
+                        expr: Expr::Call { name, .. },
+                        ..
+                    }) if matches!(
+                        NameLabel::base(name).to_ascii_lowercase().as_str(),
+                        "find" | "minimize" | "maximize" | "minerr" | "odesolve" | "pdesolve"
+                    ) =>
                     {
                         SolveBlockRole::Solver
                     }
+                    RegionKind::Math(
+                        Statement::DefineDestructure {
+                            expr: Expr::Call { name, .. },
+                            ..
+                        }
+                        | Statement::GlobalDefineDestructure {
+                            expr: Expr::Call { name, .. },
+                            ..
+                        },
+                    ) if matches!(
+                        NameLabel::base(name).to_ascii_lowercase().as_str(),
+                        "find" | "minimize" | "maximize" | "minerr" | "odesolve" | "pdesolve"
+                    ) =>
+                    {
+                        SolveBlockRole::Solver
+                    }
+                    RegionKind::Math(Statement::DefineFunction {
+                        body: Expr::Call { name, .. },
+                        ..
+                    }) if matches!(
+                        NameLabel::base(name).to_ascii_lowercase().as_str(),
+                        "find" | "minimize" | "maximize" | "minerr" | "odesolve" | "pdesolve"
+                    ) =>
+                    {
+                        SolveBlockRole::Solver
+                    }
+                    RegionKind::Math(
+                        Statement::Define { .. }
+                        | Statement::GlobalDefine { .. }
+                        | Statement::DefineElements { .. }
+                        | Statement::DefineDestructure { .. }
+                        | Statement::GlobalDefineDestructure { .. }
+                        | Statement::DefineFunction { .. },
+                    ) => SolveBlockRole::Guess,
                     _ => SolveBlockRole::Constraint,
                 });
+                // Bare constraint equations and bare solver calls inside a solve
+                // block are represented as math-region expressions without
+                // `<ml:eval>`, which the generic importer flags display-only.
+                // They participate in solving unless calc was explicitly disabled.
+                if !explicitly_disabled
+                    && let RegionKind::Math(statement) = &item.region.kind
+                    && !statement_contains_placeholder(statement)
+                {
+                    item.region.disable_calc = false;
+                }
                 children.push(SolveBlockChild {
                     role,
                     region: item.region,
