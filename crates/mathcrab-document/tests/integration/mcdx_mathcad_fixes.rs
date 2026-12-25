@@ -256,7 +256,7 @@ fn complex_imag_string_parens_and_comparison_logical_nodes_import() {
             rhs: Box::new(Expr::Binary {
                 op: BinOp::Mul,
                 lhs: Box::new(Expr::Number(4.0)),
-                rhs: Box::new(Expr::Ident("i".into())),
+                rhs: Box::new(Expr::Ident(mathcrab_core::NameLabel::Constant.apply("i"))),
             }),
         }))
     );
@@ -265,7 +265,7 @@ fn complex_imag_string_parens_and_comparison_logical_nodes_import() {
         RegionKind::Math(Statement::Evaluate(Expr::Binary {
             op: BinOp::Mul,
             lhs: Box::new(Expr::Number(2.0)),
-            rhs: Box::new(Expr::Ident("i".into())),
+            rhs: Box::new(Expr::Ident(mathcrab_core::NameLabel::Constant.apply("i"))),
         }))
     );
     assert_eq!(
@@ -720,4 +720,69 @@ fn contextual_unit_labels_keep_stepped_range_definitions_linear() {
         panic!("expected last resistance");
     };
     assert!((last_r.value.re() - 64.0).abs() < 1e-12);
+}
+
+#[test]
+fn solve_block_constraints_stay_enabled_and_imaginary_literals_ignore_variables() {
+    let ws = parse_regions(
+        r#"
+        <region top="0" left="0">
+          <solveblock><regions>
+            <region region-id="1" solve-block-category="guess-value">
+              <math><ml:define><ml:id>sx</ml:id><ml:real>1</ml:real></ml:define></math>
+            </region>
+            <region region-id="2" solve-block-category="constraint">
+              <math><ml:apply><ml:equal/><ml:id>sx</ml:id><ml:real>4</ml:real></ml:apply></math>
+            </region>
+            <region region-id="3" solve-block-category="solver">
+              <math><ml:eval><ml:apply><ml:id labels="KEYWORD">find</ml:id><ml:id>sx</ml:id></ml:apply></ml:eval></math>
+            </region>
+          </regions></solveblock>
+        </region>
+        "#,
+    );
+    let RegionKind::SolveBlock(block) = &ws.regions()[0].kind else {
+        panic!("expected solve block");
+    };
+    assert_eq!(block.children.len(), 3);
+    assert_eq!(
+        block.children[0].role,
+        mathcrab_document::SolveBlockRole::Guess
+    );
+    assert_eq!(
+        block.children[1].role,
+        mathcrab_document::SolveBlockRole::Constraint
+    );
+    assert_eq!(
+        block.children[2].role,
+        mathcrab_document::SolveBlockRole::Solver
+    );
+    assert!(
+        !block.children[1].region.disable_calc,
+        "constraint should evaluate"
+    );
+    assert!(
+        !block.children[2].region.disable_calc,
+        "solver should evaluate"
+    );
+
+    let ws = parse_regions(
+        r#"
+        <region top="0" left="0">
+          <math><ml:define><ml:id>i</ml:id><ml:real>5</ml:real></ml:define></math>
+        </region>
+        <region top="10" left="0">
+          <math><ml:imag>2</ml:imag></math>
+        </region>
+        "#,
+    );
+    let values = eval_worksheet(&ws);
+    assert_eq!(
+        values[0].as_ref().unwrap(),
+        &Value::Number(Number::real(5.0).unwrap())
+    );
+    assert_eq!(
+        values[1].as_ref().unwrap(),
+        &Value::Number(Number::complex(0.0, 2.0).unwrap())
+    );
 }

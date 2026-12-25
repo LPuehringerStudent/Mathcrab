@@ -19,6 +19,7 @@ pub mod mcdx;
 pub mod mcrab;
 pub mod richtext;
 pub mod settings;
+pub mod solve_block;
 mod spelling;
 pub mod symbolic;
 mod text_styles;

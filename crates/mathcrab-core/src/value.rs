@@ -477,8 +477,12 @@ fn range_count(start: f64, step: f64, end: f64) -> Result<usize, ValueError> {
     Ok(num_f as usize + 1)
 }
 
+/// Callback backing a function value whose body is evaluated by the host
+/// instead of being interpreted from the math AST.
+pub type NativeFunction = Arc<dyn Fn(&[Value]) -> Result<Value, ValueError> + Send + Sync>;
+
 /// Named or anonymous user function value with a lexical capture snapshot.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone)]
 pub struct FunctionValue {
     /// Optional function name.
     pub name: Option<String>,
@@ -488,6 +492,33 @@ pub struct FunctionValue {
     pub body: Arc<Expr>,
     /// Immutable lexical snapshot captured at definition time.
     pub captured: Arc<HashMap<String, Value>>,
+    native: Option<NativeFunction>,
+}
+
+impl std::fmt::Debug for FunctionValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FunctionValue")
+            .field("name", &self.name)
+            .field("params", &self.params)
+            .field("body", &self.body)
+            .field("captured", &self.captured)
+            .field("native", &self.native.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for FunctionValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.params == other.params
+            && self.body == other.body
+            && self.captured == other.captured
+            && match (&self.native, &other.native) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
+    }
 }
 
 impl FunctionValue {
@@ -503,7 +534,27 @@ impl FunctionValue {
             params,
             body,
             captured,
+            native: None,
         }
+    }
+
+    /// Construct a function value whose calls are handled by the host.
+    pub fn from_native<F>(name: Option<String>, params: Vec<String>, native: F) -> Self
+    where
+        F: Fn(&[Value]) -> Result<Value, ValueError> + Send + Sync + 'static,
+    {
+        Self {
+            name,
+            params,
+            body: Arc::new(Expr::Number(0.0)),
+            captured: Arc::default(),
+            native: Some(Arc::new(native)),
+        }
+    }
+
+    /// Host callback when this function is not interpreted from its AST.
+    pub(crate) fn native(&self) -> Option<&NativeFunction> {
+        self.native.as_ref()
     }
 }
 

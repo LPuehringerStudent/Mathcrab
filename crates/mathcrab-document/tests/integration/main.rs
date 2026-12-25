@@ -20,6 +20,7 @@ mod reading_order_fixes;
 mod result_units;
 mod richtext_embedded_math;
 mod small_functions;
+mod solve_block;
 mod symbolic_chains;
 mod symbolic_definitions;
 mod symbolic_keywords;
