@@ -926,6 +926,7 @@ impl<'a, 'k: 'a> Compiler<'a, 'k> {
                     _ => return None,
                 }
             }
+            ProgramStep::LocalDestructure { .. } => return None,
             ProgramStep::Expr(expr) => {
                 let value = self.real(expr)?;
                 if wanted {

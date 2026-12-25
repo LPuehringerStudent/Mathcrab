@@ -1010,6 +1010,29 @@ struct ReadingOrder<'a> {
     redefinitions: BTreeMap<u64, Redefinition>,
 }
 
+/// True when `statement` extends elements of the existing array `name`
+/// rather than defining the name itself.
+fn extends_array_elements(statement: &Statement, name: &str) -> bool {
+    match statement.base() {
+        Statement::DefineElements { target, .. } => target
+            .element_target()
+            .is_some_and(|(base, _)| base == name),
+        Statement::DefineDestructure { target, .. }
+        | Statement::GlobalDefineDestructure { target, .. } => {
+            target.destructure_entries().is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        Expr::Index { target, .. }
+                            if matches!(target.as_ref(), Expr::Ident(base) if base == name)
+                    )
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
 impl<'a> ReadingOrder<'a> {
     fn new(worksheet: &'a Worksheet, editor: Option<&'a EditorSession>) -> Self {
         let order = worksheet.evaluation_order();
@@ -1051,7 +1074,7 @@ impl<'a> ReadingOrder<'a> {
             let Some(statement) = region_statement(region, editor) else {
                 continue;
             };
-            if let Some(name) = statement.defined_name() {
+            for name in statement.defined_names() {
                 define(name);
                 // Names inside a solve block or switched off mean nothing below.
                 if !unbound.contains(&region.id) {
@@ -1062,7 +1085,7 @@ impl<'a> ReadingOrder<'a> {
                         None => Redefinition::of_built_in(name),
                     };
                     // More elements of an array are no new definition of it.
-                    let extends = matches!(statement.base(), Statement::DefineElements { .. })
+                    let extends = extends_array_elements(statement, name)
                         && before == Some(Redefinition::UserVariable);
                     if let Some(before) = before
                         && !extends
@@ -1204,7 +1227,9 @@ fn collect_statement_local_names(stmt: &Statement, out: &mut HashSet<String>) {
         Statement::Define { expr, .. } | Statement::GlobalDefine { expr, .. } => {
             collect_expr_local_names(expr, out);
         }
-        Statement::DefineElements { target, expr } => {
+        Statement::DefineElements { target, expr }
+        | Statement::DefineDestructure { target, expr }
+        | Statement::GlobalDefineDestructure { target, expr } => {
             collect_expr_local_names(target, out);
             collect_expr_local_names(expr, out);
         }
@@ -1324,6 +1349,16 @@ fn collect_step_local_names(step: &mathcrab_core::ProgramStep, out: &mut HashSet
         ProgramStep::LocalAssign { target, expr } => {
             if let Expr::Ident(name) = target {
                 out.insert(name.clone());
+            }
+            collect_expr_local_names(expr, out);
+        }
+        ProgramStep::LocalDestructure { target, expr } => {
+            if let Some(entries) = target.destructure_entries() {
+                for entry in entries {
+                    if let Expr::Ident(name) = entry {
+                        out.insert(name.clone());
+                    }
+                }
             }
             collect_expr_local_names(expr, out);
         }

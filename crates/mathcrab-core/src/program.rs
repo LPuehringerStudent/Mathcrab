@@ -72,6 +72,17 @@ pub enum ProgramStep {
         /// Right-hand side expression evaluated in the current program scope.
         expr: Expr,
     },
+    /// Destructuring local assignment `[a; b] ← expr` or `[a, b] ← expr`.
+    ///
+    /// The right-hand side is evaluated completely before any target is
+    /// written. The target is a matrix or vector of identifiers and indexed
+    /// elements whose shape must match the right-hand-side vector or matrix.
+    LocalDestructure {
+        /// Matrix or vector of assignment targets.
+        target: Expr,
+        /// Right-hand side expression evaluated in the current program scope.
+        expr: Expr,
+    },
     /// Conditional `if condition { then_body } [else if / also if ...] [else ...]`.
     If {
         /// Condition of the leading `if` branch.
@@ -125,6 +136,11 @@ impl ProgramStep {
     /// Build a local assignment step `target ← expr`.
     pub fn assign(target: Expr, expr: Expr) -> Self {
         Self::LocalAssign { target, expr }
+    }
+
+    /// Build a destructuring local assignment step `target ← expr`.
+    pub fn destructure(target: Expr, expr: Expr) -> Self {
+        Self::LocalDestructure { target, expr }
     }
 
     /// Build an expression step.

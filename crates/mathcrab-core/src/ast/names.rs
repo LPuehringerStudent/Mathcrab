@@ -92,7 +92,8 @@ fn visit_expr<'a>(expr: &'a Expr, children: &mut Vec<Node<'a>>, names: &mut Vec<
 
 fn visit_step<'a>(step: &'a ProgramStep, children: &mut Vec<Node<'a>>, names: &mut Vec<&'a str>) {
     match step {
-        ProgramStep::LocalAssign { target, expr } => {
+        ProgramStep::LocalAssign { target, expr }
+        | ProgramStep::LocalDestructure { target, expr } => {
             children.extend([Node::Expr(target), Node::Expr(expr)]);
         }
         ProgramStep::If {

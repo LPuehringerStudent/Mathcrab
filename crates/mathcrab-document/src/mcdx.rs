@@ -2444,6 +2444,22 @@ fn parse_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, McdxError
             let (expr, tail) = parse_evaluation(value, depth + 1)?;
             Ok(with_tail(Statement::Define { name, expr }, tail))
         }
+        "matrix" | "parens" => {
+            let elements = parse_expr(target, depth + 1)?;
+            if elements.destructure_entries().is_none() {
+                return Err(McdxError::Unsupported {
+                    element: local_name(target).to_string(),
+                });
+            }
+            let (expr, tail) = parse_evaluation(value, depth + 1)?;
+            Ok(with_tail(
+                Statement::DefineDestructure {
+                    target: elements,
+                    expr,
+                },
+                tail,
+            ))
+        }
         "apply" => {
             let mut parts = target.children().filter(Node::is_element);
             let callee = parts.next().ok_or_else(|| {
@@ -2505,14 +2521,32 @@ fn parse_global_define(node: Node<'_, '_>, depth: usize) -> Result<Statement, Mc
         )));
     }
     let target = children[0];
-    if local_name(target) != "id" {
-        return Err(McdxError::Unsupported {
-            element: local_name(target).to_string(),
-        });
+    match local_name(target) {
+        "id" => {
+            let name = definition_name(&parse_id(target)?);
+            let (expr, tail) = parse_evaluation(children[1], depth + 1)?;
+            Ok(with_tail(Statement::GlobalDefine { name, expr }, tail))
+        }
+        "matrix" | "parens" => {
+            let elements = parse_expr(target, depth + 1)?;
+            if elements.destructure_entries().is_none() {
+                return Err(McdxError::Unsupported {
+                    element: local_name(target).to_string(),
+                });
+            }
+            let (expr, tail) = parse_evaluation(children[1], depth + 1)?;
+            Ok(with_tail(
+                Statement::GlobalDefineDestructure {
+                    target: elements,
+                    expr,
+                },
+                tail,
+            ))
+        }
+        other => Err(McdxError::Unsupported {
+            element: other.to_string(),
+        }),
     }
-    let name = definition_name(&parse_id(target)?);
-    let (expr, tail) = parse_evaluation(children[1], depth + 1)?;
-    Ok(with_tail(Statement::GlobalDefine { name, expr }, tail))
 }
 
 fn parse_function_define(
@@ -2987,12 +3021,18 @@ fn parse_program_step(node: Node<'_, '_>, depth: usize) -> Result<ProgramStep, M
                 )));
             }
             let target = parse_expr(children[0], depth + 1)?;
-            if !matches!(target, Expr::Ident(_) | Expr::Index { .. }) {
+            let expr = parse_expr(children[1], depth + 1)?;
+            if target.destructure_entries().is_some() {
+                return Ok(ProgramStep::LocalDestructure { target, expr });
+            }
+            if !matches!(target, Expr::Ident(_) | Expr::Index { .. })
+                && target.element_target().is_none()
+            {
                 return Err(McdxError::Invalid(
-                    "localDefine target must be an identifier or indexed element".to_string(),
+                    "localDefine target must be an identifier, indexed element, matrix of targets, or matrix column"
+                        .to_string(),
                 ));
             }
-            let expr = parse_expr(children[1], depth + 1)?;
             Ok(ProgramStep::LocalAssign { target, expr })
         }
         "if" => parse_if_step(node, depth),
@@ -7933,9 +7973,19 @@ fn statement_to_source(statement: &Statement) -> Option<String> {
             expr_to_source(target),
             expr_to_source(expr)
         )),
+        Statement::DefineDestructure { target, expr } => Some(format!(
+            "{} := {}",
+            expr_to_source(target),
+            expr_to_source(expr)
+        )),
         Statement::GlobalDefine { name, expr } => {
             Some(format!("{name} ≡ {}", expr_to_source(expr)))
         }
+        Statement::GlobalDefineDestructure { target, expr } => Some(format!(
+            "{} ≡ {}",
+            expr_to_source(target),
+            expr_to_source(expr)
+        )),
         Statement::DefineFunction { name, params, body } => Some(format!(
             "{name}({}) := {}",
             params.join(", "),

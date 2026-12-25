@@ -1224,7 +1224,8 @@ fn conditional_branch_mentions_ident(branch: &ConditionalBranch, name: &str) -> 
 
 fn program_step_mentions_ident(step: &ProgramStep, name: &str) -> bool {
     match step {
-        ProgramStep::LocalAssign { target, expr } => {
+        ProgramStep::LocalAssign { target, expr }
+        | ProgramStep::LocalDestructure { target, expr } => {
             expr_mentions_ident(target, name) || expr_mentions_ident(expr, name)
         }
         ProgramStep::If {

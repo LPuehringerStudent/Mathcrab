@@ -1627,8 +1627,12 @@ fn format_expr(expr: &Expr) -> String {
 fn format_statement(statement: &Statement) -> String {
     match statement {
         Statement::Define { name, expr } => format!("{name} := {}", format_expr(expr)),
-        Statement::DefineElements { target, expr } => {
+        Statement::DefineElements { target, expr }
+        | Statement::DefineDestructure { target, expr } => {
             format!("{} := {}", format_expr(target), format_expr(expr))
+        }
+        Statement::GlobalDefineDestructure { target, expr } => {
+            format!("{} ≡ {}", format_expr(target), format_expr(expr))
         }
         Statement::DefineFunction { name, params, body } => {
             format!("{name}({}) := {}", params.join(", "), format_expr(body))

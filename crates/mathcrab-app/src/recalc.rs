@@ -1074,10 +1074,23 @@ impl IncrementalEngine {
                 *count = count.saturating_add(1);
                 evaluated.push(id);
                 self.publish(id, publish);
-            } else if let Some(Ok(value)) = &entry.result
-                && let Some(name) = statement.defined_name()
-            {
-                env.define(name, value.clone());
+            } else if let Some(Ok(value)) = &entry.result {
+                let single_value = matches!(
+                    statement.base(),
+                    Statement::Define { .. }
+                        | Statement::GlobalDefine { .. }
+                        | Statement::DefineElements { .. }
+                        | Statement::DefineFunction { .. }
+                );
+                if single_value {
+                    if let Some(name) = statement.defined_name() {
+                        env.define(name, value.clone());
+                    }
+                } else if !statement.defined_names().is_empty() {
+                    // Destructuring stores one right-hand side value, not each
+                    // target binding; replay it to populate every target.
+                    let _ = env.exec(statement);
+                }
             } else if !statement.cleared_names().is_empty() {
                 // It has no value, but an effect on what follows.
                 let _ = env.exec(statement);

@@ -142,7 +142,7 @@ pub fn dependency_statements(block: &SolveBlock) -> Vec<Statement> {
                 expressions.push(body.clone());
             }
             (_, statement) => {
-                if let Some(name) = statement.defined_name() {
+                for name in statement.defined_names() {
                     match child.role {
                         SolveBlockRole::Solver => defined.push(name.to_string()),
                         _ => own.push(name.to_string()),
@@ -248,6 +248,8 @@ fn parse_constraint(region: &Region) -> Result<ParsedConstraint, String> {
         Statement::Define { .. }
         | Statement::GlobalDefine { .. }
         | Statement::DefineElements { .. }
+        | Statement::DefineDestructure { .. }
+        | Statement::GlobalDefineDestructure { .. }
         | Statement::DefineFunction { .. }
         | Statement::SymbolicEval { .. }
         | Statement::SymbolicChain { .. }
@@ -486,6 +488,25 @@ pub fn evaluate_solve_block(
                             existing.1 = value;
                         } else {
                             guess_map.push((name, value));
+                        }
+                    }
+                    base @ (Statement::DefineDestructure { .. }
+                    | Statement::GlobalDefineDestructure { .. }) => {
+                        let names: Vec<String> = base
+                            .defined_names()
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect();
+                        guess_env.exec(base).map_err(|error| {
+                            format!("guess region {} error: {error}", child.region.id)
+                        })?;
+                        for name in names {
+                            let value = guess_env.get(&name).cloned().unwrap_or(Value::Undefined);
+                            if let Some(existing) = guess_map.iter_mut().find(|(n, _)| *n == name) {
+                                existing.1 = value;
+                            } else {
+                                guess_map.push((name, value));
+                            }
                         }
                     }
                     Statement::Evaluate(_)

@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Destructuring vector and matrix definitions: `[a; b] := [1; 2]` and
+  `[a, b] := [1, 2]` define all targets at once, and `[x[i+1]; y[i+1]] := ...`
+  repeats over range variables. Indexed targets can update existing arrays.
+  Global definitions (`≡`) and program local assignments (`[a; b] ← [1; 2]`)
+  work the same way. `.mcdx` files with matrix definition targets import, and
+  `.mcrab`, HTML and RTF keep them.
 - 3D and contour plots over range variables: with `u := 0, 0.1..6` and
   `v := -3..3`, a surface `f(u, v)` has a node for each pair, and a vector of
   three elements over one range is a curve.

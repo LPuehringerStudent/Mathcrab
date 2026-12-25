@@ -176,6 +176,38 @@ pub fn extract_statement_symbols(region: RegionId, statement: &Statement) -> Sta
             symbols.references = collect_references(target, &mut symbols.truncated);
             Some(expr)
         }
+        Statement::DefineDestructure { target, expr }
+        | Statement::GlobalDefineDestructure { target, expr } => {
+            if let Some(entries) = target.destructure_entries() {
+                for entry in entries {
+                    let name = match entry {
+                        Expr::Ident(name) => Some(name.as_str()),
+                        Expr::Index { target, .. } => match target.as_ref() {
+                            Expr::Ident(name) => Some(name.as_str()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(name) = name
+                        && !symbols.defines.iter().any(|define| define.name == name)
+                    {
+                        symbols.defines.push(SymbolDef {
+                            name: name.to_string(),
+                            kind: SymbolKind::Variable,
+                            params: Vec::new(),
+                        });
+                    }
+                    // Indexed targets read the array as it was before and
+                    // evaluate their index expressions.
+                    if matches!(entry, Expr::Index { .. }) {
+                        symbols
+                            .references
+                            .extend(collect_references(entry, &mut symbols.truncated));
+                    }
+                }
+            }
+            Some(expr)
+        }
         other => Some(other.expr()),
     };
 
@@ -481,9 +513,21 @@ pub fn is_builtin_function(name: &str) -> bool {
 
 /// `v[i] := …` needs no earlier `v`.
 fn starts_an_array(statements: &[Statement], name: &str) -> bool {
-    statements.iter().any(|statement| {
-        matches!(statement.base(), Statement::DefineElements { .. })
-            && statement.defined_name() == Some(name)
+    statements.iter().any(|statement| match statement.base() {
+        Statement::DefineElements { .. } => statement.defined_name() == Some(name),
+        Statement::DefineDestructure { target, .. }
+        | Statement::GlobalDefineDestructure { target, .. } => {
+            target.destructure_entries().is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        Expr::Index { target, .. }
+                            if matches!(target.as_ref(), Expr::Ident(base) if base == name)
+                    )
+                })
+            })
+        }
+        _ => false,
     })
 }
 
