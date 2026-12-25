@@ -412,13 +412,19 @@ static GROUPS: LazyLock<Vec<Group>> = LazyLock::new(|| {
                     "Matrix",
                     edit(MathEditAction::InsertMatrix { rows: 1, cols: 1 }),
                 ),
-                (Math, "Shift+Enter", "Matrix row below", Run::Built),
+                (
+                    Math,
+                    "Shift+Enter",
+                    "Matrix row / program line / symbolic keyword below",
+                    Run::Built,
+                ),
                 (
                     Math,
                     "Shift+Space",
                     "Matrix column to the right",
                     Run::Built,
                 ),
+                (Math, "Shift+Backspace", "Delete matrix column", Run::Built),
                 (
                     Math,
                     "Ctrl+Shift+T",
@@ -519,6 +525,12 @@ static GROUPS: LazyLock<Vec<Group>> = LazyLock::new(|| {
                     statement(Program::Continue),
                 ),
                 (Math, "Ctrl+[", "try / on error", statement(Program::Try)),
+                (
+                    Math,
+                    "Ctrl+J",
+                    "Convert keyword to program operator",
+                    edit(MathEditAction::ConvertToOperator),
+                ),
             ],
         ),
         (

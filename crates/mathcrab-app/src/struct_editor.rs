@@ -390,6 +390,47 @@ impl ProgramPath {
         segments.push(segment);
         Self(segments)
     }
+
+    /// Append the first editable field of a program statement kind.
+    fn with_kind_field(&self, kind: ProgramStatementKind) -> Self {
+        match kind {
+            ProgramStatementKind::LocalAssign => self.with(ProgramSegment::Target),
+            ProgramStatementKind::If | ProgramStatementKind::While => {
+                self.with(ProgramSegment::Condition)
+            }
+            ProgramStatementKind::For => self.with(ProgramSegment::Var),
+            ProgramStatementKind::Try => self
+                .with(ProgramSegment::Body)
+                .with(ProgramSegment::Step(0)),
+            ProgramStatementKind::Else => self
+                .with(ProgramSegment::Else)
+                .with(ProgramSegment::Step(0)),
+            ProgramStatementKind::ElseIf | ProgramStatementKind::AlsoIf => self
+                .with(ProgramSegment::Branch(0))
+                .with(ProgramSegment::Condition),
+            ProgramStatementKind::Return
+            | ProgramStatementKind::Break
+            | ProgramStatementKind::Continue => self.clone(),
+        }
+    }
+}
+
+/// Program statement kind that Mathcad Prime's ConvertToOperator keyword text
+/// names, from `DefaultDescriptorTable`'s `OperatorText` values.
+fn program_operator_kind(name: &str) -> Option<ProgramStatementKind> {
+    Some(match name.trim() {
+        "if" => ProgramStatementKind::If,
+        "else" => ProgramStatementKind::Else,
+        "elseif" => ProgramStatementKind::ElseIf,
+        "alsoif" => ProgramStatementKind::AlsoIf,
+        "for" => ProgramStatementKind::For,
+        "while" => ProgramStatementKind::While,
+        "return" => ProgramStatementKind::Return,
+        "break" => ProgramStatementKind::Break,
+        "continue" => ProgramStatementKind::Continue,
+        "try" => ProgramStatementKind::Try,
+        _ => return None,
+    })
 }
 
 /// Editable symbolic keyword command in a `→` keyword stack.
@@ -2406,6 +2447,94 @@ fn program_step_at<'a>(
     }
 }
 
+fn program_block_at_ref<'a>(
+    steps: &'a [ProgramStepEdit],
+    block_path: &[ProgramSegment],
+) -> Option<&'a [ProgramStepEdit]> {
+    let Some((first, rest)) = block_path.split_first() else {
+        return Some(steps);
+    };
+    let ProgramSegment::Step(index) = *first else {
+        return None;
+    };
+    let step = steps.get(index)?;
+    match (step, rest.first()) {
+        (ProgramStepEdit::If { then_body, .. }, Some(ProgramSegment::Then)) => {
+            program_block_at_ref(then_body, &rest[1..])
+        }
+        (
+            ProgramStepEdit::If {
+                else_body: Some(else_body),
+                ..
+            },
+            Some(ProgramSegment::Else),
+        ) => program_block_at_ref(else_body, &rest[1..]),
+        (ProgramStepEdit::If { branches, .. }, Some(ProgramSegment::Branch(branch_index))) => {
+            let branch = branches.get(*branch_index)?;
+            if matches!(rest.get(1), Some(ProgramSegment::Body)) {
+                program_block_at_ref(&branch.body, &rest[2..])
+            } else {
+                None
+            }
+        }
+        (
+            ProgramStepEdit::For { body, .. } | ProgramStepEdit::While { body, .. },
+            Some(ProgramSegment::Body),
+        ) => program_block_at_ref(body, &rest[1..]),
+        (ProgramStepEdit::Try { body, .. }, Some(ProgramSegment::Body)) => {
+            program_block_at_ref(body, &rest[1..])
+        }
+        (ProgramStepEdit::Try { on_error, .. }, Some(ProgramSegment::OnError)) => {
+            program_block_at_ref(on_error, &rest[1..])
+        }
+        _ => None,
+    }
+}
+
+fn program_block_at_mut<'a>(
+    steps: &'a mut Vec<ProgramStepEdit>,
+    block_path: &[ProgramSegment],
+) -> Option<&'a mut Vec<ProgramStepEdit>> {
+    let Some((first, rest)) = block_path.split_first() else {
+        return Some(steps);
+    };
+    let ProgramSegment::Step(index) = *first else {
+        return None;
+    };
+    let step = steps.get_mut(index)?;
+    match (step, rest.first()) {
+        (ProgramStepEdit::If { then_body, .. }, Some(ProgramSegment::Then)) => {
+            program_block_at_mut(then_body, &rest[1..])
+        }
+        (
+            ProgramStepEdit::If {
+                else_body: Some(else_body),
+                ..
+            },
+            Some(ProgramSegment::Else),
+        ) => program_block_at_mut(else_body, &rest[1..]),
+        (ProgramStepEdit::If { branches, .. }, Some(ProgramSegment::Branch(branch_index))) => {
+            let branch = branches.get_mut(*branch_index)?;
+            if matches!(rest.get(1), Some(ProgramSegment::Body)) {
+                program_block_at_mut(&mut branch.body, &rest[2..])
+            } else {
+                None
+            }
+        }
+        (
+            ProgramStepEdit::For { body, .. } | ProgramStepEdit::While { body, .. },
+            Some(ProgramSegment::Body),
+        ) => program_block_at_mut(body, &rest[1..]),
+        (ProgramStepEdit::Try { body, .. }, Some(ProgramSegment::Body)) => {
+            program_block_at_mut(body, &rest[1..])
+        }
+        (ProgramStepEdit::Try { on_error, .. }, Some(ProgramSegment::OnError)) => {
+            program_block_at_mut(on_error, &rest[1..])
+        }
+        _ => None,
+    }
+}
+
 fn program_block_mut<'a>(
     steps: &'a mut Vec<ProgramStepEdit>,
     path: &[ProgramSegment],
@@ -3159,6 +3288,7 @@ pub enum MathEditAction {
     /// Move cursor vertically up (e.g. denominator → numerator, matrix row up).
     MoveUp,
     /// Move cursor vertically down (e.g. numerator → denominator, matrix row down).
+    /// Also moves between stacked symbolic keywords.
     MoveDown,
     /// Delete character before caret or unwrap empty structural container.
     Backspace,
@@ -3197,6 +3327,9 @@ pub enum MathEditAction {
     InsertProgram,
     /// Insert a programming construct inside the current program block.
     InsertProgramStatement(ProgramStatementKind),
+    /// Convert the identifier at the cursor to the matching program operator
+    /// (`Ctrl+J`), e.g. `if` to a program `if` block.
+    ConvertToOperator,
     /// Append a new empty step line after the current program step.
     ProgramAddStep,
     /// Leave the current loop/if/try body and add a new outer program line
@@ -3210,6 +3343,9 @@ pub enum MathEditAction {
     InsertSymbolicEval,
     /// Append a symbolic keyword or modifier to the `→` stack.
     AddSymbolicKeyword(&'static str),
+    /// Insert an empty symbolic keyword row below the current keyword
+    /// (`Shift+Enter` in a symbolic keyword stack).
+    SymbolicAddKeywordRow,
     /// Remove the last/current symbolic keyword from the `→` stack.
     RemoveSymbolicKeyword,
     /// Toggle `Hide LHS` on the symbolic evaluation.
@@ -4358,11 +4494,13 @@ impl StructEditor {
             MathEditAction::ToggleEquationBreak => self.toggle_equation_break(),
             MathEditAction::InsertProgram => self.insert_program(),
             MathEditAction::InsertProgramStatement(kind) => self.insert_program_statement(kind),
+            MathEditAction::ConvertToOperator => self.convert_to_operator(),
             MathEditAction::ProgramAddStep => self.program_add_step(),
             MathEditAction::ProgramExitBody => self.program_exit_body(false),
             MathEditAction::InsertPrime => self.insert_prime(),
             MathEditAction::InsertSymbolicEval => self.insert_symbolic_eval(),
             MathEditAction::AddSymbolicKeyword(name) => self.add_symbolic_keyword(name),
+            MathEditAction::SymbolicAddKeywordRow => self.symbolic_add_keyword_row(),
             MathEditAction::RemoveSymbolicKeyword => self.remove_symbolic_keyword(),
             MathEditAction::ToggleHideSymbolicLhs => self.toggle_symbolic_flag(true),
             MathEditAction::ToggleHideSymbolicKeywords => self.toggle_symbolic_flag(false),
@@ -5045,12 +5183,15 @@ impl StructEditor {
         true
     }
 
-    /// Up/Down: the nearest 2D structure first, then the program line above
-    /// or below.
+    /// Up/Down: the nearest 2D structure first, then stacked symbolic keyword
+    /// rows, then the program line above or below.
     fn move_line(&mut self, up: bool) -> MathEditOutcome {
         let start = self.cursor.clone();
         let entered = self.enter_from_after_structure();
         let mut outcome = self.move_vertical(up);
+        if outcome == MathEditOutcome::NoOp {
+            outcome = self.move_symbolic_keyword_line(up);
+        }
         if outcome == MathEditOutcome::NoOp {
             outcome = self.program_move_line(up);
         }
@@ -5067,6 +5208,42 @@ impl StructEditor {
             }
         }
         outcome
+    }
+
+    /// Move to the keyword row above or below the current one, keeping the
+    /// leaf ordinal and caret offset as far as the target row allows.
+    fn move_symbolic_keyword_line(&mut self, up: bool) -> MathEditOutcome {
+        let Some(PathStep::StmtSymbolicKeyword(index) | PathStep::StmtSymbolicKeywordArg(index, _)) =
+            self.cursor.path.0.first()
+        else {
+            return MathEditOutcome::NoOp;
+        };
+        let index = *index;
+        let Some(keywords) = self.stmt.symbolic_keywords() else {
+            return MathEditOutcome::NoOp;
+        };
+        if index >= keywords.len() {
+            return MathEditOutcome::NoOp;
+        }
+        let target_index = if up {
+            let Some(previous) = index.checked_sub(1) else {
+                return MathEditOutcome::NoOp;
+            };
+            previous
+        } else {
+            let next = index + 1;
+            if next >= keywords.len() {
+                return MathEditOutcome::NoOp;
+            }
+            next
+        };
+        let current_root = NodePath::single(PathStep::StmtSymbolicKeyword(index));
+        let target_root = NodePath::single(PathStep::StmtSymbolicKeyword(target_index));
+        if self.move_between_slots(&current_root, &target_root) {
+            MathEditOutcome::Changed
+        } else {
+            MathEditOutcome::NoOp
+        }
     }
 
     fn move_vertical(&mut self, up: bool) -> MathEditOutcome {
@@ -5789,6 +5966,47 @@ impl StructEditor {
         }
     }
 
+    /// True when the caret sits on a symbolic keyword row or one of its
+    /// arguments.
+    pub fn cursor_in_symbolic_keywords(&self) -> bool {
+        !self.cursor.at_result
+            && matches!(
+                self.cursor.path.0.first(),
+                Some(PathStep::StmtSymbolicKeyword(_) | PathStep::StmtSymbolicKeywordArg(..))
+            )
+    }
+
+    /// Insert an empty keyword row below the current symbolic keyword
+    /// (`Shift+Enter`) and move the caret into it.
+    fn symbolic_add_keyword_row(&mut self) -> MathEditOutcome {
+        let index = match self.cursor.path.0.first() {
+            Some(PathStep::StmtSymbolicKeyword(index))
+            | Some(PathStep::StmtSymbolicKeywordArg(index, _)) => *index,
+            _ => return MathEditOutcome::NoOp,
+        };
+        let Some(keywords) = self.stmt.symbolic_keywords() else {
+            return MathEditOutcome::NoOp;
+        };
+        if index >= keywords.len() {
+            return MathEditOutcome::NoOp;
+        }
+        self.push_undo();
+        if let Some(keywords) = self.stmt.symbolic_keywords_mut() {
+            keywords.insert(
+                index + 1,
+                SymbolicKeywordEdit {
+                    name: MathEditNode::Placeholder,
+                    args: Vec::new(),
+                },
+            );
+        }
+        self.cursor = EditCursor::new(
+            NodePath::single(PathStep::StmtSymbolicKeyword(index + 1)),
+            0,
+        );
+        MathEditOutcome::Changed
+    }
+
     fn remove_symbolic_keyword(&mut self) -> MathEditOutcome {
         if self.stmt.symbolic_keywords().is_none_or(<[_]>::is_empty) {
             return MathEditOutcome::NoOp;
@@ -6509,6 +6727,236 @@ impl StructEditor {
             prefix.push(segment.clone());
         }
         nearest
+    }
+
+    /// Convert the identifier at the cursor to a program operator (`Ctrl+J`),
+    /// matching Mathcad Prime's `ConvertToOperator`.
+    fn convert_to_operator(&mut self) -> MathEditOutcome {
+        if self.cursor.at_result
+            || self.cursor.after_structure
+            || self.cursor_in_symbolic_keywords()
+        {
+            return MathEditOutcome::NoOp;
+        }
+        let path = if self.cursor.selection_depth > 0 {
+            self.cursor.selected_path()
+        } else {
+            self.cursor.path.clone()
+        };
+        let Some(MathEditNode::Token(text)) = self.node_at(&path) else {
+            return MathEditOutcome::NoOp;
+        };
+        let Some(kind) = program_operator_kind(text) else {
+            return MathEditOutcome::NoOp;
+        };
+        if matches!(
+            kind,
+            ProgramStatementKind::Else
+                | ProgramStatementKind::ElseIf
+                | ProgramStatementKind::AlsoIf
+        ) {
+            return self.convert_to_branch_operator(kind);
+        }
+        if let Some((position, program_node_path, program_path)) = self.cursor_program_step_token()
+        {
+            self.push_undo();
+            let Some(MathEditNode::Program(steps)) = self.node_at_mut(&program_node_path) else {
+                return MathEditOutcome::NoOp;
+            };
+            let Some((block, index)) = program_block_mut(steps, &program_path.0) else {
+                return MathEditOutcome::NoOp;
+            };
+            block[index] = make_program_step(kind);
+            let base_steps = program_node_path.0.clone();
+            let target = self.cursor_for_program_step(position, &base_steps, &program_path, &kind);
+            if let Some(target) = target {
+                self.cursor = EditCursor::new(target, 0);
+            } else {
+                self.cursor = EditCursor::new(
+                    program_path_to_node(
+                        &base_steps,
+                        position,
+                        &program_path.with_kind_field(kind),
+                    ),
+                    0,
+                );
+            }
+            return MathEditOutcome::Changed;
+        }
+        self.push_undo();
+        if let Some(slot) = self.node_at_mut(&path) {
+            *slot = MathEditNode::Program(vec![make_program_step(kind)]);
+        }
+        let target = path.with(PathStep::Program(
+            ProgramPath::new()
+                .with(ProgramSegment::Step(0))
+                .with_kind_field(kind),
+        ));
+        self.cursor = EditCursor::new(target, 0);
+        MathEditOutcome::Changed
+    }
+
+    /// True when the caret is on a standalone program-step expression
+    /// (`Expr(token)`), which can be replaced in place by a control-flow step.
+    fn cursor_program_step_token(&self) -> Option<(usize, NodePath, ProgramPath)> {
+        let (position, PathStep::Program(program_path)) = (self
+            .cursor
+            .path
+            .0
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, step)| matches!(step, PathStep::Program(_))))?
+        else {
+            return None;
+        };
+        if position + 1 != self.cursor.path.0.len()
+            || !matches!(program_path.0.last(), Some(ProgramSegment::Step(_)))
+        {
+            return None;
+        }
+        let program_node_path = NodePath(self.cursor.path.0[..position].to_vec());
+        let Some(MathEditNode::Program(steps)) = self.node_at(&program_node_path) else {
+            return None;
+        };
+        matches!(
+            program_step_at(steps, program_path),
+            Some(ProgramStepEdit::Expr(_))
+        )
+        .then(|| (position, program_node_path, program_path.clone()))
+    }
+
+    /// Step path of the `if` that owns the current program position, or the
+    /// closest preceding `if` in the same block.
+    fn nearest_if_step_path(
+        &self,
+        program_node_path: &NodePath,
+        program_path: &ProgramPath,
+    ) -> Option<ProgramPath> {
+        if let Some(mut condition_path) =
+            self.nearest_if_program_path(program_node_path, program_path)
+        {
+            if matches!(condition_path.0.last(), Some(ProgramSegment::Condition)) {
+                condition_path.0.pop();
+            }
+            return Some(condition_path);
+        }
+        let Some(MathEditNode::Program(steps)) = self.node_at(program_node_path) else {
+            return None;
+        };
+        let step_path = program_step_path(program_path);
+        let Some(ProgramSegment::Step(index)) = step_path.0.last().cloned() else {
+            return None;
+        };
+        let parent = program_parent_block_path(&step_path);
+        let block = program_block_at_ref(steps, &parent.0)?;
+        (0..index.min(block.len())).rev().find_map(|prior| {
+            matches!(block.get(prior), Some(ProgramStepEdit::If { .. }))
+                .then(|| parent.with(ProgramSegment::Step(prior)))
+        })
+    }
+
+    /// Convert `else`, `elseif` or `alsoif` into a branch of the nearest
+    /// enclosing program `if`.
+    fn convert_to_branch_operator(&mut self, kind: ProgramStatementKind) -> MathEditOutcome {
+        let Some((program_node_path, program_path)) = self.cursor_program_info() else {
+            return MathEditOutcome::NoOp;
+        };
+        let Some(program_step_path) = self.nearest_if_step_path(&program_node_path, &program_path)
+        else {
+            return MathEditOutcome::NoOp;
+        };
+        let mut if_step_path = program_step_path;
+        let Some(MathEditNode::Program(steps)) = self.node_at(&program_node_path) else {
+            return MathEditOutcome::NoOp;
+        };
+        let Some(ProgramStepEdit::If { else_body, .. }) = program_step_at(steps, &if_step_path)
+        else {
+            return MathEditOutcome::NoOp;
+        };
+        if kind == ProgramStatementKind::Else && else_body.is_some() {
+            return MathEditOutcome::NoOp;
+        }
+        let whole_step = self
+            .cursor_program_step_token()
+            .map(|(_, _, step_path)| step_path);
+        let token_path = self.cursor.path.clone();
+        self.push_undo();
+        if let Some(token_step_path) = &whole_step {
+            let parent = program_parent_block_path(token_step_path);
+            let token_index = match token_step_path.0.last() {
+                Some(ProgramSegment::Step(index)) => *index,
+                _ => return MathEditOutcome::NoOp,
+            };
+            let Some(MathEditNode::Program(steps)) = self.node_at_mut(&program_node_path) else {
+                return MathEditOutcome::NoOp;
+            };
+            if let Some(block) = program_block_at_mut(steps, &parent.0)
+                && token_index < block.len()
+            {
+                block.remove(token_index);
+            }
+            let same_parent = program_parent_block_path(&if_step_path) == parent;
+            if same_parent {
+                let if_parent = program_parent_block_path(&if_step_path);
+                if let Some(ProgramSegment::Step(if_index)) =
+                    if_step_path.0.get_mut(if_parent.0.len())
+                    && token_index < *if_index
+                {
+                    *if_index -= 1;
+                }
+            }
+        } else if let Some(slot) = self.node_at_mut(&token_path) {
+            *slot = MathEditNode::Placeholder;
+        }
+        let target_program_path = {
+            let Some(MathEditNode::Program(steps)) = self.node_at_mut(&program_node_path) else {
+                return MathEditOutcome::NoOp;
+            };
+            let Some((block, index)) = program_block_mut(steps, &if_step_path.0) else {
+                return MathEditOutcome::NoOp;
+            };
+            let Some(ProgramStepEdit::If {
+                branches,
+                else_body,
+                ..
+            }) = block.get_mut(index)
+            else {
+                return MathEditOutcome::NoOp;
+            };
+            match kind {
+                ProgramStatementKind::ElseIf | ProgramStatementKind::AlsoIf => {
+                    let branch_kind = if kind == ProgramStatementKind::ElseIf {
+                        ConditionalBranchKind::ElseIf
+                    } else {
+                        ConditionalBranchKind::AlsoIf
+                    };
+                    let branch_index = branches.len();
+                    branches.push(ConditionalEdit {
+                        kind: branch_kind,
+                        condition: MathEditNode::Placeholder,
+                        body: vec![ProgramStepEdit::Expr(MathEditNode::Placeholder)],
+                    });
+                    if_step_path
+                        .with(ProgramSegment::Branch(branch_index))
+                        .with(ProgramSegment::Condition)
+                }
+                ProgramStatementKind::Else => {
+                    if else_body.is_none() {
+                        *else_body = Some(vec![ProgramStepEdit::Expr(MathEditNode::Placeholder)]);
+                    }
+                    if_step_path
+                        .with(ProgramSegment::Else)
+                        .with(ProgramSegment::Step(0))
+                }
+                _ => return MathEditOutcome::NoOp,
+            }
+        };
+        let program_position = program_node_path.len();
+        let node_path =
+            program_path_to_node(&program_node_path.0, program_position, &target_program_path);
+        self.cursor = EditCursor::new(node_path, 0);
+        MathEditOutcome::Changed
     }
 
     fn insert_program_statement(&mut self, kind: ProgramStatementKind) -> MathEditOutcome {
@@ -8541,10 +8989,20 @@ impl StructEditor {
                     return self.remove_symbolic_eval();
                 }
                 self.push_undo();
-                if let Some(keywords) = self.stmt.symbolic_keywords_mut() {
+                if let Some(keywords) = self.stmt.symbolic_keywords_mut()
+                    && index < keywords.len()
+                {
                     keywords.remove(index);
                 }
-                self.focus_symbolic_keyword_end(index.checked_sub(1));
+                let remaining = self.stmt.symbolic_keywords().map_or(0, <[_]>::len);
+                let target = if remaining == 0 {
+                    None
+                } else if forward {
+                    Some(index.min(remaining - 1))
+                } else {
+                    Some(index.saturating_sub(1).min(remaining - 1))
+                };
+                self.focus_symbolic_keyword_end(target);
                 MathEditOutcome::Changed
             }
             PathStep::StmtSymbolicKeywordArg(index, arg) => {
@@ -15628,5 +16086,155 @@ mod tests {
             assert_eq!(ed.cursor().path.0, path);
         }
         assert_eq!(ed.to_canonical_source(), "f((1 / 2))");
+    }
+
+    #[test]
+    fn shift_enter_stacks_symbolic_keywords_and_chains_numeric_eval() {
+        let mut ed = StructEditor::from_source("x^2 - 4").unwrap();
+        ed.apply(MathEditAction::InsertSymbolicEval);
+        type_chars(&mut ed, "assume,x>0");
+        assert_eq!(ed.to_canonical_source(), "x^2 - 4 → assume(x > 0)");
+        assert!(ed.cursor_in_symbolic_keywords());
+        assert_eq!(
+            ed.apply(MathEditAction::SymbolicAddKeywordRow),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(
+            ed.cursor().path,
+            NodePath::single(PathStep::StmtSymbolicKeyword(1))
+        );
+        assert_eq!(ed.cursor().caret, 0);
+        type_chars(&mut ed, "solve,x");
+        assert_eq!(
+            ed.to_canonical_source(),
+            "x^2 - 4 → assume(x > 0) → solve(x)"
+        );
+        let expected =
+            mathcrab_parser::parse_statement("x^2 - 4 → assume(x > 0) → solve(x)").unwrap();
+        assert_eq!(ed.to_statement(), Some(expected));
+        assert_eq!(
+            ed.apply(MathEditAction::Commit),
+            MathEditOutcome::CommitAndAdvance
+        );
+
+        // `=` on the keyword stack chains the numeric evaluation.
+        let mut chained = StructEditor::from_source("x^2 - 4 → assume(x > 0) → simplify").unwrap();
+        assert_eq!(
+            chained.apply(MathEditAction::InsertChar('=')),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(
+            chained.to_canonical_source(),
+            "x^2 - 4 → assume(x > 0) → simplify ="
+        );
+        assert!(chained.to_statement().is_some());
+        type_chars(&mut chained, "m");
+        assert_eq!(
+            chained.to_canonical_source(),
+            "x^2 - 4 → assume(x > 0) → simplify = m"
+        );
+        assert_eq!(
+            chained.to_statement(),
+            Some(
+                mathcrab_parser::parse_statement("x^2 - 4 → assume(x > 0) → simplify = m").unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn vertical_navigation_and_deletion_in_a_symbolic_keyword_stack() {
+        use PathStep::*;
+        let keyword_row = |ed: &StructEditor| match ed.cursor().path.0.first() {
+            Some(StmtSymbolicKeyword(index)) | Some(StmtSymbolicKeywordArg(index, _)) => *index,
+            other => panic!("expected a keyword row, got {other:?}"),
+        };
+        let mut ed = StructEditor::from_source("x → assume(x > 0) → solve(x)").unwrap();
+        ed.set_cursor(EditCursor::new(NodePath::single(StmtSymbolicKeyword(1)), 5));
+        assert!(ed.cursor_in_symbolic_keywords());
+        assert_eq!(ed.apply(MathEditAction::MoveUp), MathEditOutcome::Changed);
+        assert_eq!(keyword_row(&ed), 0);
+        assert!(ed.cursor_in_symbolic_keywords());
+        assert_eq!(ed.apply(MathEditAction::MoveDown), MathEditOutcome::Changed);
+        assert_eq!(keyword_row(&ed), 1);
+        assert_eq!(ed.apply(MathEditAction::MoveDown), MathEditOutcome::NoOp);
+
+        // An extra empty row goes away on Backspace or Delete and leaves the
+        // remaining keyword row focused.
+        let mut extra = StructEditor::from_source("x → assume(x > 0)").unwrap();
+        extra.set_cursor(EditCursor::new(NodePath::single(StmtSymbolicKeyword(0)), 0));
+        for _ in 0..2 {
+            extra.apply(MathEditAction::SymbolicAddKeywordRow);
+        }
+        assert_eq!(extra.stmt().symbolic_keywords().unwrap().len(), 3);
+        assert_eq!(
+            extra.apply(MathEditAction::Backspace),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(extra.stmt().symbolic_keywords().unwrap().len(), 2);
+        assert_eq!(keyword_row(&extra), 1);
+        assert!(extra.cursor_in_symbolic_keywords());
+        // Deleting the first of two empty rows keeps the remaining keyword slot.
+        let mut empty_pair = StructEditor::from_source("x → ▯ → ▯").unwrap();
+        assert_eq!(empty_pair.stmt().symbolic_keywords().unwrap().len(), 2);
+        assert_eq!(
+            empty_pair.apply(MathEditAction::Delete),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(empty_pair.stmt().symbolic_keywords().unwrap().len(), 1);
+        assert!(empty_pair.to_canonical_source().starts_with('x'));
+    }
+
+    #[test]
+    fn convert_to_operator_turns_keywords_into_program_constructs() {
+        use ProgramSegment::*;
+        for (keyword, expected) in [
+            ("if", "{ if ▯ { ▯ } }"),
+            ("for", "{ for ▯ in ▯ { ▯ } }"),
+            ("while", "{ while ▯ { ▯ } }"),
+            ("return", "{ return ▯ }"),
+            ("break", "{ break }"),
+            ("continue", "{ continue }"),
+            ("try", "{ try { ▯ } on error { ▯ } }"),
+        ] {
+            let mut ed = StructEditor::new_empty();
+            type_chars(&mut ed, keyword);
+            assert_eq!(
+                ed.apply(MathEditAction::ConvertToOperator),
+                MathEditOutcome::Changed,
+                "{keyword}"
+            );
+            assert_eq!(ed.to_canonical_source(), expected, "{keyword}");
+        }
+
+        // Inside a program the keyword's own line becomes the construct.
+        let mut inner = StructEditor::from_source("f() := { ▯ }").unwrap();
+        inner.apply(MathEditAction::MoveToStart);
+        type_chars(&mut inner, "if");
+        assert_eq!(
+            inner.apply(MathEditAction::ConvertToOperator),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(inner.to_canonical_source(), "f() := { if ▯ { ▯ } }");
+
+        // `else` becomes the trailing branch of the enclosing `if`.
+        let mut branch = StructEditor::from_source("f() := { if x > 0 { x ← 1 }; ▯ }").unwrap();
+        focus_program_step_leaf(&mut branch, ProgramPath::new().with(Step(1)));
+        type_chars(&mut branch, "else");
+        assert_eq!(
+            branch.apply(MathEditAction::ConvertToOperator),
+            MathEditOutcome::Changed
+        );
+        assert_eq!(
+            branch.to_canonical_source(),
+            "f() := { if x > 0 { x ← 1 } else { ▯ } }"
+        );
+
+        // Non-keywords and symbolic keyword names are left alone.
+        let mut variable = StructEditor::new_empty();
+        type_chars(&mut variable, "x");
+        assert_eq!(
+            variable.apply(MathEditAction::ConvertToOperator),
+            MathEditOutcome::NoOp
+        );
     }
 }
