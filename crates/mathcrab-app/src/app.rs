@@ -8415,6 +8415,12 @@ impl MathcrabApp {
                         if self
                             .struct_editor
                             .as_ref()
+                            .is_some_and(|(_, se)| se.cursor_in_symbolic_keywords())
+                        {
+                            self.apply_math_action(MathEditAction::SymbolicAddKeywordRow);
+                        } else if self
+                            .struct_editor
+                            .as_ref()
                             .is_some_and(|(_, se)| se.cursor_in_program())
                         {
                             self.apply_math_action(MathEditAction::ProgramExitBody);
@@ -8487,7 +8493,11 @@ impl MathcrabApp {
                     });
                 }
                 egui::Key::Backspace => {
-                    self.apply_math_action(MathEditAction::Backspace);
+                    if modifiers.shift && self.cursor_in_matrix() {
+                        self.apply_math_action(MathEditAction::MatrixDeleteCol);
+                    } else {
+                        self.apply_math_action(MathEditAction::Backspace);
+                    }
                 }
                 egui::Key::Home => {
                     self.apply_math_action(if modifiers.shift {

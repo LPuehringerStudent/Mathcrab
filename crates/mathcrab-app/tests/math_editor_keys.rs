@@ -760,3 +760,86 @@ fn home_and_end_stay_in_the_program_line() {
     assert!(source(&harness).contains("wa + b"), "{}", source(&harness));
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn shift_enter_stacks_symbolic_keywords_and_enter_commits() {
+    let dir = temp_dir("symbolic-stack");
+    let (mut harness, first) = new_math_region(&dir);
+    send(
+        &mut harness,
+        &[
+            Paste("x^2 - 4"),
+            Ctrl(Key::Period),
+            Type("assume,x>0"),
+            Shift(Key::Enter),
+            Type("solve,x"),
+        ],
+    );
+    assert_eq!(source(&harness), "x^2 - 4 → assume(x > 0) → solve(x)");
+    let editor = harness.state().struct_editor().expect("struct editor");
+    assert_eq!(
+        editor
+            .stmt()
+            .symbolic_keywords()
+            .expect("symbolic keywords")
+            .len(),
+        2
+    );
+    send(&mut harness, &[Press(Key::Enter)]);
+    assert_eq!(harness.state().editing_region(), None);
+    assert_eq!(
+        harness.state().editor().region_source(first),
+        Some("x^2 - 4 → assume(x > 0) → solve(x)")
+    );
+    let region = harness
+        .state()
+        .sheet()
+        .regions
+        .iter()
+        .find(|region| region.id == first)
+        .expect("first region");
+    let RegionDisplayKind::Math {
+        symbolic_result, ..
+    } = &region.kind
+    else {
+        panic!("expected a math region, got {:?}", region.kind);
+    };
+    assert!(
+        symbolic_result
+            .as_deref()
+            .is_some_and(|text| !text.is_empty()),
+        "stacked keywords should evaluate: {symbolic_result:?}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn shift_backspace_deletes_a_matrix_column_in_the_editor() {
+    let dir = temp_dir("matrix-delete-column");
+    let (mut harness, _) = new_math_region(&dir);
+    send(&mut harness, &[Paste("[1, 2; 3, 4]")]);
+    assert_eq!(source(&harness), "[1, 2; 3, 4]");
+    send(&mut harness, &[Shift(Key::Backspace)]);
+    assert_eq!(source(&harness), "[1; 3]");
+    // Plain Backspace still deletes text, not a column.
+    send(&mut harness, &[Press(Key::Backspace)]);
+    assert_ne!(source(&harness), "[1; 3]");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn ctrl_j_converts_keywords_to_program_operators() {
+    let dir = temp_dir("convert-operator");
+    let (mut harness, _) = new_math_region(&dir);
+    for (keyword, expected) in [
+        ("if", "{ if ▯ { ▯ } }"),
+        ("for", "{ for ▯ in ▯ { ▯ } }"),
+        ("while", "{ while ▯ { ▯ } }"),
+        ("return", "{ return ▯ }"),
+    ] {
+        send(&mut harness, &[Ctrl(Key::A), Press(Key::Backspace)]);
+        send(&mut harness, &[Type(keyword), Ctrl(Key::J)]);
+        assert_eq!(source(&harness), expected, "{keyword}");
+    }
+    let _ = fs::remove_dir_all(dir);
+}

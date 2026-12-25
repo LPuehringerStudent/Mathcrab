@@ -96,6 +96,21 @@ fn shortcuts_window_searches_names_and_keys() {
 }
 
 #[test]
+fn shortcuts_window_lists_math_editor_keyboard_parity_keys() {
+    let mut harness = harness();
+    press(&mut harness, Key::F1);
+    assert!(shows(
+        &harness,
+        "Matrix row / program line / symbolic keyword below: Shift+Enter"
+    ));
+    assert!(shows(&harness, "Delete matrix column: Shift+Backspace"));
+    assert!(shows(
+        &harness,
+        "Convert keyword to program operator: Ctrl+J"
+    ));
+}
+
+#[test]
 fn keyword_list_is_alphabetical_and_narrows_down() {
     let mut harness = harness_with_arrow();
     let top = |harness: &Ui, name| harness.get_by_label(name).rect().top();

@@ -370,6 +370,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   currency and has no dimension (#212).
 - Physical constants `c`, `ℏ`, `e_c`, `μ_0`, `ε_0`, `m_u`, `N_A`, `σ`, `R_∞` and
   `Φ_0`, also in Mathcad's dotted spelling (`N.A`, `μ.0`, `R.∞`) (#212).
+- Equation editor keyboard parity with Mathcad Prime 12: `Shift+Enter` adds a
+  symbolic keyword row below the current one in `→` evaluations (`Up`/`Down`
+  move between stacked rows and Backspace/Delete removes an empty row),
+  `Shift+Backspace` deletes the current matrix column, and `Ctrl+J` converts
+  typed program keywords (`if`, `for`, `while`, `return`, `else`, …) into
+  program operators (#274).
 - Every unit and constant name of Mathcad Prime, also written out (`watt`, `mole`,
   `liter`, `sec`), and the constants `h`, `k`, `R_gas` and `α`. The Units menu has
   more everyday units: `L`, `gal`, `acre`, `mph`, `rpm`, `atm`, `mol` and others

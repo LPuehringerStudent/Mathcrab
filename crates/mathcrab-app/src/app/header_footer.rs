@@ -1545,7 +1545,7 @@ impl MathcrabApp {
             }
             return;
         }
-        let Some((in_program, in_matrix)) = self
+        let Some((in_program, in_matrix, in_symbolic_keywords)) = self
             .header_footer_editor
             .as_ref()
             .and_then(|mode| mode.edit.as_ref())
@@ -1558,12 +1558,15 @@ impl MathcrabApp {
                         .0
                         .iter()
                         .any(|step| matches!(step, PathStep::MatrixCell { .. })),
+                    se.cursor_in_symbolic_keywords(),
                 )
             })
         else {
             return;
         };
-        if let Some(action) = math_key_action(key, modifiers, in_program, in_matrix) {
+        if let Some(action) =
+            math_key_action(key, modifiers, in_program, in_matrix, in_symbolic_keywords)
+        {
             self.apply_header_footer_math_action(action);
         }
     }
@@ -2665,6 +2668,7 @@ fn math_key_action(
     modifiers: egui::Modifiers,
     in_program: bool,
     in_matrix: bool,
+    in_symbolic_keywords: bool,
 ) -> Option<MathEditAction> {
     use egui::Key;
     let shift = modifiers.shift;
@@ -2695,6 +2699,7 @@ fn math_key_action(
     }
     let pick = |plain, shifted| Some(if shift { shifted } else { plain });
     match key {
+        Key::Enter if in_symbolic_keywords => Some(MathEditAction::SymbolicAddKeywordRow),
         Key::Enter if in_program => Some(MathEditAction::ProgramExitBody),
         Key::Enter => Some(MathEditAction::MatrixAddRow),
         Key::Tab => pick(MathEditAction::NextSlot, MathEditAction::PrevSlot),
@@ -2706,6 +2711,7 @@ fn math_key_action(
         Key::ArrowDown => pick(MathEditAction::MoveDown, MathEditAction::ShrinkSelection),
         Key::Home => pick(MathEditAction::MoveToStart, MathEditAction::SelectToStart),
         Key::End => pick(MathEditAction::MoveToEnd, MathEditAction::SelectToEnd),
+        Key::Backspace if shift && in_matrix => Some(MathEditAction::MatrixDeleteCol),
         Key::Backspace => Some(MathEditAction::Backspace),
         Key::Delete => Some(MathEditAction::Delete),
         _ => None,
