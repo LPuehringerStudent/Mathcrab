@@ -41,10 +41,16 @@
 //!   `CTOL`, calculation flags, unit system) and
 //!   `mathcad/settings/presentation.xml` (page size, orientation, grid,
 //!   page margins, result format, header/footer pagination flags).
-//! - Unsupported proprietary controls (`excelComponent`, `chartComponent`,
-//!   `oleObject`, scriptable input controls, legacy `oldAnimation`,
-//!   `ProtectedItem`) produce structured per-region [`McdxWarning`] entries in
-//!   an [`ImportReport`] instead of aborting the whole file.
+//! - Output definitions inside `<excelComponent>` blocks become constant
+//!   definitions from their cached `result.xml` results, or from the embedded
+//!   Excel workbook range (BIFF8 in its OLE compound file) when no cached
+//!   result was saved. They import with an approximated warning because Excel
+//!   itself is not evaluated.
+//! - Unsupported proprietary controls (`chartComponent`, `oleObject`, Excel
+//!   components without readable outputs, scriptable input controls, legacy
+//!   `oldAnimation`, `ProtectedItem`) produce structured per-region
+//!   [`McdxWarning`] entries in an [`ImportReport`] instead of aborting the
+//!   whole file.
 //!
 //! Mathcad stores region geometry in WPF device-independent pixels (96 per
 //! inch); `left`, `top`, `width`, and `height` are converted to document
@@ -112,6 +118,8 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 
 /// OPC part holding the worksheet XML inside an `.mcdx` package.
 const WORKSHEET_PART: &str = "mathcad/worksheet.xml";
+/// OPC part holding cached calculation results referenced by `resultRef`.
+const RESULT_PART: &str = "mathcad/result.xml";
 /// OPC part holding calculation settings.
 const CALCULATION_PART: &str = "mathcad/settings/calculation.xml";
 /// OPC part holding presentation settings.
@@ -143,6 +151,12 @@ const MAX_SETTINGS_XML_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RELATIONSHIPS_BYTES: u64 = 4 * 1024 * 1024;
 /// Upper bound on a decompressed picture part accepted into the worksheet model.
 const MAX_PICTURE_BYTES: u64 = 8 * 1024 * 1024;
+/// Upper bound on the cached result XML part.
+const MAX_RESULT_XML_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound on an embedded Excel workbook accepted from an `.mcdx` part.
+const MAX_EXCEL_PART_BYTES: u64 = 32 * 1024 * 1024;
+/// Upper bound on cells parsed from one embedded Excel workbook.
+const MAX_EXCEL_CELLS: usize = 2_000_000;
 
 /// Mathcad page geometry is stored in WPF device-independent pixels
 /// (96 per inch); worksheet positions use document points (72 per inch).
@@ -441,6 +455,8 @@ fn mark_labels(xml: String) -> Result<String, McdxError> {
     // Names used as a variable or function, and those defined as something else.
     let mut ordinary = HashSet::new();
     let mut special = HashSet::new();
+    let mut variables = HashSet::new();
+    let mut functions = HashSet::new();
     for node in document.descendants() {
         if !node.is_element() || local_name(node) != "id" {
             continue;
@@ -453,6 +469,15 @@ fn mark_labels(xml: String) -> Result<String, McdxError> {
             continue;
         }
         let label = explicit_label(node);
+        match label {
+            Some(NameLabel::Variable) => {
+                variables.insert(name.to_string());
+            }
+            Some(NameLabel::Function) => {
+                functions.insert(name.to_string());
+            }
+            _ => {}
+        }
         if label.is_none_or(NameLabel::names_definition) {
             ordinary.insert(name);
         } else if is_definition_target(node) {
@@ -464,11 +489,15 @@ fn mark_labels(xml: String) -> Result<String, McdxError> {
     }
     let mut marks = Vec::new();
     for (name, label, range) in names {
-        let matters = if label.names_definition() {
-            special.contains(name)
-        } else {
-            special.contains(name)
-                || ordinary.contains(name) && matches!(label, NameLabel::Unit | NameLabel::Constant)
+        let matters = match label {
+            NameLabel::Variable | NameLabel::Function => {
+                special.contains(name) || variables.contains(name) && functions.contains(name)
+            }
+            _ => {
+                special.contains(name)
+                    || ordinary.contains(name)
+                        && matches!(label, NameLabel::Unit | NameLabel::Constant)
+            }
         };
         if matters && mathcrab_core::is_valid_identifier(name) {
             // In front of white space around the name, if there is any.
@@ -893,6 +922,7 @@ struct McdxParts<'a, R: Read + Seek> {
     archive: &'a mut ZipArchive<R>,
     entries: HashMap<String, String>,
     relationships: HashMap<String, HashMap<String, String>>,
+    cached_results: HashMap<String, Expr>,
 }
 
 impl<'a, R: Read + Seek> McdxParts<'a, R> {
@@ -907,10 +937,16 @@ impl<'a, R: Read + Seek> McdxParts<'a, R> {
             archive,
             entries,
             relationships: HashMap::new(),
+            cached_results: HashMap::new(),
         };
         // Preload worksheet relationships so malformed relationship XML fails
         // deterministically during import setup.
         parts.relationships_for(WORKSHEET_PART)?;
+        if let Ok(Some(xml)) = parts.read_text_part(RESULT_PART, MAX_RESULT_XML_BYTES)
+            && let Ok(results) = parse_cached_results_xml(&xml)
+        {
+            parts.cached_results = results;
+        }
         Ok(parts)
     }
 
@@ -3898,11 +3934,44 @@ fn parse_iteration_op(
         .find(|node| local_name(**node) == "lowerBound")
         .map(|node| parse_bound_wrapper(*node, depth))
         .transpose()?;
-    let mut upper = operands
+    let upper_bound_node = operands
         .iter()
         .find(|node| local_name(**node) == "upperBound")
-        .map(|node| parse_bound_wrapper(*node, depth))
+        .copied();
+    let mut upper = upper_bound_node
+        .map(|node| parse_bound_wrapper(node, depth))
         .transpose()?;
+    let upper_is_placeholder = upper.as_ref().is_some_and(is_placeholder_expr);
+    // Mathcad writes `∑_i body` over a range variable `i` with no lower bound
+    // and an empty upper-bound placeholder. A summation with neither an index
+    // nor bounds is the vector sum `∑v` (`op_sigmasum`/`op_sigmaproduct`).
+    if upper_is_placeholder && (lower.is_none() || lower.as_ref().is_some_and(is_placeholder_expr))
+    {
+        if var == PLACEHOLDER_TOKEN {
+            return Ok(if operator == "product" {
+                Expr::Call {
+                    name: "vector_product".to_string(),
+                    args: vec![body],
+                }
+            } else {
+                vector_sum_with_boolean_count(body)
+            });
+        }
+        let bounds = IterationBounds::Range(Box::new(Expr::Ident(var.clone())));
+        return Ok(if operator == "product" {
+            Expr::Product {
+                var,
+                bounds,
+                body: Box::new(body),
+            }
+        } else {
+            Expr::Summation {
+                var,
+                bounds,
+                body: Box::new(body),
+            }
+        });
+    }
     if upper.is_none() {
         let extras: Vec<Node<'_, '_>> = operands
             .iter()
@@ -3958,6 +4027,49 @@ fn parse_iteration_op(
             body: Box::new(body),
         }
     })
+}
+
+fn is_placeholder_expr(expr: &Expr) -> bool {
+    matches!(expr, Expr::Ident(name) if name == PLACEHOLDER_TOKEN)
+}
+
+/// Sum a vector while allowing boolean entries to count as 1 and 0.
+///
+/// Core's numeric `vector_sum` rejects booleans, but Mathcad lets `∑` count a
+/// boolean vector such as `f(W)` with `f(x) := x > 0`. The fallback loop only
+/// runs when the direct numeric sum reports a type mismatch.
+fn vector_sum_with_boolean_count(body: Expr) -> Expr {
+    let direct = Expr::vector_sum(body.clone());
+    let acc = "__mathcrab_sum_acc";
+    let item = "__mathcrab_sum_item";
+    let loop_body = vec![
+        ProgramStep::LocalAssign {
+            target: Expr::Ident(acc.to_string()),
+            expr: Expr::Number(0.0),
+        },
+        ProgramStep::For {
+            var: item.to_string(),
+            iterable: body,
+            body: vec![ProgramStep::If {
+                condition: Expr::Ident(item.to_string()),
+                then_body: vec![ProgramStep::LocalAssign {
+                    target: Expr::Ident(acc.to_string()),
+                    expr: Expr::Binary {
+                        op: BinOp::Add,
+                        lhs: Box::new(Expr::Ident(acc.to_string())),
+                        rhs: Box::new(Expr::Number(1.0)),
+                    },
+                }],
+                branches: Vec::new(),
+                else_body: None,
+            }],
+        },
+        ProgramStep::Return(Expr::Ident(acc.to_string())),
+    ];
+    Expr::Program(vec![ProgramStep::Try {
+        body: vec![ProgramStep::Return(direct)],
+        on_error: loop_body,
+    }])
 }
 
 fn parse_limit_op(
@@ -4619,7 +4731,7 @@ fn parse_radix_real(text: &str, base: &str, kind: &str) -> Result<f64, McdxError
 }
 
 fn parse_id(node: Node<'_, '_>) -> Result<String, McdxError> {
-    let text = element_text(node);
+    let text = identifier_text(node);
     let name = text.trim();
     if name.is_empty() {
         return Err(McdxError::Invalid("empty <id>".to_string()));
@@ -4627,18 +4739,73 @@ fn parse_id(node: Node<'_, '_>) -> Result<String, McdxError> {
     Ok(with_literal_subscript(name))
 }
 
+/// Text of an `<ml:id>` with XAML subscript runs marked between `₊`.
+///
+/// Prime 12 stores a formatted identifier such as `I_f` as a XAML `Span`
+/// containing a `pw:Subscript` child; older writers store the same subscript
+/// as literal `₊...₊` markers in the text itself.
+fn identifier_text(node: Node<'_, '_>) -> String {
+    fn collect_subscript(node: Node<'_, '_>, out: &mut String) {
+        for child in node.children() {
+            if child.is_text() {
+                if let Some(text) = child.text() {
+                    out.push_str(text);
+                }
+            } else if child.is_element() {
+                collect_subscript(child, out);
+            }
+        }
+    }
+    fn collect(node: Node<'_, '_>, out: &mut String) {
+        for child in node.children() {
+            if child.is_text() {
+                if let Some(text) = child.text() {
+                    out.push_str(text);
+                }
+            } else if child.is_element() {
+                if local_name(child) == "Subscript" {
+                    out.push('₊');
+                    collect_subscript(child, out);
+                    out.push('₊');
+                } else {
+                    collect(child, out);
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    collect(node, &mut out);
+    out
+}
+
 /// Prime writes a literal subscript between two `₊`: `F₊max₊`.
 fn with_literal_subscript(name: &str) -> String {
-    let parts: Vec<&str> = name.split('₊').collect();
-    let [base, subscript, ""] = parts[..] else {
+    if !name.contains('₊') {
         return name.to_string();
-    };
-    let dotted = format!("{base}.{subscript}");
-    if mathcrab_core::function_doc(&dotted).is_some_and(|doc| doc.name == dotted) {
-        dotted
-    } else {
-        format!("{base}_{subscript}")
     }
+    let parts: Vec<&str> = name.split('₊').collect();
+    if let [base, subscript, ""] = parts[..] {
+        let dotted = format!("{base}.{subscript}");
+        if mathcrab_core::function_doc(&dotted).is_some_and(|doc| doc.name == dotted) {
+            return dotted;
+        }
+        return format!("{base}_{subscript}");
+    }
+    let mut result = String::with_capacity(name.len());
+    let mut in_subscript = false;
+    for ch in name.chars() {
+        if ch == '₊' {
+            if in_subscript {
+                in_subscript = false;
+            } else {
+                result.push('_');
+                in_subscript = true;
+            }
+        } else {
+            result.push(ch);
+        }
+    }
+    result
 }
 
 /// Characters Prime accepts inside a compound unit name such as `km/h`.
@@ -6209,7 +6376,10 @@ fn dispatch_region_content<R: Read + Seek>(
             child, region, position, size, region_id, worksheet, warnings,
         ),
         "regions" => handle_region_regions(child, position, worksheet, parts, warnings, depth),
-        "excelComponent" | "chartComponent" | "oleObject" => {
+        "excelComponent" => handle_region_excel_component(
+            child, region, position, region_id, worksheet, parts, warnings,
+        ),
+        "chartComponent" | "oleObject" => {
             push_warning(
                 warnings,
                 region_id,
@@ -6328,6 +6498,200 @@ fn handle_region_text<R: Read + Seek>(
     parse_text_content(
         child, worksheet, parts, warnings, depth, position, size, region_id, &flags,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_cached_results_xml(xml: &str) -> Result<HashMap<String, Expr>, McdxError> {
+    let document = Document::parse(xml).map_err(McdxError::Xml)?;
+    let mut results = HashMap::new();
+    for result_data in document.root_element().children().filter(Node::is_element) {
+        if local_name(result_data) != "resultData" {
+            continue;
+        }
+        let Some(id) = attr_local(result_data, "result-id") else {
+            continue;
+        };
+        let Some(result_node) = result_data.children().find(|child| {
+            child.is_element() && matches!(local_name(*child), "result" | "symResult")
+        }) else {
+            continue;
+        };
+        let Some(value_node) = result_node.children().find(Node::is_element) else {
+            continue;
+        };
+        if let Ok(expr) = parse_expr(value_node, 0) {
+            results.insert(id.to_string(), expr);
+        }
+    }
+    Ok(results)
+}
+
+fn excel_output_range(expr: &Expr) -> Option<&str> {
+    let Expr::Index { target, indices } = expr else {
+        return None;
+    };
+    let [Expr::String(range)] = indices.as_slice() else {
+        return None;
+    };
+    let Expr::Ident(name) = target.as_ref() else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("excel") {
+        return None;
+    }
+    Some(range.trim())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn handle_region_excel_component<R: Read + Seek>(
+    child: Node<'_, '_>,
+    region: Node<'_, '_>,
+    position: Position,
+    region_id: Option<&str>,
+    worksheet: &mut Worksheet,
+    parts: &mut McdxParts<'_, R>,
+    warnings: &mut Vec<McdxWarning>,
+) -> Result<Vec<ParsedRegion>, McdxError> {
+    let item_idref = child
+        .descendants()
+        .find(|node| node.is_element() && local_name(*node) == "excelTable")
+        .and_then(|node| attr_local(node, "item-idref"))
+        .map(str::to_string);
+    let workbook_target = match item_idref.as_deref() {
+        Some(id) => parts.resolve_related_target(WORKSHEET_PART, id)?,
+        None => None,
+    };
+    struct PendingOutput {
+        name: String,
+        range: String,
+        result_ref: Option<String>,
+        position: Position,
+        size: Option<Size>,
+        meta: MathRegionMeta,
+        child_region_id: Option<String>,
+    }
+    let mut pending = Vec::new();
+    if let Some(regions) = find_child_local(child, "regions") {
+        for child_region in regions.children().filter(Node::is_element) {
+            if local_name(child_region) != "region" {
+                continue;
+            }
+            let Some(math_node) = child_region
+                .children()
+                .find(|node| node.is_element() && local_name(*node) == "math")
+            else {
+                continue;
+            };
+            let Ok((statement, meta)) = parse_math_region(math_node) else {
+                continue;
+            };
+            let Statement::Define { name, expr } = statement else {
+                continue;
+            };
+            let Some(range) = excel_output_range(&expr) else {
+                continue;
+            };
+            let local_x = parse_coordinate(child_region, "left")?.unwrap_or(0.0);
+            let local_y = parse_coordinate(child_region, "top")?.unwrap_or(0.0);
+            pending.push(PendingOutput {
+                name,
+                range: range.to_string(),
+                result_ref: attr_local(math_node, "resultRef").map(str::to_string),
+                position: Position {
+                    x: position.x + local_x,
+                    y: position.y + local_y,
+                },
+                size: parse_region_size(child_region)?,
+                meta,
+                child_region_id: attr_local(child_region, "region-id").map(str::to_string),
+            });
+        }
+    }
+    if pending.is_empty() {
+        push_warning(
+            warnings,
+            region_id,
+            McdxWarningKind::UnsupportedControl,
+            "excelComponent",
+            "proprietary control <excelComponent> is not supported and was skipped".to_string(),
+        );
+        return Ok(Vec::new());
+    }
+    let mut workbook: Option<ExcelWorkbook> = None;
+    let mut workbook_loaded = false;
+    let mut items = Vec::new();
+    for output in pending {
+        let cached = output
+            .result_ref
+            .as_ref()
+            .and_then(|id| parts.cached_results.get(id))
+            .cloned();
+        let value = match cached {
+            Some(expr) => Some(expr),
+            None => {
+                if !workbook_loaded {
+                    workbook_loaded = true;
+                    workbook = workbook_target.as_deref().and_then(|target| {
+                        let bytes = parts
+                            .read_part(target, MAX_EXCEL_PART_BYTES)
+                            .ok()
+                            .flatten()?;
+                        parse_excel_workbook(&bytes).ok()
+                    });
+                }
+                workbook
+                    .as_ref()
+                    .and_then(|book| book.range_expr(&output.range))
+            }
+        };
+        let Some(expr) = value else {
+            continue;
+        };
+        let mut flags = base_region_flags(region);
+        if let Some(disable) = output.meta.disable_calc {
+            flags.disable_calc |= disable;
+        }
+        if output.meta.display_only {
+            flags.disable_calc = true;
+        }
+        flags.optimize = output.meta.optimize;
+        flags.result_format = output.meta.result_format;
+        flags.math_format = output.meta.math_format;
+        flags.display_unit = output.meta.display_unit;
+        let statement = Statement::Define {
+            name: output.name.clone(),
+            expr,
+        };
+        push_warning(
+            warnings,
+            output.child_region_id.as_deref().or(region_id),
+            McdxWarningKind::Approximated,
+            "excelComponent",
+            format!(
+                "cached Excel output '{}' was imported as a constant definition",
+                output.name
+            ),
+        );
+        items.push(build_parsed_region(
+            worksheet,
+            &flags,
+            output.position,
+            output.size,
+            RegionKind::Math(statement),
+        )?);
+    }
+    if items.is_empty() {
+        push_warning(
+            warnings,
+            region_id,
+            McdxWarningKind::UnsupportedControl,
+            "excelComponent",
+            "proprietary control <excelComponent> has no readable cached outputs and was skipped"
+                .to_string(),
+        );
+    }
+    Ok(items)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7037,6 +7401,7 @@ fn parse_spec_table_content(
         return Ok(Err("spec-table has no column math regions".to_string()));
     }
     let mut names = Vec::new();
+    let mut units: Vec<Option<String>> = Vec::new();
     let mut columns_values: Vec<Vec<f64>> = Vec::new();
     for math_node in math_nodes {
         let (statement, _) = match parse_math_region(math_node) {
@@ -7059,12 +7424,12 @@ fn parse_spec_table_content(
         if names.iter().any(|existing: &String| existing == &name) {
             return Ok(Err(format!("duplicate spec-table column name '{name}'")));
         }
-        let Some(matrix) = find_matrix_expression(&expr) else {
+        let Some((matrix, scale)) = split_scaled_table_column(&expr) else {
             return Ok(Err(format!(
                 "spec-table column '{name}' does not contain a numeric column vector"
             )));
         };
-        let values = match evaluate_numeric_column(matrix) {
+        let mut values = match evaluate_numeric_column(matrix) {
             Some(values) => values,
             None => {
                 return Ok(Err(format!(
@@ -7072,12 +7437,14 @@ fn parse_spec_table_content(
                 )));
             }
         };
+        let column_unit = apply_table_column_scale(scale, &mut values);
         if values.len() > crate::mcrab::MAX_TABLE_ROWS {
             return Ok(Err(format!(
                 "spec-table column '{name}' exceeds the maximum row count"
             )));
         }
         names.push(name);
+        units.push(column_unit);
         columns_values.push(values);
     }
     if names.len() > crate::mcrab::MAX_TABLE_COLUMNS {
@@ -7097,7 +7464,8 @@ fn parse_spec_table_content(
     }
     let columns = names
         .into_iter()
-        .map(|name| TableColumn { name, unit: None })
+        .zip(units)
+        .map(|(name, unit)| TableColumn { name, unit })
         .collect();
     let mut rows = Vec::with_capacity(row_count);
     for row_index in 0..row_count {
@@ -7109,6 +7477,68 @@ fn parse_spec_table_content(
     }
     let _ = depth;
     Ok(Ok(TableData { columns, rows }))
+}
+
+/// Split a spec-table column value into its column matrix and optional scale.
+///
+/// Prime serializes each column as `scale(matrix, unit)` (or just the matrix
+/// when the unit slot is an empty placeholder).
+fn split_scaled_table_column(expr: &Expr) -> Option<(&Expr, Option<&Expr>)> {
+    match expr {
+        Expr::Matrix { .. } | Expr::Vector(_) => Some((expr, None)),
+        Expr::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+        } => match (lhs.as_ref(), rhs.as_ref()) {
+            (matrix @ (Expr::Matrix { .. } | Expr::Vector(_)), scale) => {
+                Some((matrix, Some(scale)))
+            }
+            (scale, matrix @ (Expr::Matrix { .. } | Expr::Vector(_))) => {
+                Some((matrix, Some(scale)))
+            }
+            _ => {
+                let matrix = find_matrix_expression(expr)?;
+                Some((matrix, None))
+            }
+        },
+        Expr::Neg(inner) => split_scaled_table_column(inner),
+        _ => {
+            let matrix = find_matrix_expression(expr)?;
+            Some((matrix, None))
+        }
+    }
+}
+
+fn apply_table_column_scale(scale: Option<&Expr>, values: &mut [f64]) -> Option<String> {
+    let scale = scale?;
+    if let Expr::Ident(unit) = scale {
+        let unit = NameLabel::base(unit);
+        if lookup_unit_info(unit).is_some() {
+            return Some(unit.to_string());
+        }
+    }
+    let env = mathcrab_core::Environment::new();
+    match env.eval(scale) {
+        Ok(mathcrab_core::Value::Number(mathcrab_core::Number::Real(factor)))
+            if factor.is_finite() =>
+        {
+            for value in values {
+                *value *= factor;
+            }
+            None
+        }
+        Ok(mathcrab_core::Value::Quantity(quantity)) => {
+            let factor = quantity.value.re();
+            if factor.is_finite() && quantity.value.im() == 0.0 {
+                for value in values {
+                    *value *= factor;
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn find_matrix_expression(expr: &Expr) -> Option<&Expr> {
@@ -8612,6 +9042,649 @@ fn parse_plot_legend(kind_node: Node<'_, '_>) -> LegendSpec {
         };
     }
     legend
+}
+
+// ---------------------------------------------------------------------------
+// Embedded Excel workbooks (OLE compound files containing BIFF8 streams)
+// ---------------------------------------------------------------------------
+
+struct ExcelWorkbook {
+    sheets: Vec<ExcelSheet>,
+}
+
+struct ExcelSheet {
+    name: String,
+    cells: HashMap<(u32, u32), ExcelCell>,
+}
+
+enum ExcelCell {
+    Number(f64),
+    Other,
+}
+
+impl ExcelWorkbook {
+    fn range_expr(&self, range: &str) -> Option<Expr> {
+        let (sheet_name, cells_part) = match range.rsplit_once('!') {
+            Some((sheet, cells)) => (Some(unquote_sheet_name(sheet)), cells),
+            None => (None, range),
+        };
+        let sheet = match sheet_name {
+            Some(name) if !name.is_empty() => self
+                .sheets
+                .iter()
+                .find(|sheet| sheet.name.eq_ignore_ascii_case(&name))?,
+            _ => self.sheets.first()?,
+        };
+        let (first, last) = match cells_part.split_once(':') {
+            Some((a, b)) => (parse_a1_cell(a)?, parse_a1_cell(b)?),
+            None => {
+                let cell = parse_a1_cell(cells_part.trim())?;
+                (cell, cell)
+            }
+        };
+        let row_start = first.0.min(last.0);
+        let row_end = first.0.max(last.0);
+        let col_start = first.1.min(last.1);
+        let col_end = first.1.max(last.1);
+        let rows = row_end.checked_sub(row_start)?.checked_add(1)? as usize;
+        let cols = col_end.checked_sub(col_start)?.checked_add(1)? as usize;
+        let count = rows.checked_mul(cols)?;
+        if count == 0 || count > MAX_EXCEL_CELLS {
+            return None;
+        }
+        let mut data = Vec::with_capacity(count);
+        for row in row_start..=row_end {
+            for col in col_start..=col_end {
+                let value = match sheet.cells.get(&(row, col)) {
+                    None => 0.0,
+                    Some(ExcelCell::Number(value)) => *value,
+                    Some(ExcelCell::Other) => return None,
+                };
+                if !value.is_finite() {
+                    return None;
+                }
+                data.push(Expr::Number(value));
+            }
+        }
+        if rows == 1 && cols == 1 {
+            return data.pop();
+        }
+        Some(Expr::Matrix { rows, cols, data })
+    }
+}
+
+fn unquote_sheet_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        trimmed[1..trimmed.len() - 1].replace("''", "'")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_a1_cell(raw: &str) -> Option<(u32, u32)> {
+    let raw = raw.trim();
+    let mut letters = 0usize;
+    let mut col: u32 = 0;
+    let bytes = raw.as_bytes();
+    while letters < bytes.len() {
+        let byte = bytes[letters];
+        if byte == b'$' {
+            letters += 1;
+            continue;
+        }
+        if !byte.is_ascii_alphabetic() {
+            break;
+        }
+        let digit = (byte.to_ascii_uppercase() - b'A' + 1) as u32;
+        col = col.checked_mul(26)?.checked_add(digit)?;
+        letters += 1;
+    }
+    if col == 0 || letters == 0 {
+        return None;
+    }
+    while letters < bytes.len() && bytes[letters] == b'$' {
+        letters += 1;
+    }
+    let row_text = raw.get(letters..)?;
+    if row_text.is_empty() || !row_text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let row: u32 = row_text.parse().ok()?;
+    if row == 0 {
+        return None;
+    }
+    Some((row - 1, col - 1))
+}
+
+fn parse_excel_workbook(bytes: &[u8]) -> Result<ExcelWorkbook, String> {
+    let streams = cfb_streams(bytes).ok_or_else(|| "invalid OLE compound file".to_string())?;
+    let workbook = streams
+        .iter()
+        .find(|(name, _)| {
+            name.eq_ignore_ascii_case("Workbook") || name.eq_ignore_ascii_case("Book")
+        })
+        .map(|(_, bytes)| bytes.as_slice())
+        .ok_or_else(|| "Excel workbook stream is missing".to_string())?;
+    let mut sheets: Vec<(String, u32)> = Vec::new();
+    let mut shared_strings: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= workbook.len() {
+        let rid = u16_at(workbook, pos).ok_or_else(|| "truncated BIFF record".to_string())?;
+        let len =
+            u16_at(workbook, pos + 2).ok_or_else(|| "truncated BIFF record".to_string())? as usize;
+        let data = workbook
+            .get(pos + 4..pos + 4 + len)
+            .ok_or_else(|| "truncated BIFF record payload".to_string())?;
+        pos += 4 + len;
+        match rid {
+            0x00FC => {
+                let mut chunks = vec![data];
+                loop {
+                    if pos + 4 > workbook.len() {
+                        break;
+                    }
+                    let next_id = u16_at(workbook, pos).unwrap_or(0);
+                    let next_len = u16_at(workbook, pos + 2).unwrap_or(0) as usize;
+                    if next_id != 0x003C {
+                        break;
+                    }
+                    let next = workbook
+                        .get(pos + 4..pos + 4 + next_len)
+                        .ok_or_else(|| "truncated SST continuation".to_string())?;
+                    chunks.push(next);
+                    pos += 4 + next_len;
+                }
+                shared_strings =
+                    parse_biff_sst(&chunks).ok_or_else(|| "invalid SST record".to_string())?;
+            }
+            0x0085 if data.len() >= 8 => {
+                let offset = u32_at(data, 0).ok_or_else(|| "invalid BOUNDSHEET".to_string())?;
+                let cch = data[6] as usize;
+                let flags = data[7];
+                let raw = &data[8..];
+                let name = if flags & 1 != 0 {
+                    decode_utf16le(raw, cch).ok_or_else(|| "invalid sheet name".to_string())?
+                } else {
+                    raw.get(..cch)
+                        .ok_or_else(|| "invalid sheet name".to_string())?
+                        .iter()
+                        .map(|byte| char::from(*byte))
+                        .collect()
+                };
+                sheets.push((name, offset));
+            }
+            0x000A => break,
+            _ => {}
+        }
+    }
+    if sheets.is_empty() {
+        return Err("Excel workbook has no worksheets".to_string());
+    }
+    let mut parsed = Vec::with_capacity(sheets.len());
+    for (name, offset) in sheets {
+        let cells = parse_biff_sheet(workbook, offset, &shared_strings)
+            .ok_or_else(|| format!("invalid worksheet '{name}'"))?;
+        parsed.push(ExcelSheet { name, cells });
+    }
+    Ok(ExcelWorkbook { sheets: parsed })
+}
+
+fn parse_biff_sheet(
+    workbook: &[u8],
+    offset: u32,
+    shared_strings: &[String],
+) -> Option<HashMap<(u32, u32), ExcelCell>> {
+    let mut cells = HashMap::new();
+    let mut pos = offset as usize;
+    let mut last_formula_cell = None;
+    while pos + 4 <= workbook.len() {
+        let rid = u16_at(workbook, pos)?;
+        let len = u16_at(workbook, pos + 2)? as usize;
+        let data = workbook.get(pos + 4..pos + 4 + len)?;
+        pos += 4 + len;
+        match rid {
+            0x0203 if data.len() >= 14 => {
+                let row = u16_at(data, 0)? as u32;
+                let col = u16_at(data, 2)? as u32;
+                let value = f64_at(data, 6)?;
+                insert_excel_cell(&mut cells, row, col, ExcelCell::Number(value))?;
+            }
+            0x027E if data.len() >= 10 => {
+                let row = u16_at(data, 0)? as u32;
+                let col = u16_at(data, 2)? as u32;
+                let rk = u32_at(data, 6)?;
+                insert_excel_cell(&mut cells, row, col, ExcelCell::Number(rk_value(rk)))?;
+            }
+            0x00BD if data.len() >= 6 => {
+                let row = u16_at(data, 0)? as u32;
+                let first_col = u16_at(data, 2)? as u32;
+                let count = (len - 6) / 6;
+                for index in 0..count {
+                    let rk_offset = 4 + index * 6 + 2;
+                    let rk = u32_at(data, rk_offset)?;
+                    insert_excel_cell(
+                        &mut cells,
+                        row,
+                        first_col + index as u32,
+                        ExcelCell::Number(rk_value(rk)),
+                    )?;
+                }
+            }
+            0x00FD if data.len() >= 10 => {
+                let row = u16_at(data, 0)? as u32;
+                let col = u16_at(data, 2)? as u32;
+                let index = u32_at(data, 6)? as usize;
+                shared_strings.get(index)?;
+                insert_excel_cell(&mut cells, row, col, ExcelCell::Other)?;
+            }
+            0x0204 if data.len() >= 9 => {
+                let row = u16_at(data, 0)? as u32;
+                let col = u16_at(data, 2)? as u32;
+                let cch = u16_at(data, 6)? as usize;
+                let flags = data[8];
+                let raw = &data[9..];
+                if flags & 1 != 0 {
+                    decode_utf16le(raw, cch)?;
+                } else {
+                    raw.get(..cch)?;
+                }
+                insert_excel_cell(&mut cells, row, col, ExcelCell::Other)?;
+            }
+            0x0006 if data.len() >= 20 => {
+                let row = u16_at(data, 0)? as u32;
+                let col = u16_at(data, 2)? as u32;
+                if data[6] == 0xFF && data[7] == 0xFF {
+                    last_formula_cell = Some((row, col));
+                } else {
+                    let value = f64_at(data, 6)?;
+                    insert_excel_cell(&mut cells, row, col, ExcelCell::Number(value))?;
+                    last_formula_cell = None;
+                }
+            }
+            0x0207 if !data.is_empty() => {
+                if let Some((row, col)) = last_formula_cell.take() {
+                    let cch = u16_at(data, 0)? as usize;
+                    let flags = *data.get(2)?;
+                    let raw = data.get(3..)?;
+                    if flags & 1 != 0 {
+                        decode_utf16le(raw, cch)?;
+                    } else {
+                        raw.get(..cch)?;
+                    }
+                    insert_excel_cell(&mut cells, row, col, ExcelCell::Other)?;
+                }
+            }
+            0x000A => break,
+            _ => {}
+        }
+    }
+    Some(cells)
+}
+
+fn insert_excel_cell(
+    cells: &mut HashMap<(u32, u32), ExcelCell>,
+    row: u32,
+    col: u32,
+    cell: ExcelCell,
+) -> Option<()> {
+    if cells.len() >= MAX_EXCEL_CELLS && !cells.contains_key(&(row, col)) {
+        return None;
+    }
+    cells.insert((row, col), cell);
+    Some(())
+}
+
+fn rk_value(rk: u32) -> f64 {
+    let mut value = if rk & 0x2 != 0 {
+        ((rk as i32) >> 2) as f64
+    } else {
+        f64::from_bits(((rk & 0xFFFF_FFFC) as u64) << 32)
+    };
+    if rk & 0x1 != 0 {
+        value /= 100.0;
+    }
+    value
+}
+
+fn decode_utf16le(bytes: &[u8], chars: usize) -> Option<String> {
+    let needed = chars.checked_mul(2)?;
+    let raw = bytes.get(..needed)?;
+    let units = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect::<Vec<_>>();
+    Some(
+        char::decode_utf16(units)
+            .map(|unit| unit.unwrap_or('\u{fffd}'))
+            .collect(),
+    )
+}
+
+struct BiffChunks<'a> {
+    chunks: &'a [&'a [u8]],
+    chunk: usize,
+    pos: usize,
+}
+
+impl<'a> BiffChunks<'a> {
+    fn new(chunks: &'a [&'a [u8]]) -> Self {
+        Self {
+            chunks,
+            chunk: 0,
+            pos: 0,
+        }
+    }
+
+    fn normalize(&mut self) {
+        while let Some(chunk) = self.chunks.get(self.chunk) {
+            if self.pos < chunk.len() {
+                break;
+            }
+            self.chunk += 1;
+            self.pos = 0;
+        }
+    }
+
+    fn read_exact<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let mut out = [0u8; N];
+        let mut filled = 0usize;
+        while filled < N {
+            self.normalize();
+            let chunk = self.chunks.get(self.chunk)?;
+            let available = chunk.len().saturating_sub(self.pos);
+            let take = available.min(N - filled);
+            out[filled..filled + take].copy_from_slice(&chunk[self.pos..self.pos + take]);
+            self.pos += take;
+            filled += take;
+        }
+        Some(out)
+    }
+
+    fn skip(&mut self, count: usize) -> Option<()> {
+        let mut remaining = count;
+        while remaining > 0 {
+            self.normalize();
+            let chunk = self.chunks.get(self.chunk)?;
+            let available = chunk.len().saturating_sub(self.pos);
+            if available == 0 {
+                return None;
+            }
+            let take = available.min(remaining);
+            self.pos += take;
+            remaining -= take;
+        }
+        Some(())
+    }
+}
+
+fn parse_biff_sst(chunks: &[&[u8]]) -> Option<Vec<String>> {
+    let mut reader = BiffChunks::new(chunks);
+    let header = reader.read_exact::<8>()?;
+    let total = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let unique = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let _ = total;
+    if unique > 1_000_000 {
+        return None;
+    }
+    let mut strings = Vec::with_capacity(unique.min(4096) as usize);
+    for _ in 0..unique {
+        let string_header = reader.read_exact::<3>()?;
+        let cch = u16::from_le_bytes([string_header[0], string_header[1]]) as usize;
+        let flags = string_header[2];
+        let mut compressed = flags & 1 == 0;
+        let rich = flags & 8 != 0;
+        let far = flags & 4 != 0;
+        let rich_runs = if rich {
+            let bytes = reader.read_exact::<2>()?;
+            u16::from_le_bytes(bytes) as usize
+        } else {
+            0
+        };
+        let ext_size = if far {
+            let bytes = reader.read_exact::<4>()?;
+            u32::from_le_bytes(bytes) as usize
+        } else {
+            0
+        };
+        let mut remaining = cch;
+        let mut text = String::with_capacity(cch.min(4096));
+        while remaining > 0 {
+            if reader.chunk >= reader.chunks.len() {
+                return None;
+            }
+            let current_len = reader.chunks[reader.chunk].len();
+            if reader.pos >= current_len {
+                reader.chunk += 1;
+                reader.pos = 0;
+                let chunk = reader.chunks.get(reader.chunk)?;
+                let flag = *chunk.first()?;
+                reader.pos = 1;
+                compressed = flag & 1 == 0;
+                continue;
+            }
+            let chunk = reader.chunks[reader.chunk];
+            let available = chunk.len() - reader.pos;
+            if compressed {
+                let take = remaining.min(available);
+                let slice = &chunk[reader.pos..reader.pos + take];
+                text.extend(slice.iter().map(|byte| char::from(*byte)));
+                reader.pos += take;
+                remaining -= take;
+            } else {
+                let take = remaining.min(available / 2);
+                if take == 0 {
+                    return None;
+                }
+                let slice = &chunk[reader.pos..reader.pos + take * 2];
+                let units = slice
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_le_bytes(*pair));
+                text.extend(char::decode_utf16(units).map(|unit| unit.unwrap_or('\u{fffd}')));
+                reader.pos += take * 2;
+                remaining -= take;
+            }
+        }
+        if rich_runs > 0 {
+            reader.skip(rich_runs.checked_mul(4)?)?;
+        }
+        if ext_size > 0 {
+            reader.skip(ext_size)?;
+        }
+        strings.push(text);
+    }
+    Some(strings)
+}
+
+fn u16_at(data: &[u8], offset: usize) -> Option<u16> {
+    let bytes = data.get(offset..offset + 2)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn u32_at(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes = data.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn u64_at(data: &[u8], offset: usize) -> Option<u64> {
+    let bytes = data.get(offset..offset + 8)?;
+    Some(u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+fn f64_at(data: &[u8], offset: usize) -> Option<f64> {
+    let bytes = data.get(offset..offset + 8)?;
+    Some(f64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+fn cfb_streams(data: &[u8]) -> Option<HashMap<String, Vec<u8>>> {
+    const MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    if data.len() < 512 || data.get(..8)? != MAGIC {
+        return None;
+    }
+    let version = u16_at(data, 26)?;
+    let sector_shift = u16_at(data, 30)?;
+    let mini_shift = u16_at(data, 32)?;
+    if !(7..=16).contains(&sector_shift) || !(3..=16).contains(&mini_shift) {
+        return None;
+    }
+    let sector_size = 1usize.checked_shl(sector_shift as u32)?;
+    let mini_size = 1usize.checked_shl(mini_shift as u32)?;
+    let dir_start = u32_at(data, 48)?;
+    let mini_cutoff = u32_at(data, 56)? as usize;
+    let mini_fat_start = u32_at(data, 60)?;
+    let num_mini_fat = u32_at(data, 64)?;
+    let difat_start = u32_at(data, 68)?;
+    let num_difat = u32_at(data, 72)?;
+    let max_sectors = data.len() / sector_size;
+    let sector = |index: u32| -> Option<&[u8]> {
+        let offset = (index as usize).checked_add(1)?.checked_mul(sector_size)?;
+        data.get(offset..offset.checked_add(sector_size)?)
+    };
+    let mut fat_sectors = Vec::new();
+    for index in 0..109u32 {
+        let value = u32_at(data, 76 + index as usize * 4)?;
+        if value != 0xFFFF_FFFF {
+            fat_sectors.push(value);
+        }
+    }
+    let mut difat_sector = difat_start;
+    for _ in 0..num_difat {
+        if difat_sector >= 0xFFFF_FFFA {
+            break;
+        }
+        let block = sector(difat_sector)?;
+        let entries = sector_size / 4;
+        for index in 0..entries.saturating_sub(1) {
+            let value = u32_at(block, index * 4)?;
+            if value != 0xFFFF_FFFF {
+                fat_sectors.push(value);
+            }
+        }
+        difat_sector = u32_at(block, (entries - 1) * 4)?;
+    }
+    let mut fat = Vec::new();
+    for fat_sector in fat_sectors {
+        let block = sector(fat_sector)?;
+        for index in 0..sector_size / 4 {
+            fat.push(u32_at(block, index * 4)?);
+        }
+    }
+    let chain = |start: u32| -> Option<Vec<u32>> {
+        let mut out = Vec::new();
+        let mut current = start;
+        while current < 0xFFFF_FFFA {
+            if out.len() >= max_sectors {
+                return None;
+            }
+            out.push(current);
+            current = *fat.get(current as usize)?;
+        }
+        Some(out)
+    };
+    let read_chain = |start: u32, size: Option<usize>| -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        for index in chain(start)? {
+            let block = sector(index)?;
+            out.extend_from_slice(block);
+            if let Some(size) = size
+                && out.len() >= size
+            {
+                break;
+            }
+        }
+        if let Some(size) = size {
+            if out.len() < size {
+                return None;
+            }
+            out.truncate(size);
+        }
+        Some(out)
+    };
+    let directory = read_chain(dir_start, None)?;
+    struct DirEntry {
+        name: String,
+        kind: u8,
+        start: u32,
+        size: usize,
+    }
+    let mut entries = Vec::new();
+    for chunk in directory.as_chunks::<128>().0 {
+        let name_len = u16_at(chunk, 64)? as usize;
+        let name = if (2..=64).contains(&name_len) {
+            decode_utf16le(chunk, (name_len - 2) / 2).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let kind = chunk[66];
+        let start = u32_at(chunk, 116)?;
+        let size = if version >= 4 {
+            u64_at(chunk, 120)? as usize
+        } else {
+            u32_at(chunk, 120)? as usize
+        };
+        entries.push(DirEntry {
+            name,
+            kind,
+            start,
+            size,
+        });
+    }
+    let root = entries.iter().find(|entry| entry.kind == 5)?;
+    let mini_stream = if root.size > 0 {
+        read_chain(root.start, Some(root.size))?
+    } else {
+        Vec::new()
+    };
+    let mut mini_fat = Vec::new();
+    if num_mini_fat > 0 && mini_fat_start < 0xFFFF_FFFA {
+        let bytes = read_chain(mini_fat_start, None)?;
+        for index in 0..bytes.len() / 4 {
+            mini_fat.push(u32_at(&bytes, index * 4)?);
+        }
+    }
+    let read_mini_chain = |start: u32, size: usize| -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut current = start;
+        let max_mini = mini_stream.len() / mini_size + 1;
+        while current < 0xFFFF_FFFA {
+            if out.len() > max_mini * mini_size {
+                return None;
+            }
+            let offset = (current as usize).checked_mul(mini_size)?;
+            let block = mini_stream.get(offset..offset.checked_add(mini_size)?)?;
+            out.extend_from_slice(block);
+            if out.len() >= size {
+                break;
+            }
+            current = *mini_fat.get(current as usize)?;
+        }
+        if out.len() < size {
+            return None;
+        }
+        out.truncate(size);
+        Some(out)
+    };
+    let mut streams = HashMap::new();
+    for entry in entries {
+        if entry.kind != 2 || entry.size == 0 {
+            continue;
+        }
+        let bytes = if entry.size < mini_cutoff {
+            read_mini_chain(entry.start, entry.size)?
+        } else {
+            read_chain(entry.start, Some(entry.size))?
+        };
+        streams.insert(entry.name, bytes);
+    }
+    Some(streams)
 }
 
 #[cfg(test)]

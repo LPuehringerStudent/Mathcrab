@@ -1561,14 +1561,23 @@ pub enum ReadingOrderItem<'a> {
         /// Statement AST to evaluate.
         statement: &'a Statement,
     },
+    /// One input-table column imported as a synthetic vector definition.
+    TableColumn {
+        /// Enclosing input table region; [`Region::kind`] is [`RegionKind::Table`].
+        region: &'a Region,
+        /// Zero-based column index in the table.
+        column: usize,
+        /// Synthetic `name := [values...]` definition for the column.
+        statement: Statement,
+    },
 }
 
 impl<'a> ReadingOrderItem<'a> {
-    /// Stable identifier for this item: the region id for a math region or the
-    /// embedded math id for an inline statement.
+    /// Stable identifier for this item: the region id for a math region or
+    /// table column, or the embedded math id for an inline statement.
     pub fn id(&self) -> u64 {
         match self {
-            Self::MathRegion { region, .. } => region.id,
+            Self::MathRegion { region, .. } | Self::TableColumn { region, .. } => region.id,
             Self::EmbeddedMath { id, .. } => *id,
         }
     }
@@ -1576,23 +1585,26 @@ impl<'a> ReadingOrderItem<'a> {
     /// Enclosing worksheet region.
     pub fn region(&self) -> &'a Region {
         match self {
-            Self::MathRegion { region, .. } | Self::EmbeddedMath { region, .. } => region,
+            Self::MathRegion { region, .. }
+            | Self::EmbeddedMath { region, .. }
+            | Self::TableColumn { region, .. } => region,
         }
     }
 
     /// Statement AST to evaluate.
-    pub fn statement(&self) -> &'a Statement {
+    pub fn statement(&self) -> &Statement {
         match self {
             Self::MathRegion { statement, .. } | Self::EmbeddedMath { statement, .. } => statement,
+            Self::TableColumn { statement, .. } => statement,
         }
     }
 
     /// Embedded math id when this item is inline math, `None` for a math
-    /// region.
+    /// region or table column.
     pub fn embedded_math_id(&self) -> Option<u64> {
         match self {
             Self::EmbeddedMath { id, .. } => Some(*id),
-            Self::MathRegion { .. } => None,
+            Self::MathRegion { .. } | Self::TableColumn { .. } => None,
         }
     }
 
@@ -1600,7 +1612,7 @@ impl<'a> ReadingOrderItem<'a> {
     pub fn paragraph(&self) -> Option<usize> {
         match self {
             Self::EmbeddedMath { paragraph, .. } => Some(*paragraph),
-            Self::MathRegion { .. } => None,
+            Self::MathRegion { .. } | Self::TableColumn { .. } => None,
         }
     }
 
@@ -1608,7 +1620,7 @@ impl<'a> ReadingOrderItem<'a> {
     pub fn inline(&self) -> Option<usize> {
         match self {
             Self::EmbeddedMath { inline, .. } => Some(*inline),
-            Self::MathRegion { .. } => None,
+            Self::MathRegion { .. } | Self::TableColumn { .. } => None,
         }
     }
 
@@ -1632,6 +1644,41 @@ fn collect_reading_order_math<'a>(region: &'a Region, out: &mut Vec<ReadingOrder
                     inline: embedded.inline,
                     id: embedded.id,
                     statement: embedded.statement,
+                });
+            }
+        }
+        RegionKind::Table(table) => {
+            for (column, definition) in table.columns.iter().enumerate() {
+                let elements: Vec<Expr> = table
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        let value = row.get(column).copied().unwrap_or(0.0);
+                        let number = Expr::Number(if value.is_finite() { value } else { 0.0 });
+                        if let Some(unit) = definition
+                            .unit
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|unit| !unit.is_empty())
+                            && lookup_unit_info(unit).is_some()
+                        {
+                            Expr::Binary {
+                                op: BinOp::Mul,
+                                lhs: Box::new(number),
+                                rhs: Box::new(Expr::Ident(unit.to_string())),
+                            }
+                        } else {
+                            number
+                        }
+                    })
+                    .collect();
+                out.push(ReadingOrderItem::TableColumn {
+                    region,
+                    column,
+                    statement: Statement::Define {
+                        name: definition.name.clone(),
+                        expr: Expr::Vector(elements),
+                    },
                 });
             }
         }
@@ -2044,14 +2091,15 @@ impl Worksheet {
     }
 
     /// Math statements in reading order, expanding inline embedded math at
-    /// its exact document position.
+    /// its exact document position and input-table columns as definitions.
     ///
     /// Regions are ordered like [`Self::in_reading_order`] (page, then `y`,
     /// then `x`). Each [`RegionKind::Math`] yields a
-    /// [`ReadingOrderItem::MathRegion`], and each [`RegionKind::RichText`]
+    /// [`ReadingOrderItem::MathRegion`], each [`RegionKind::RichText`]
     /// yields one [`ReadingOrderItem::EmbeddedMath`] per embedded math inline
-    /// in paragraph and inline order before the next region is visited.
-    /// Non-math regions are omitted.
+    /// in paragraph and inline order before the next region is visited, and
+    /// each [`RegionKind::Table`] yields one [`ReadingOrderItem::TableColumn`]
+    /// per column. Non-math regions are omitted.
     pub fn reading_order_math(&self) -> Vec<ReadingOrderItem<'_>> {
         let mut out = Vec::new();
         for region in self.in_reading_order() {
@@ -2061,18 +2109,36 @@ impl Worksheet {
     }
 
     /// Math statements in full evaluation order, expanding inline embedded
-    /// math at its exact document position.
+    /// math at its exact document position and input-table columns as
+    /// definitions.
     ///
     /// Like [`Self::evaluation_order`], container children are visited in
     /// their own geometry order immediately after their container and inline
     /// embedded math inside rich text regions is expanded in paragraph/inline
-    /// order at the rich text region's position.
+    /// order at the rich text region's position. Global definitions are
+    /// placed before every other item because Mathcad makes them visible
+    /// across the entire worksheet.
     pub fn evaluation_order_math(&self) -> Vec<ReadingOrderItem<'_>> {
         let mut out = Vec::new();
         for region in self.evaluation_order() {
             collect_reading_order_math(region, &mut out);
         }
-        out
+        // Global definitions (`≡`) are visible everywhere in a Mathcad
+        // worksheet, including above the region that defines them.
+        let mut global = Vec::new();
+        let mut local = Vec::with_capacity(out.len());
+        for item in out {
+            if matches!(
+                item.statement().base(),
+                Statement::GlobalDefine { .. } | Statement::GlobalDefineDestructure { .. }
+            ) {
+                global.push(item);
+            } else {
+                local.push(item);
+            }
+        }
+        global.extend(local);
+        global
     }
 
     /// Region ids disabled from calculation, including descendants of disabled

@@ -3,7 +3,7 @@
 
 use std::io::{Cursor, Write};
 
-use mathcrab_core::{BinOp, CompareOp, Expr, IterationBounds, Statement, SymbolicKeyword};
+use mathcrab_core::{BinOp, CompareOp, Expr, Statement, SymbolicKeyword};
 use mathcrab_document::mcdx::{McdxError, read_mcdx_bytes};
 use mathcrab_document::mcrab::{from_mcrab_str, to_mcrab_string};
 use mathcrab_document::symbolic::{SymbolicSeeds, evaluate_symbolic};
@@ -122,17 +122,12 @@ fn empty_placeholders_import_as_placeholder_slots_without_aborting() {
             rhs: Box::new(Expr::Number(1.0)),
         })
     );
-    assert_eq!(
+    // A summation with empty index and upper-bound placeholders is the vector
+    // sum `∑k`, not an incomplete placeholder region.
+    assert!(matches!(
         math(&ws, 2),
-        &Statement::Define {
-            name: "x".into(),
-            expr: Expr::Summation {
-                var: placeholder.into(),
-                bounds: IterationBounds::Range(Box::new(Expr::Ident(placeholder.into()))),
-                body: Box::new(Expr::Ident("k".into())),
-            },
-        }
-    );
+        Statement::Define { name, expr: Expr::Program(_) } if name == "x"
+    ));
     // A missing matrix column keeps its placeholder slot instead of failing.
     assert_eq!(
         math(&ws, 3),
@@ -150,9 +145,10 @@ fn empty_placeholders_import_as_placeholder_slots_without_aborting() {
 
     // Regions with placeholder slots do not calculate, while parsed slots
     // survive canonical `.mcrab` round-trips.
-    for index in 0..4 {
+    for index in [0, 1, 3] {
         assert!(ws.regions()[index].disable_calc, "region {index}");
     }
+    assert!(!ws.regions()[2].disable_calc);
     assert!(!ws.regions()[4].disable_calc);
     let restored = round_trip(&ws);
     assert_eq!(restored, ws);

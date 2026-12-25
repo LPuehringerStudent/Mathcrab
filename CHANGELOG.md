@@ -503,6 +503,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coordinate matrix for multivariate planes; `logspace` returns a dimensionless
   grid that can be scaled again; and flat rich-text constant names `NA`, `ec`
   and `R_` resolve to the built-in physical constants.
+- Mathcad `.mcdx` import parity batch 2: XAML subscripted identifiers keep their
+  subscript (so `I_f` no longer collides with `if`), range-variable and vector
+  sums with empty upper-bound placeholders evaluate, input table columns define
+  the worksheet variables and units they show, cached Excel component outputs
+  import as constants with a warning, and global definitions are available
+  above their region (#281).
 - Mathcad `.mcdx` worksheets with empty `<placeholder/>` slots, stacked or
   multi-argument symbolic keywords (`<sequence>`), and bare display formulas
   now import cleanly. Bare and disabled math regions, including inline display
