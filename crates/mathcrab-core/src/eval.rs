@@ -573,6 +573,10 @@ impl Environment {
                 Ok(value)
             }
             Statement::DefineElements { target, expr } => self.define_elements(target, expr),
+            Statement::DefineDestructure { target, expr }
+            | Statement::GlobalDefineDestructure { target, expr } => {
+                self.define_destructure(target, expr)
+            }
             Statement::DefineFunction { name, params, body } => {
                 validate_function_signature(name, params)?;
                 let own = NameLabel::base(name);
@@ -2026,7 +2030,7 @@ impl Environment {
             "log10" => unary_number(name, args, Number::log10),
             "log2" => unary_number(name, args, Number::log2),
             "sqrt" => builtin_sqrt(args),
-            "cbrt" => unary_number(name, args, Number::cbrt),
+            "cbrt" => builtin_cbrt(args),
             "abs" => builtin_abs(args),
             "re" => builtin_re(args),
             "im" => builtin_im(args),
@@ -2645,6 +2649,9 @@ impl Environment {
             ProgramStep::LocalAssign { target, expr } => {
                 self.exec_program_local_assign(target, expr, scope, ctx, wanted)
             }
+            ProgramStep::LocalDestructure { target, expr } => {
+                self.exec_program_local_destructure(target, expr, scope, ctx, wanted)
+            }
             ProgramStep::If {
                 condition,
                 then_body,
@@ -2699,6 +2706,49 @@ impl Environment {
         let value = self.eval_program_expr(expr, scope, ctx)?;
         let result = wanted.then(|| Box::new(value.clone()));
         self.assign_local_target(target, value, scope, ctx)?;
+        Ok(StepFlow::Normal(result))
+    }
+
+    #[inline(never)]
+    fn exec_program_local_destructure<'p>(
+        &self,
+        target: &'p Expr,
+        expr: &Expr,
+        scope: &mut ProgramScope<'p>,
+        ctx: &EvalContext<'_>,
+        wanted: bool,
+    ) -> ProgramResult<StepFlow> {
+        let value = self.eval_program_expr(expr, scope, ctx)?;
+        let result = wanted.then(|| Box::new(value.clone()));
+        let targets = elements::destructure_targets(target).map_err(Box::new)?;
+        let values = elements::destructure_values(&value, target).map_err(Box::new)?;
+        enum Planned<'a> {
+            Variable(&'a str),
+            Element(&'a str, Vec<Value>),
+        }
+        let mut plan = Vec::with_capacity(targets.len());
+        for target in &targets {
+            match target {
+                elements::DestructureTarget::Variable(name) => {
+                    plan.push(Planned::Variable(name));
+                }
+                elements::DestructureTarget::Element(name, indices) => {
+                    let mut index_values = Vec::with_capacity(indices.len());
+                    for index in *indices {
+                        index_values.push(self.eval_program_expr(index, scope, ctx)?);
+                    }
+                    plan.push(Planned::Element(name, index_values));
+                }
+            }
+        }
+        for (planned, value) in plan.into_iter().zip(values) {
+            match planned {
+                Planned::Variable(name) => scope.set(name, value),
+                Planned::Element(name, indices) => {
+                    self.store_local_element(name, &indices, value, scope, ctx)?
+                }
+            }
+        }
         Ok(StepFlow::Normal(result))
     }
 
@@ -2930,6 +2980,37 @@ impl Environment {
                 indices,
             } if let Expr::Ident(name) = base.as_ref() => {
                 self.assign_local_element(name, indices, value, scope, ctx)
+            }
+            Expr::Call { name, args }
+                if name == crate::ast::operator_names::MATRIX_COL && args.len() == 2 =>
+            {
+                let Expr::Ident(array_name) = &args[0] else {
+                    return Err(Box::new(ValueError::InvalidArgument(
+                        "local matrix column target must name an array".into(),
+                    )));
+                };
+                let column = self.eval_program_expr(&args[1], scope, ctx)?;
+                let items = match value {
+                    Value::Vector(items) => items,
+                    Value::Matrix(matrix) if matrix.cols == 1 => matrix.data,
+                    other => {
+                        return Err(Box::new(ValueError::TypeMismatch {
+                            expected: "a vector for the column",
+                            found: other.kind(),
+                        }));
+                    }
+                };
+                for (row, item) in items.into_iter().enumerate() {
+                    let row_value = Value::Number(Number::Real(self.origin as f64 + row as f64));
+                    self.store_local_element(
+                        array_name,
+                        &[row_value, column.clone()],
+                        item,
+                        scope,
+                        ctx,
+                    )?;
+                }
+                Ok(())
             }
             _ => Err(Box::new(ValueError::InvalidArgument(
                 "local assignment target must be a variable or indexed variable".into(),
@@ -3525,7 +3606,10 @@ enum IfDecision {
 fn always_yields(step: &ProgramStep) -> bool {
     matches!(
         step,
-        ProgramStep::LocalAssign { .. } | ProgramStep::Expr(_) | ProgramStep::Return(_)
+        ProgramStep::LocalAssign { .. }
+            | ProgramStep::LocalDestructure { .. }
+            | ProgramStep::Expr(_)
+            | ProgramStep::Return(_)
     )
 }
 
@@ -4898,15 +4982,34 @@ fn builtin_sqrt(args: &[Value]) -> Result<Value, ValueError> {
             if q.is_point() {
                 return Err(ValueError::InvalidTemperatureOperation);
             }
-            let mut out = [0i8; 7];
-            for (slot, exponent) in out.iter_mut().zip(q.dim.0) {
-                if exponent % 2 != 0 {
-                    return Err(ValueError::NonScalarExponent);
-                }
-                *slot = exponent / 2;
-            }
+            let dim = q
+                .dim
+                .checked_powf(0.5)
+                .ok_or(ValueError::DimensionOverflow)?;
             let result = q.value.sqrt()?;
-            Value::quantity(result, Dimension(out), None)
+            Value::quantity(result, dim, None)
+        }
+        other => Err(ValueError::TypeMismatch {
+            expected: "a number or quantity",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn builtin_cbrt(args: &[Value]) -> Result<Value, ValueError> {
+    let value = one_arg("cbrt", args)?;
+    match value {
+        Value::Number(number) => number.cbrt().map(Value::Number),
+        Value::Quantity(q) => {
+            if q.is_point() {
+                return Err(ValueError::InvalidTemperatureOperation);
+            }
+            let dim = q
+                .dim
+                .checked_pow_ratio(1, 3)
+                .ok_or(ValueError::DimensionOverflow)?;
+            let result = q.value.cbrt()?;
+            Value::quantity(result, dim, None)
         }
         other => Err(ValueError::TypeMismatch {
             expected: "a number or quantity",

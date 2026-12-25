@@ -13,14 +13,17 @@ const BASE_SYMBOLS: [&str; 7] = ["m", "kg", "s", "A", "K", "mol", "cd"];
 /// Examples: `m`, `m^2`, `m*kg*s^-2`.
 pub fn format_dimension_unit(dimension: Dimension) -> String {
     let mut parts = Vec::new();
-    for (symbol, exponent) in BASE_SYMBOLS.iter().zip(dimension.0) {
-        if exponent == 0 {
+    for (symbol, scaled) in BASE_SYMBOLS.iter().zip(dimension.scaled_exponents()) {
+        if scaled == 0 {
             continue;
         }
-        if exponent == 1 {
+        if scaled == 60_000 {
             parts.push((*symbol).to_string());
+        } else if scaled % 60_000 == 0 {
+            parts.push(format!("{symbol}^{}", scaled / 60_000));
         } else {
-            parts.push(format!("{symbol}^{exponent}"));
+            let value = f64::from(scaled) / 60_000.0;
+            parts.push(format!("{symbol}^{value}"));
         }
     }
     if parts.is_empty() {

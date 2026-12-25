@@ -251,7 +251,11 @@ impl HeaderFooterItemEditor {
                     let id = index as u64;
                     math_styles.insert(id, (statement.clone(), run.style));
                     if let Some(inlines) = paragraphs.last_mut() {
-                        inlines.push(InlineNode::EmbeddedMath { id, statement });
+                        inlines.push(InlineNode::EmbeddedMath {
+                            id,
+                            statement,
+                            display_only: false,
+                        });
                     }
                     continue;
                 }
@@ -509,7 +513,7 @@ impl HeaderFooterItemEditor {
                         }
                         push_text(&mut runs, rest, style);
                     }
-                    InlineNode::EmbeddedMath { id, statement } => {
+                    InlineNode::EmbeddedMath { id, statement, .. } => {
                         if self.unfilled != Some(*id) {
                             runs.push(HeaderFooterRun {
                                 content: HeaderFooterRunContent::Math(statement.clone()),

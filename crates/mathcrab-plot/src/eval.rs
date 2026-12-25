@@ -188,6 +188,8 @@ pub fn parse_expression(source: &str) -> Result<Expr, PlotError> {
         Statement::Define { .. }
         | Statement::GlobalDefine { .. }
         | Statement::DefineElements { .. }
+        | Statement::DefineDestructure { .. }
+        | Statement::GlobalDefineDestructure { .. }
         | Statement::DefineFunction { .. }
         | Statement::SymbolicEval { .. }
         | Statement::SymbolicChain { .. }

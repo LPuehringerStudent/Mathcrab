@@ -363,13 +363,16 @@ core arithmetic.
     `display` is `None` unless one side is a real dimensionless scalar and the
     other is a quantity, in which case the quantity's display is preserved.
   - `^`: dimensionless base accepts real/complex exponent with complex power
-    rules. Dimensioned base requires a real dimensionless integer exponent within
-    `i8` (same `NonScalarExponent` error otherwise); dimension exponents are
-    multiplied with overflow checked (`DimensionOverflow`).
+    rules. Dimensioned base accepts a real dimensionless exponent: whole
+    powers fit in `i8` (`NonScalarExponent` otherwise), and rational/fractional
+    powers multiply exponents on Mathcad's rational `1/60000` dimension grid
+    (for example `(m^2)^0.5 = m` and `(Pa·m^2)^0.5 = m^0.5·kg^0.5·s^-1`);
+    dimension exponents are multiplied with overflow checked
+    (`DimensionOverflow`). Complex exponents stay `NonScalarExponent`.
   - Unary minus preserves dimension/display; `abs` preserves real dimension,
     removes complex imaginary part, preserves display for real values.
-  - `sqrt` on dimensioned values halves all dimension exponents; odd exponents
-    return `NonScalarExponent`. `sqrt(-1 m^2)` yields `i m` (dimension length,
+  - `sqrt` and `cbrt` on dimensioned values use the same rational dimension
+    rule (`sqrt(1 m) = m^0.5`). `sqrt(-1 m^2)` yields `i m` (dimension length,
     complex magnitude) by complex promotion; real `sqrt(9 m^2)` -> `3 m`.
   - Trig/log functions require dimensionless arguments; `sin(90 deg) = 1` since
     `deg` is a dimensionless scale factor `π/180`.

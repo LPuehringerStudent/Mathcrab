@@ -257,7 +257,7 @@ pub fn control_definition(control: &ControlRegion) -> Result<(String, Statement)
 /// tables, controls, and included/embedded statements.
 pub fn worksheet_defined_names(worksheet: &Worksheet) -> BTreeSet<String> {
     fn collect_statement(stmt: &Statement, names: &mut BTreeSet<String>) {
-        names.extend(stmt.defined_name().map(str::to_string));
+        names.extend(stmt.defined_names().into_iter().map(str::to_string));
     }
     let mut names = BTreeSet::new();
     for region in worksheet.evaluation_order() {
@@ -275,7 +275,9 @@ pub fn worksheet_defined_names(worksheet: &Worksheet) -> BTreeSet<String> {
             }
             RegionKind::RichText(document) => {
                 for embedded in document.embedded_math() {
-                    if crate::struct_editor::statement_has_placeholders(embedded.statement) {
+                    if embedded.display_only
+                        || crate::struct_editor::statement_has_placeholders(embedded.statement)
+                    {
                         continue;
                     }
                     collect_statement(embedded.statement, &mut names);

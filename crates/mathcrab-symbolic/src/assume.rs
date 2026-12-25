@@ -986,23 +986,9 @@ impl AssumptionSet {
                         .checked_powi(exponent_i8)
                         .ok_or(SymbolicError::Domain(DomainError::DimensionOverflow))
                 } else {
-                    let num = value.numerator_i128();
-                    let den = value.denominator_i128();
-                    let den_i8 = i8::try_from(den)
-                        .map_err(|_| SymbolicError::Domain(DomainError::DimensionOverflow))?;
-                    let num_i8 = i8::try_from(num)
-                        .map_err(|_| SymbolicError::Domain(DomainError::DimensionOverflow))?;
-                    let mut out = [0i8; 7];
-                    for (slot, exponent_value) in out.iter_mut().zip(base_dim.0) {
-                        let scaled = i32::from(exponent_value) * i32::from(num_i8);
-                        if scaled % i32::from(den_i8) != 0 {
-                            return Err(SymbolicError::Domain(DomainError::NonScalarExponent));
-                        }
-                        let divided = scaled / i32::from(den_i8);
-                        *slot = i8::try_from(divided)
-                            .map_err(|_| SymbolicError::Domain(DomainError::DimensionOverflow))?;
-                    }
-                    Ok(Dimension(out))
+                    base_dim
+                        .checked_pow_ratio(value.numerator_i128(), value.denominator_i128())
+                        .ok_or(SymbolicError::Domain(DomainError::DimensionOverflow))
                 }
             }
             SymbolicExpr::Call { function, args } => {
@@ -1028,14 +1014,8 @@ impl AssumptionSet {
                         } else {
                             3
                         };
-                        let mut out = [0i8; 7];
-                        for (slot, exponent_value) in out.iter_mut().zip(dim.0) {
-                            if i32::from(exponent_value) % root != 0 {
-                                return Err(SymbolicError::Domain(DomainError::NonScalarExponent));
-                            }
-                            *slot = (i32::from(exponent_value) / root) as i8;
-                        }
-                        Ok(Dimension(out))
+                        dim.checked_pow_ratio(1, root)
+                            .ok_or(SymbolicError::Domain(DomainError::DimensionOverflow))
                     }
                     _ => {
                         for arg in args {

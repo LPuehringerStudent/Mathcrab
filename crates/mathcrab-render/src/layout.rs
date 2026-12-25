@@ -345,10 +345,17 @@ pub fn layout_statement_with_options(
             let rhs = layout_expr(expr, &style, shaper, &options, 0);
             row_box(vec![lhs, assign, rhs], op_gap)
         }
-        Statement::DefineElements { target, expr } => {
+        Statement::DefineElements { target, expr }
+        | Statement::DefineDestructure { target, expr }
+        | Statement::GlobalDefineDestructure { target, expr } => {
             let lhs = layout_expr(target, &style, shaper, &options, 0);
+            let assign_glyph = if matches!(stmt, Statement::GlobalDefineDestructure { .. }) {
+                "≡"
+            } else {
+                ":="
+            };
             let assign = text_box(
-                ":=",
+                assign_glyph,
                 style.font_size,
                 TextStyle::for_role(TextRole::Operator, style.italic_identifiers),
                 shaper,
@@ -438,7 +445,7 @@ pub fn layout_statement_with_options(
             // The arrow and its expression take the place of the plain
             // expression at the end of the definition.
             let mut items = match layout_statement_with_options(base, &style, shaper, options) {
-                LayoutBox::Row(row) if base.defined_name().is_some() => row.children,
+                LayoutBox::Row(row) if !base.defined_names().is_empty() => row.children,
                 _ => vec![arrow.clone()],
             };
             if let Some(last) = items.last_mut() {
@@ -2037,7 +2044,8 @@ fn layout_program_steps(
     }
     for step in steps {
         match step {
-            ProgramStep::LocalAssign { target, expr } => layout_program_local_assign(
+            ProgramStep::LocalAssign { target, expr }
+            | ProgramStep::LocalDestructure { target, expr } => layout_program_local_assign(
                 target, expr, indent, lines, style, shaper, options, depth,
             ),
             ProgramStep::If {

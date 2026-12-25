@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Destructuring vector and matrix definitions: `[a; b] := [1; 2]` and
+  `[a, b] := [1, 2]` define all targets at once, and `[x[i+1]; y[i+1]] := ...`
+  repeats over range variables. Indexed targets can update existing arrays.
+  Global definitions (`≡`) and program local assignments (`[a; b] ← [1; 2]`)
+  work the same way. `.mcdx` files with matrix definition targets import, and
+  `.mcrab`, HTML and RTF keep them.
 - 3D and contour plots over range variables: with `u := 0, 0.1..6` and
   `v := -3..3`, a surface `f(u, v)` has a node for each pair, and a vector of
   three elements over one range is a curve.
@@ -370,6 +376,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   currency and has no dimension (#212).
 - Physical constants `c`, `ℏ`, `e_c`, `μ_0`, `ε_0`, `m_u`, `N_A`, `σ`, `R_∞` and
   `Φ_0`, also in Mathcad's dotted spelling (`N.A`, `μ.0`, `R.∞`) (#212).
+- Equation editor keyboard parity with Mathcad Prime 12: `Shift+Enter` adds a
+  symbolic keyword row below the current one in `→` evaluations (`Up`/`Down`
+  move between stacked rows and Backspace/Delete removes an empty row),
+  `Shift+Backspace` deletes the current matrix column, and `Ctrl+J` converts
+  typed program keywords (`if`, `for`, `while`, `return`, `else`, …) into
+  program operators (#274).
 - Every unit and constant name of Mathcad Prime, also written out (`watt`, `mole`,
   `liter`, `sec`), and the constants `h`, `k`, `R_gas` and `α`. The Units menu has
   more everyday units: `L`, `gal`, `acre`, `mph`, `rpm`, `atm`, `mol` and others
@@ -475,6 +487,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Mathcad `.mcdx` worksheets with empty `<placeholder/>` slots, stacked or
+  multi-argument symbolic keywords (`<sequence>`), and bare display formulas
+  now import cleanly. Bare and disabled math regions, including inline display
+  math in text, are drawn without being calculated and no longer report
+  undefined-variable errors (#271).
+- Fractional and rational powers on physical quantities work like Mathcad,
+  including rational dimension exponents such as `(m^2)^0.5` or
+  `(Pa·m^2)^0.5`, and `sqrt`/`cbrt` keep fractional units (#273).
+- `.mcdx` temperature literals written with the `scale` or `mult` operator
+  (`25 °C`, `60 °F`) keep their affine conversion to Kelvin and display in
+  Celsius or Fahrenheit (#273).
+- Stepped ranges with units and contextual unit labels evaluate without
+  creating runaway nested arrays; Mathcad's Ohm's Law worksheet finishes
+  immediately, and range-indexed definitions can replace an earlier scalar
+  definition (#273).
 - Areas from Mathcad worksheets: their content starts below the title bar, and
   blocks below an open or closed area no longer overlap it.
 - Messages about files say what is wrong in plain words, without system error

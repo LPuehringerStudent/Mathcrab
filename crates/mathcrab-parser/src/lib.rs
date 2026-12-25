@@ -5,8 +5,11 @@
 //! statement  := ident ":=" expr
 //!             | ident "≡" expr
 //!             | ident "(" [param ("," param)*] ")" ":=" expr
+//!             | "[" target-list "]" (":=" | "≡") expr
 //!             | expr ["="]
 //!             | statement ("->" | "→") [keyword_stack] ["=" [unit-expr]]
+//! target-list := target ("," target)* (";" target ("," target)*)*
+//! target     := ident | ident "[" expr ("," expr)* "]"
 //! expr       := logical_or
 //! logical_or := logical_xor ("||" logical_xor)*
 //! logical_xor := logical_and (("⊕" | "xor") logical_and)*
@@ -1052,11 +1055,19 @@ impl<'a> Parser<'a> {
         if self.step_may_assign() {
             let save = self.i;
             if let Ok(target) = self.postfix()
-                && matches!(target, Expr::Ident(_) | Expr::Index { .. })
+                && (matches!(
+                    target,
+                    Expr::Ident(_) | Expr::Index { .. } | Expr::Matrix { .. } | Expr::Vector(_)
+                ) || target.element_target().is_some())
                 && self.eat_tok(&Tok::LocalAssign)
             {
                 let expr = self.expr()?;
-                return Ok(ProgramStep::LocalAssign { target, expr });
+                let step = if valid_destructure_target(&target) {
+                    ProgramStep::LocalDestructure { target, expr }
+                } else {
+                    ProgramStep::LocalAssign { target, expr }
+                };
+                return Ok(step);
             }
             self.i = save;
         }
@@ -1660,6 +1671,19 @@ fn parse_tokens(src: &str) -> Result<Statement, ParseError> {
     }
 
     let expr = p.expr()?;
+    if valid_destructure_target(&expr)
+        && let Some(define @ (Tok::Define | Tok::GlobalDefine)) = p.peek().copied()
+    {
+        p.i += 1;
+        let target = expr;
+        let expr = p.expr()?;
+        let statement = if define == Tok::GlobalDefine {
+            Statement::GlobalDefineDestructure { target, expr }
+        } else {
+            Statement::DefineDestructure { target, expr }
+        };
+        return p.finish_statement(statement);
+    }
     if expr.element_target().is_some() && p.eat_tok(&Tok::Define) {
         let (target, expr) = (expr, p.expr()?);
         return p.finish_statement(Statement::DefineElements { target, expr });
@@ -1668,6 +1692,21 @@ fn parse_tokens(src: &str) -> Result<Statement, ParseError> {
         p.eat_op('=');
     }
     p.finish_statement(Statement::Evaluate(expr))
+}
+
+/// Whether `expr` is a matrix or vector of valid destructuring targets.
+fn valid_destructure_target(expr: &Expr) -> bool {
+    expr.destructure_entries().is_some_and(|entries| {
+        entries.iter().all(|entry| match entry {
+            Expr::Ident(name) => is_valid_identifier(name) && !is_reserved_name(name),
+            Expr::Index { target, indices } => {
+                matches!(target.as_ref(), Expr::Ident(name)
+                    if is_valid_identifier(name) && !is_reserved_name(name))
+                    && matches!(indices.len(), 1 | 2)
+            }
+            _ => false,
+        })
+    })
 }
 
 impl Parser<'_> {
@@ -1709,6 +1748,8 @@ impl Parser<'_> {
                 Statement::Define { .. }
                     | Statement::GlobalDefine { .. }
                     | Statement::DefineElements { .. }
+                    | Statement::DefineDestructure { .. }
+                    | Statement::GlobalDefineDestructure { .. }
             )
             && self.eat_op('=');
         if shows_value {
@@ -1804,7 +1845,16 @@ mod tests {
             .unwrap();
         assert_eq!(len.value, 3.0);
         assert_eq!(len.dim.to_string(), "m");
-        assert!(env.exec(&parse_statement("sqrt(1 m) =").unwrap()).is_err());
+        let fractional = env
+            .eval(&match parse_statement("sqrt(1 m)").unwrap() {
+                Statement::Evaluate(expr) => expr,
+                _ => panic!("expected evaluation"),
+            })
+            .unwrap();
+        let Value::Quantity(fractional) = fractional else {
+            panic!("expected fractional quantity");
+        };
+        assert_eq!(fractional.dim.to_string(), "m^0.5");
     }
 
     #[test]

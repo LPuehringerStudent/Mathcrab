@@ -8,20 +8,26 @@
 
 ## Public API contract
 
-- `Dimension(pub [i8; 7])` stores exponents in base order:
+- `Dimension` stores exponents in base order:
   **length, mass, time, electric current, thermodynamic temperature, amount of
-  substance, luminous intensity** (`m, kg, s, A, K, mol, cd`).
+  substance, luminous intensity** (`m, kg, s, A, K, mol, cd`). Exponents are
+  kept on Mathcad's rational `1/60000` grid; `Dimension([i8; 7])` constructs
+  integer exponents and `checked_powf` / `checked_pow_ratio` produce rational
+  ones such as `m^0.5`.
   - Constants: `DIMENSIONLESS`, `LENGTH`, `MASS`, `TIME`, `CURRENT`,
     `TEMPERATURE`, `AMOUNT`, `LUMINOSITY`.
-  - `is_dimensionless()` is true exactly for all-zero exponents.
+  - `is_dimensionless()` is true exactly for all-zero exponents;
+    `integral_exponents()` and `is_integral()` report whole-number exponents.
   - `checked_mul`, `checked_div`, `checked_powi` return `None` when any
     component would overflow `i8`; they must not wrap or panic.
+    `checked_powf` and `checked_pow_ratio` round each scaled exponent to the
+    nearest `1/60000` step and return `None` on overflow or non-finite powers.
   - `powi` multiplies every exponent by `n`, saturating at `i8` bounds; the
     infallible `Mul`/`Div` operators also saturate to avoid panics/wraps.
     Fallible evaluation paths use `checked_*` and surface `DimensionOverflow`.
   - `Display` joins non-zero components in base order with `·`, omits `^1`,
-    uses `^n` otherwise, and returns `""` for dimensionless.
-    Example: `m·kg·s^-2`.
+    uses integer or decimal exponents otherwise, and returns `""` for
+    dimensionless. Example: `m·kg·s^-2`.
 - `Quantity { value: f64, dim: Dimension }` stores a coherent SI base value.
   - `Quantity::new`, `Quantity::scalar`.
   - `Quantity::from_unit(value, symbol)` multiplies by the resolved linear

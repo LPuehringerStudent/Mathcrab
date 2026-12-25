@@ -331,6 +331,40 @@ impl Expr {
         }
     }
 
+    /// Entries of a destructuring definition target `[a; b]` or `[a, b]`.
+    ///
+    /// The entries are returned in row-major order. A bracketed comma list is
+    /// represented as [`Expr::Vector`] and is treated as a single-column
+    /// target of the same length, matching how the evaluator treats vectors
+    /// as one-column arrays. Returns `None` for any other expression or for a
+    /// matrix whose dimensions do not match its data.
+    pub fn destructure_entries(&self) -> Option<&[Expr]> {
+        match self {
+            Expr::Matrix { rows, cols, data }
+                if *rows > 0 && *cols > 0 && rows.checked_mul(*cols) == Some(data.len()) =>
+            {
+                Some(data)
+            }
+            Expr::Vector(items) if !items.is_empty() => Some(items),
+            _ => None,
+        }
+    }
+
+    /// Shape `(rows, cols)` of a destructuring definition target.
+    ///
+    /// A bracketed comma list is treated as a single-column vector target.
+    pub fn destructure_shape(&self) -> Option<(usize, usize)> {
+        match self {
+            Expr::Matrix { rows, cols, data }
+                if *rows > 0 && *cols > 0 && rows.checked_mul(*cols) == Some(data.len()) =>
+            {
+                Some((*rows, *cols))
+            }
+            Expr::Vector(items) if !items.is_empty() => Some((items.len(), 1)),
+            _ => None,
+        }
+    }
+
     /// Build a logical xor expression `lhs ⊕ rhs`.
     pub fn xor(lhs: Expr, rhs: Expr) -> Expr {
         Self::operator_call(operator_names::XOR, vec![lhs, rhs])
@@ -513,6 +547,27 @@ pub enum Statement {
         /// Expression evaluated once for each element.
         expr: Expr,
     },
+    /// Define several variables or array elements from one vector or matrix:
+    /// `[a; b] := [1; 2]`, `[a, b] := [1, 2]`, `[x[i]; y[i]] := expr`.
+    ///
+    /// The right-hand side is evaluated completely before any target is
+    /// written, so `[a; b] := [b; a]` swaps the values. When target indices
+    /// mention range variables, the definition runs once for each combination
+    /// of their values, like [`Statement::DefineElements`].
+    DefineDestructure {
+        /// Matrix or vector of target variables and indexed elements.
+        target: Expr,
+        /// Expression evaluated once before each target assignment.
+        expr: Expr,
+    },
+    /// Define several variables or array elements globally with `≡`:
+    /// `[a; b] ≡ [1; 2]`.
+    GlobalDefineDestructure {
+        /// Matrix or vector of target variables and indexed elements.
+        target: Expr,
+        /// Expression evaluated once before each target assignment.
+        expr: Expr,
+    },
     /// Define a user function with lexical capture at this worksheet point.
     DefineFunction {
         /// Function name bound in the environment.
@@ -659,6 +714,18 @@ pub struct SymbolicParts<'a> {
     pub hide_keywords: bool,
 }
 
+/// Variable or array base name named by one entry of a destructuring target.
+fn destructure_entry_name(entry: &Expr) -> Option<&str> {
+    match entry {
+        Expr::Ident(name) => Some(name),
+        Expr::Index { target, .. } => match target.as_ref() {
+            Expr::Ident(name) => Some(name),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl Statement {
     /// Append a symbolic evaluation, and optionally a numeric one, to a
     /// definition or evaluation. An arrow already present is replaced.
@@ -701,7 +768,9 @@ impl Statement {
         match self {
             Statement::Define { .. }
             | Statement::GlobalDefine { .. }
-            | Statement::DefineElements { .. } => Statement::ShownDefinition {
+            | Statement::DefineElements { .. }
+            | Statement::DefineDestructure { .. }
+            | Statement::GlobalDefineDestructure { .. } => Statement::ShownDefinition {
                 base: Box::new(self),
                 numeric,
             },
@@ -725,6 +794,8 @@ impl Statement {
             Statement::Define { expr, .. }
             | Statement::GlobalDefine { expr, .. }
             | Statement::DefineElements { expr, .. }
+            | Statement::DefineDestructure { expr, .. }
+            | Statement::GlobalDefineDestructure { expr, .. }
             | Statement::DefineFunction { body: expr, .. }
             | Statement::SymbolicEval { expr, .. }
             | Statement::Evaluate(expr) => expr,
@@ -749,6 +820,16 @@ impl Statement {
                 target: target.clone(),
                 expr,
             },
+            Statement::DefineDestructure { target, .. } => Statement::DefineDestructure {
+                target: target.clone(),
+                expr,
+            },
+            Statement::GlobalDefineDestructure { target, .. } => {
+                Statement::GlobalDefineDestructure {
+                    target: target.clone(),
+                    expr,
+                }
+            }
             Statement::DefineFunction { name, params, .. } => Statement::DefineFunction {
                 name: name.clone(),
                 params: params.clone(),
@@ -759,13 +840,43 @@ impl Statement {
     }
 
     /// Name bound by a definition.
+    ///
+    /// A destructuring definition binds several names; this returns the first
+    /// one. Use [`defined_names`](Self::defined_names) to get all of them.
     pub fn defined_name(&self) -> Option<&str> {
         match self.base() {
             Statement::Define { name, .. }
             | Statement::GlobalDefine { name, .. }
             | Statement::DefineFunction { name, .. } => Some(name),
             Statement::DefineElements { target, .. } => Some(target.element_target()?.0),
+            Statement::DefineDestructure { target, .. }
+            | Statement::GlobalDefineDestructure { target, .. } => target
+                .destructure_entries()?
+                .iter()
+                .find_map(destructure_entry_name),
             _ => None,
+        }
+    }
+
+    /// Every name bound by a definition, in source order.
+    ///
+    /// Single-name definitions return one name. A destructuring definition
+    /// returns each variable or indexed array base named in its target matrix.
+    pub fn defined_names(&self) -> Vec<&str> {
+        match self.base() {
+            Statement::Define { name, .. }
+            | Statement::GlobalDefine { name, .. }
+            | Statement::DefineFunction { name, .. } => vec![name],
+            Statement::DefineElements { target, .. } => target
+                .element_target()
+                .map(|(name, _)| vec![name])
+                .unwrap_or_default(),
+            Statement::DefineDestructure { target, .. }
+            | Statement::GlobalDefineDestructure { target, .. } => target
+                .destructure_entries()
+                .map(|entries| entries.iter().filter_map(destructure_entry_name).collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
         }
     }
 

@@ -677,7 +677,7 @@ impl Ord for SymbolicExpr {
                     magnitude: m2,
                     dimension: d2,
                 },
-            ) => d1.0.cmp(&d2.0).then_with(|| m1.cmp(m2)),
+            ) => d1.cmp(d2).then_with(|| m1.cmp(m2)),
             _ => Ordering::Equal,
         }
     }

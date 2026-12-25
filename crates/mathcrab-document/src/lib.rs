@@ -6,7 +6,7 @@
 //! Native `.mcrab` save/load is provided by [`mcrab`]; read-only `.mcdx`
 //! import is provided by [`mcdx`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mathcrab_core::{BinOp, Expr, Statement, lookup_unit_info};
 use mathcrab_plot::{AxisSpec, AxisStyle, Plot, PlotKind};
@@ -1620,6 +1620,9 @@ fn collect_reading_order_math<'a>(region: &'a Region, out: &mut Vec<ReadingOrder
         RegionKind::Math(statement) => out.push(ReadingOrderItem::MathRegion { region, statement }),
         RegionKind::RichText(document) => {
             for embedded in document.embedded_math() {
+                if embedded.display_only {
+                    continue;
+                }
                 out.push(ReadingOrderItem::EmbeddedMath {
                     region,
                     paragraph: embedded.paragraph,
@@ -2066,6 +2069,31 @@ impl Worksheet {
         for region in self.evaluation_order() {
             collect_reading_order_math(region, &mut out);
         }
+        out
+    }
+
+    /// Region ids disabled from calculation, including descendants of disabled
+    /// [`RegionKind::Area`] and [`RegionKind::SolveBlock`] containers.
+    pub fn disabled_region_ids(&self) -> BTreeSet<u64> {
+        fn collect(regions: &[Region], parent_disabled: bool, out: &mut BTreeSet<u64>) {
+            for region in regions {
+                let disabled = parent_disabled || region.disable_calc;
+                if disabled {
+                    out.insert(region.id);
+                }
+                match &region.kind {
+                    RegionKind::Area(area) => collect(&area.children, disabled, out),
+                    RegionKind::SolveBlock(block) => {
+                        for child in &block.children {
+                            collect(std::slice::from_ref(&child.region), disabled, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        collect(&self.regions, false, &mut out);
         out
     }
 
