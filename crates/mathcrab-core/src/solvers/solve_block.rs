@@ -19,6 +19,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::error::ValueError;
+use crate::numeric::Number;
 use crate::value::Value;
 
 use super::{MAX_SOLVER_ITERATIONS, ScalarMeta, real_si};
@@ -296,10 +297,158 @@ impl SolveResult {
     }
 }
 
+/// Convert a scalar value into SI real and imaginary parts, preserving units.
+fn complex_si(value: &Value, expected: &'static str) -> Result<(f64, f64), ValueError> {
+    match value {
+        Value::Number(number) => Ok((number.re(), number.im())),
+        Value::Quantity(quantity) => {
+            if quantity.is_point() {
+                return Err(ValueError::InvalidTemperatureOperation);
+            }
+            Ok((quantity.value.re(), quantity.value.im()))
+        }
+        other => Err(ValueError::TypeMismatch {
+            expected,
+            found: other.kind(),
+        }),
+    }
+}
+
+/// Unit-preserving complex/real solve-block state for `Find` and `Minerr`.
+struct ComplexProblem<'a> {
+    metas: Vec<ScalarMeta>,
+    initial: Vec<Number>,
+    constraints: &'a [SolveConstraint],
+    scales: Vec<f64>,
+    needs_complex: bool,
+}
+
+impl<'a> ComplexProblem<'a> {
+    fn new(spec: &'a SolveBlockSpec) -> Result<Self, ValueError> {
+        if spec.guesses.is_empty() {
+            return Err(invalid_argument(
+                "solve block requires at least one guess value",
+            ));
+        }
+        let mut metas = Vec::with_capacity(spec.guesses.len());
+        let mut initial = Vec::with_capacity(spec.guesses.len());
+        for guess in &spec.guesses {
+            let (number, meta) = ScalarMeta::from_any(&guess.value, "a numeric scalar guess")?;
+            metas.push(meta);
+            initial.push(number);
+        }
+        let mut problem = Self {
+            metas,
+            initial,
+            constraints: &spec.constraints,
+            scales: vec![1.0; spec.constraints.len()],
+            needs_complex: false,
+        };
+        let x0 = problem.flat_initial();
+        let raw = problem.eval_constraints(&x0)?;
+        problem.needs_complex = problem.initial.iter().any(|number| number.im() != 0.0)
+            || raw.iter().any(|(_, im)| *im != 0.0);
+        for (index, (re, im)) in raw.iter().enumerate() {
+            let magnitude = re.hypot(*im);
+            problem.scales[index] = if magnitude > 1e-9 { magnitude } else { 1.0 };
+        }
+        Ok(problem)
+    }
+
+    fn values(&self, x: &[f64]) -> Result<Vec<Value>, ValueError> {
+        self.metas
+            .iter()
+            .enumerate()
+            .map(|(index, meta)| {
+                let number = Number::complex(x[2 * index], x[2 * index + 1])?;
+                meta.to_value_number(number)
+            })
+            .collect()
+    }
+
+    fn flat_initial(&self) -> Vec<f64> {
+        let mut x = Vec::with_capacity(self.initial.len() * 2);
+        for number in &self.initial {
+            x.push(number.re());
+            x.push(number.im());
+        }
+        x
+    }
+
+    fn eval_constraints(&self, x: &[f64]) -> Result<Vec<(f64, f64)>, ValueError> {
+        let values = self.values(x)?;
+        self.constraints
+            .iter()
+            .map(|constraint| {
+                let result = (constraint.residual)(&values)?;
+                complex_si(&result, "a real or complex constraint residual")
+            })
+            .collect()
+    }
+
+    fn lm_residuals(&self, x: &[f64]) -> Result<Vec<f64>, ValueError> {
+        let raw = self.eval_constraints(x)?;
+        let mut out = Vec::with_capacity(raw.len() * 2);
+        for (index, (constraint, (re, im))) in self.constraints.iter().zip(raw).enumerate() {
+            let scale = self.scales.get(index).copied().unwrap_or(1.0);
+            match constraint.kind {
+                SolveConstraintKind::Equal => {
+                    out.push(re / scale);
+                    out.push(im / scale);
+                }
+                SolveConstraintKind::LessOrEqual => {
+                    if im != 0.0 {
+                        return Err(invalid_argument("an inequality constraint must be real"));
+                    }
+                    out.push(re.max(0.0) / scale);
+                    out.push(0.0);
+                }
+                SolveConstraintKind::GreaterOrEqual => {
+                    if im != 0.0 {
+                        return Err(invalid_argument("an inequality constraint must be real"));
+                    }
+                    out.push((-re).max(0.0) / scale);
+                    out.push(0.0);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn violation(&self, raw: &[(f64, f64)]) -> f64 {
+        let mut max_violation = 0.0_f64;
+        for (constraint, (re, im)) in self.constraints.iter().zip(raw) {
+            let violation = match constraint.kind {
+                SolveConstraintKind::Equal => re.hypot(*im),
+                SolveConstraintKind::LessOrEqual => re.max(0.0),
+                SolveConstraintKind::GreaterOrEqual => (-re).max(0.0),
+            };
+            if violation > max_violation {
+                max_violation = violation;
+            }
+        }
+        max_violation
+    }
+
+    fn residual_norm(&self, raw: &[(f64, f64)]) -> f64 {
+        let mut sum = 0.0_f64;
+        for (constraint, (re, im)) in self.constraints.iter().zip(raw) {
+            let value = match constraint.kind {
+                SolveConstraintKind::Equal => re * re + im * im,
+                SolveConstraintKind::LessOrEqual => re.max(0.0).powi(2),
+                SolveConstraintKind::GreaterOrEqual => (-re).max(0.0).powi(2),
+            };
+            sum += value;
+        }
+        sum.sqrt()
+    }
+}
+
 struct Problem<'a> {
     metas: Vec<ScalarMeta>,
     x: Vec<f64>,
     constraints: &'a [SolveConstraint],
+    scales: Vec<f64>,
 }
 
 impl<'a> Problem<'a> {
@@ -316,11 +465,18 @@ impl<'a> Problem<'a> {
             metas.push(meta);
             x.push(value);
         }
-        Ok(Self {
+        let mut problem = Self {
             metas,
             x,
             constraints: &spec.constraints,
-        })
+            scales: vec![1.0; spec.constraints.len()],
+        };
+        let raw = problem.eval_constraints(&problem.x)?;
+        for (index, residual) in raw.iter().enumerate() {
+            let magnitude = residual.abs();
+            problem.scales[index] = if magnitude > 1e-9 { magnitude } else { 1.0 };
+        }
+        Ok(problem)
     }
 
     fn values(&self, x: &[f64]) -> Result<Vec<Value>, ValueError> {
@@ -359,15 +515,29 @@ impl<'a> Problem<'a> {
     fn lm_residuals(&self, x: &[f64]) -> Result<Vec<f64>, ValueError> {
         let raw = self.eval_constraints(x)?;
         let mut out = Vec::with_capacity(raw.len());
-        for (constraint, residual) in self.constraints.iter().zip(raw) {
+        for (index, (constraint, residual)) in self.constraints.iter().zip(raw).enumerate() {
             let transformed = match constraint.kind {
                 SolveConstraintKind::Equal => residual,
                 SolveConstraintKind::LessOrEqual => residual.max(0.0),
                 SolveConstraintKind::GreaterOrEqual => (-residual).max(0.0),
             };
-            out.push(transformed);
+            let scale = self.scales.get(index).copied().unwrap_or(1.0);
+            out.push(transformed / scale);
         }
         Ok(out)
+    }
+
+    fn residual_norm(&self, raw: &[f64]) -> f64 {
+        let mut sum = 0.0_f64;
+        for (constraint, &residual) in self.constraints.iter().zip(raw) {
+            let value = match constraint.kind {
+                SolveConstraintKind::Equal => residual,
+                SolveConstraintKind::LessOrEqual => residual.max(0.0),
+                SolveConstraintKind::GreaterOrEqual => (-residual).max(0.0),
+            };
+            sum += value * value;
+        }
+        sum.sqrt()
     }
 
     fn eval_objective(
@@ -495,7 +665,6 @@ where
 
 struct LmOutcome {
     x: Vec<f64>,
-    cost: f64,
     converged: bool,
     iterations: usize,
 }
@@ -525,7 +694,6 @@ where
     if max_residual <= strict_tol {
         return Ok(LmOutcome {
             x,
-            cost,
             converged: true,
             iterations: 0,
         });
@@ -640,7 +808,6 @@ where
     }
     Ok(LmOutcome {
         x,
-        cost,
         converged,
         iterations,
     })
@@ -867,6 +1034,162 @@ fn evaluate_penalized(
     }
 }
 
+fn complex_attempt(
+    complex: &ComplexProblem<'_>,
+    x0: &[f64],
+    is_minerr: bool,
+    tol: f64,
+    ctol: f64,
+) -> Result<SolveResult, ValueError> {
+    let outcome = levenberg_marquardt(
+        x0,
+        |x: &[f64]| complex.lm_residuals(x),
+        tol,
+        ctol,
+        !is_minerr,
+    )?;
+    let raw = complex.eval_constraints(&outcome.x)?;
+    let violation = complex.violation(&raw);
+    let residual_norm = complex.residual_norm(&raw);
+    let converged = if is_minerr {
+        outcome.converged || violation <= ctol.max(1e-12)
+    } else {
+        violation <= ctol.max(1e-12)
+    };
+    if !converged {
+        return Err(invalid_argument(format!(
+            "solve block did not converge: constraint violation {violation:.3e} \
+             (iterations {})",
+            outcome.iterations
+        )));
+    }
+    let solution = complex.values(&outcome.x)?;
+    Ok(SolveResult {
+        solution,
+        objective: None,
+        residual_norm,
+        constraint_violation: violation,
+        converged: true,
+        iterations: outcome.iterations,
+    })
+}
+
+fn solve_complex_find(
+    complex: &ComplexProblem<'_>,
+    is_minerr: bool,
+    tol: f64,
+    ctol: f64,
+) -> Result<SolveResult, ValueError> {
+    let base = complex.flat_initial();
+    let mut seeds = vec![base.clone()];
+    // A real stationary point can have a zero complex derivative (for
+    // example sin(z) = z^2 + 1 at its real extremum). Perturbing the
+    // imaginary direction leaves that saddle and reaches complex roots.
+    let shift: Vec<f64> = base
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            if index % 2 == 0 {
+                0.1 * (1.0 + value.abs())
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let mut plus = base.clone();
+    for index in (1..plus.len()).step_by(2) {
+        plus[index] += shift[index - 1];
+    }
+    seeds.push(plus);
+    let mut minus = base.clone();
+    for index in (1..minus.len()).step_by(2) {
+        minus[index] -= shift[index - 1];
+    }
+    seeds.push(minus);
+    let mut alternating = base;
+    let mut sign = 1.0;
+    for index in (1..alternating.len()).step_by(2) {
+        alternating[index] += sign * shift[index - 1];
+        sign = -sign;
+    }
+    seeds.push(alternating);
+
+    let mut first_error = None;
+    for seed in seeds {
+        match complex_attempt(complex, &seed, is_minerr, tol, ctol) {
+            Ok(result) => return Ok(result),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    Err(first_error.unwrap_or_else(|| invalid_argument("solve block did not converge")))
+}
+
+fn solve_real_find(
+    spec: &SolveBlockSpec,
+    is_minerr: bool,
+    tol: f64,
+    ctol: f64,
+) -> Result<SolveResult, ValueError> {
+    let problem = Problem::new(spec)?;
+    let (x, iterations) = if is_minerr {
+        let mut cost = |trial: &[f64]| -> Result<f64, ValueError> {
+            let residuals = problem.eval_constraints(trial)?;
+            let mut sum = 0.0;
+            for (constraint, residual) in problem.constraints.iter().zip(residuals) {
+                let value = match constraint.kind {
+                    SolveConstraintKind::Equal => residual,
+                    SolveConstraintKind::LessOrEqual => residual.max(0.0),
+                    SolveConstraintKind::GreaterOrEqual => (-residual).max(0.0),
+                };
+                sum += value * value;
+            }
+            Ok(sum)
+        };
+        let outcome = bfgs_minimize(&problem.x, &mut cost, 1e-9, MAX_SOLVER_ITERATIONS)?;
+        (outcome.x, outcome.iterations)
+    } else {
+        let outcome = levenberg_marquardt(
+            &problem.x,
+            |x: &[f64]| problem.lm_residuals(x),
+            tol,
+            ctol,
+            true,
+        )?;
+        (outcome.x, outcome.iterations)
+    };
+    let raw = problem.eval_constraints(&x)?;
+    let violation = problem.constraint_violation_from_residuals(&raw);
+    let residual_norm = problem.residual_norm(&raw);
+    let converged = if is_minerr {
+        true
+    } else {
+        violation <= ctol.max(1e-12)
+    };
+    if !converged {
+        return Err(invalid_argument(format!(
+            "solve block did not converge: constraint violation {violation:.3e} \
+             (iterations {iterations})"
+        )));
+    }
+    let solution = x
+        .iter()
+        .zip(&problem.metas)
+        .map(|(value, meta)| meta.to_value(*value))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(SolveResult {
+        solution,
+        objective: None,
+        residual_norm,
+        constraint_violation: violation,
+        converged: true,
+        iterations,
+    })
+}
+
 /// Solve a [`SolveBlockSpec`] with the given `TOL` and `CTOL` settings.
 pub fn solve_block(spec: &SolveBlockSpec, tol: f64, ctol: f64) -> Result<SolveResult, ValueError> {
     if !tol.is_finite() || tol <= 0.0 || tol > 1.0 {
@@ -875,56 +1198,24 @@ pub fn solve_block(spec: &SolveBlockSpec, tol: f64, ctol: f64) -> Result<SolveRe
     if !ctol.is_finite() || ctol <= 0.0 || ctol > 1.0 {
         return Err(invalid_argument("CTOL must be a finite number in (0, 1]"));
     }
-    let problem = Problem::new(spec)?;
-    let target_violation = (ctol * 1e-4).clamp(1e-10, 1e-6);
     match &spec.objective_or_call {
         SolveCall::Find | SolveCall::Minerr => {
             let is_minerr = matches!(spec.objective_or_call, SolveCall::Minerr);
-            let outcome = levenberg_marquardt(
-                &problem.x,
-                |x: &[f64]| problem.lm_residuals(x),
-                tol,
-                ctol,
-                !is_minerr,
-            )?;
-            let violation = {
-                let residuals = problem.eval_constraints(&outcome.x)?;
-                problem.constraint_violation_from_residuals(&residuals)
-            };
-            let residual_norm = outcome.cost.sqrt();
-            let converged = if is_minerr {
-                outcome.converged
-            } else {
-                outcome.converged && violation <= ctol.max(1e-12)
-            };
-            if !converged {
-                return Err(invalid_argument(format!(
-                    "solve block did not converge: constraint violation {violation:.3e} \
-                     (iterations {})",
-                    outcome.iterations
-                )));
+            let complex = ComplexProblem::new(spec)?;
+            if complex.needs_complex {
+                return solve_complex_find(&complex, is_minerr, tol, ctol);
             }
-            if !is_minerr && violation > ctol.max(1e-12) {
-                return Err(invalid_argument(format!(
-                    "solve block did not converge: constraint violation {violation:.3e}"
-                )));
+            match solve_real_find(spec, is_minerr, tol, ctol) {
+                Ok(result) => Ok(result),
+                Err(real_error) if !is_minerr => {
+                    solve_complex_find(&complex, is_minerr, tol, ctol).map_err(|_| real_error)
+                }
+                Err(error) => Err(error),
             }
-            let solution = outcome
-                .x
-                .iter()
-                .zip(&problem.metas)
-                .map(|(value, meta)| meta.to_value(*value))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(SolveResult {
-                solution,
-                objective: None,
-                residual_norm,
-                constraint_violation: violation,
-                converged: true,
-                iterations: outcome.iterations,
-            })
         }
         SolveCall::Minimize(objective) | SolveCall::Maximize(objective) => {
+            let problem = Problem::new(spec)?;
+            let target_violation = (ctol * 1e-4).clamp(1e-10, 1e-6);
             let maximize = matches!(spec.objective_or_call, SolveCall::Maximize(_));
             let mut x = problem.x.clone();
             let mut total_iterations = 0usize;

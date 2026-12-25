@@ -96,6 +96,9 @@ pub fn new_document(template: &Path) -> Result<Document, DocumentError> {
     document.path = None;
     document.imported_from = None;
     document.dirty = false;
+    document.format = crate::domain::DocumentFormat::Mcrab;
+    document.original_mcdx_bytes = None;
+    document.mcdx_save_confirmed = false;
     document.worksheet.title = "Untitled".to_owned();
     Ok(document)
 }

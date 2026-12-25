@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Open and edit Mathcad `.mcdx` files directly: Save writes back to the same `.mcdx` archive and preserves untouched media, Excel and document-property entries, with a one-time confirmation when conversion warnings or Mathcrab-only content would be lost and an optional "Save as .mcrab..." (#278).
 - Destructuring vector and matrix definitions: `[a; b] := [1; 2]` and
   `[a, b] := [1, 2]` define all targets at once, and `[x[i+1]; y[i+1]] := ...`
   repeats over range variables. Indexed targets can update existing arrays.
@@ -487,6 +488,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Solve blocks now evaluate in the CLI and desktop worksheets with
+  case-insensitive solver keywords (`Find`/`find`, `Minerr`, `Minimize`,
+  `Maximize`, `Odesolve`), top-level guess values, parameterized solve-block
+  functions, complex roots from real guesses, unit-aware constraints and
+  differential-algebraic constraints. Their solutions and functions propagate
+  to later regions, and `.mcdx` solve-block constraints stay enabled (#279).
+- Mathcad evaluator parity batch 2 (#280): boolean comparison results coerce to
+  0/1 in arithmetic and nested comparisons, and chained inequalities such as
+  `a <= b < c` compare each adjacent pair; range-indexed array definitions
+  grow arrays, fill missing reads with zero and update enclosing arrays from
+  nested program blocks; `lspline`/`cspline`/`pspline`, `linterp` and `interp`
+  keep units and support two-dimensional grid splines; `regress` accepts a
+  coordinate matrix for multivariate planes; `logspace` returns a dimensionless
+  grid that can be scaled again; and flat rich-text constant names `NA`, `ec`
+  and `R_` resolve to the built-in physical constants.
+- Mathcad `.mcdx` import parity batch 2: XAML subscripted identifiers keep their
+  subscript (so `I_f` no longer collides with `if`), range-variable and vector
+  sums with empty upper-bound placeholders evaluate, input table columns define
+  the worksheet variables and units they show, cached Excel component outputs
+  import as constants with a warning, and global definitions are available
+  above their region (#281).
 - Mathcad `.mcdx` worksheets with empty `<placeholder/>` slots, stacked or
   multi-argument symbolic keywords (`<sequence>`), and bare display formulas
   now import cleanly. Bare and disabled math regions, including inline display

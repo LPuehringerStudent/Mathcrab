@@ -1631,6 +1631,12 @@ const CONSTANTS: &[PhysicalConstant] = &[
 ///
 /// `μ` (Greek letter) and `µ` (micro sign) look the same, so both are accepted.
 const ALIASES: &[(&str, &str)] = &[
+    // Flat spellings of literal subscripts produced when rich text or
+    // plain-text import drops a subscript marker (`N.A` -> `NA`).
+    ("NA", "N_A"),
+    ("ec", "e_c"),
+    ("R_", "R_∞"),
+    ("R∞", "R_∞"),
     ("a_0", "a₀"),
     ("μ_0", "μ₀"),
     ("µ_0", "μ₀"),

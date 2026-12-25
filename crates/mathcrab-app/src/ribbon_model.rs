@@ -821,6 +821,8 @@ pub enum RibbonAction {
     Save,
     /// Save the active worksheet to a new path.
     SaveAs,
+    /// Save the active `.mcdx` worksheet as a native `.mcrab` copy.
+    SaveAsMcrab,
     /// Save the active worksheet as a template.
     SaveAsTemplate,
     /// Export all pages of the worksheet to PDF.

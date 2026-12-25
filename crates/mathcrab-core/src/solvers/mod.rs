@@ -203,11 +203,15 @@ impl ScalarMeta {
     }
 
     pub(crate) fn to_value(&self, x: f64) -> Result<Value, ValueError> {
-        let num = Number::real(x)?;
+        self.to_value_number(Number::real(x)?)
+    }
+
+    /// Rebuild a value from a real or complex SI number, preserving dimensions.
+    pub(crate) fn to_value_number(&self, number: Number) -> Result<Value, ValueError> {
         if self.dim.is_dimensionless() {
-            Ok(Value::Number(num))
+            Ok(Value::Number(number))
         } else {
-            Value::quantity(num, self.dim, self.display.clone())
+            Value::quantity(number, self.dim, self.display.clone())
         }
     }
 }

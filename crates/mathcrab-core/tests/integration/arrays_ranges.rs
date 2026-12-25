@@ -993,16 +993,13 @@ fn sum_and_product_cover_vectors_and_errors() {
         eval(&env, call("product", vec![vec_num_expr(&[])])),
         Ok(real(1.0))
     );
-    assert!(matches!(
+    assert_eq!(
         eval(
             &env,
             call("sum", vec![Expr::Vector(vec![Expr::Bool(true)])])
         ),
-        Err(ValueError::TypeMismatch {
-            expected: "a number or quantity",
-            ..
-        })
-    ));
+        Ok(real(1.0))
+    );
     assert!(matches!(
         eval(&env, call("sum", vec![Expr::Number(1.0)])),
         Err(ValueError::TypeMismatch {

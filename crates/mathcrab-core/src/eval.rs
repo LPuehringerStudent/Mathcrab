@@ -26,8 +26,8 @@ use mathcrab_units::{
 };
 
 use crate::ast::{
-    BinOp, Expr, IntegralAlgorithm, IterationBounds, LimitDirection, LogicalOp, Statement,
-    is_reserved_name, is_valid_identifier, prime_derivative_bases,
+    BinOp, CompareOp, Expr, IntegralAlgorithm, IterationBounds, LimitDirection, LogicalOp,
+    Statement, is_reserved_name, is_valid_identifier, prime_derivative_bases,
 };
 use crate::calculus::{
     self, DEFAULT_TOL, INFINITE_BOUND_THRESHOLD, MAX_SUM_PRODUCT_ITERATIONS, RealBound,
@@ -160,6 +160,55 @@ struct ProgramLocal<'a> {
     scalar_elements: bool,
 }
 
+/// Plain variable names assigned directly inside a nested program block.
+fn plain_program_targets<'a>(steps: &'a [ProgramStep], out: &mut Vec<&'a str>) {
+    for step in steps {
+        match step {
+            ProgramStep::LocalAssign {
+                target: Expr::Ident(name),
+                ..
+            } => {
+                if !out.contains(&name.as_str()) {
+                    out.push(name);
+                }
+            }
+            ProgramStep::LocalDestructure { target, .. } => {
+                if let Some(entries) = target.destructure_entries() {
+                    for entry in entries {
+                        if let Expr::Ident(name) = entry
+                            && !out.contains(&name.as_str())
+                        {
+                            out.push(name);
+                        }
+                    }
+                }
+            }
+            ProgramStep::If {
+                then_body,
+                branches,
+                else_body,
+                ..
+            } => {
+                plain_program_targets(then_body, out);
+                for branch in branches {
+                    plain_program_targets(&branch.body, out);
+                }
+                if let Some(body) = else_body {
+                    plain_program_targets(body, out);
+                }
+            }
+            ProgramStep::For { body, .. } | ProgramStep::While { body, .. } => {
+                plain_program_targets(body, out);
+            }
+            ProgramStep::Try { body, on_error } => {
+                plain_program_targets(body, out);
+                plain_program_targets(on_error, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Mutable lexical scope owned by one program block.
 ///
 /// Nested program blocks execute with a child scope that can read parent
@@ -252,6 +301,9 @@ struct EvalContext<'a> {
     depth: usize,
     program_depth: usize,
     vectorized: bool,
+    /// Range-indexed array definitions may read beyond a partially built
+    /// *other* array; missing elements then read as zero of its dimension.
+    missing_reads_except: Option<&'a str>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -273,6 +325,7 @@ impl<'a> EvalContext<'a> {
             depth: caller.depth + 1,
             program_depth: 0,
             vectorized: false,
+            missing_reads_except: None,
         }
     }
 
@@ -285,6 +338,7 @@ impl<'a> EvalContext<'a> {
             depth: self.depth,
             program_depth: self.program_depth,
             vectorized: false,
+            missing_reads_except: self.missing_reads_except,
         }
     }
 
@@ -297,6 +351,7 @@ impl<'a> EvalContext<'a> {
             depth: self.depth,
             program_depth: self.program_depth,
             vectorized: true,
+            missing_reads_except: self.missing_reads_except,
         }
     }
 
@@ -309,6 +364,14 @@ impl<'a> EvalContext<'a> {
             depth: self.depth,
             program_depth: self.program_depth,
             vectorized: false,
+            missing_reads_except: self.missing_reads_except,
+        }
+    }
+
+    fn allows_missing_reads(&self, target: &Expr) -> bool {
+        match self.missing_reads_except {
+            Some(excluded) => !matches!(target, Expr::Ident(name) if name == excluded),
+            None => false,
         }
     }
 
@@ -321,6 +384,7 @@ impl<'a> EvalContext<'a> {
             depth: self.depth,
             program_depth: self.program_depth,
             vectorized: false,
+            missing_reads_except: self.missing_reads_except,
         }
     }
 }
@@ -770,10 +834,7 @@ impl Environment {
             | Expr::Gradient { .. }
             | Expr::Limit { .. }
             | Expr::Program(_) => self.eval_in(expr, &ctx.scalar()),
-            Expr::Neg(inner) => {
-                let value = self.eval_in(inner, ctx)?;
-                value.checked_neg()
-            }
+            Expr::Neg(inner) => self.eval_neg(inner, ctx),
             Expr::Not(inner) => {
                 let value = self.eval_in(inner, ctx)?;
                 map_unary_value(&value, logical_not)
@@ -887,7 +948,11 @@ impl Environment {
 
     #[inline(never)]
     fn eval_neg(&self, inner: &Expr, ctx: &EvalContext<'_>) -> Result<Value, ValueError> {
-        self.eval_in(inner, ctx)?.checked_neg()
+        let value = self.eval_in(inner, ctx)?;
+        if let Some(number) = boolean_as_number(&value) {
+            return number.checked_neg();
+        }
+        value.checked_neg()
     }
 
     #[inline(never)]
@@ -918,11 +983,36 @@ impl Environment {
     #[inline(never)]
     fn eval_compare(
         &self,
-        op: crate::ast::CompareOp,
+        op: CompareOp,
         lhs: &Expr,
         rhs: &Expr,
         ctx: &EvalContext<'_>,
     ) -> Result<Value, ValueError> {
+        // Mathcad represents a chained inequality `a <= b < c` as a nested
+        // comparison on the left. Adjacent pairs all have to hold, rather
+        // than the inner boolean being coerced to 0/1 here.
+        if is_ordering(op)
+            && matches!(lhs, Expr::Compare { .. })
+            && !matches!(rhs, Expr::Compare { .. })
+        {
+            let mut ops = Vec::new();
+            let mut operands = Vec::new();
+            if flatten_ordering_chain(lhs, &mut ops, &mut operands) {
+                ops.push(op);
+                operands.push(rhs);
+                let mut previous = self.eval_operand(operands[0], ctx)?.into_value();
+                for (&link, operand) in ops.iter().zip(&operands[1..]) {
+                    let next = self.eval_operand(operand, ctx)?.into_value();
+                    if compare_values(link, &previous, &next, self.rules.exact_comparisons)?
+                        != Value::Bool(true)
+                    {
+                        return Ok(Value::Bool(false));
+                    }
+                    previous = next;
+                }
+                return Ok(Value::Bool(true));
+            }
+        }
         let left = self.eval_operand(lhs, ctx)?;
         let right = self.eval_operand(rhs, ctx)?;
         let exact = self.rules.exact_comparisons;
@@ -949,6 +1039,22 @@ impl Environment {
     /// Look up a top-level variable or function by name.
     pub fn get(&self, name: &str) -> Option<&Value> {
         self.vars.get(name)
+    }
+
+    /// Call a function value with already evaluated scalar or array arguments.
+    ///
+    /// This is the host entry point used by solve-block callbacks so they get
+    /// the same argument checks, limits, and captured snapshot as a worksheet
+    /// call.
+    pub fn call_function_value(
+        &self,
+        call_name: &str,
+        function: &Arc<FunctionValue>,
+        args: Vec<Value>,
+    ) -> Result<Value, ValueError> {
+        let budget = self.budget();
+        let ctx = EvalContext::top_level(&budget);
+        self.call_function(call_name, function, args, &ctx)
     }
 
     /// Bind a value directly (used by hosts and worksheet adapters).
@@ -1244,8 +1350,10 @@ impl Environment {
         indices: &[Expr],
         ctx: &EvalContext<'v>,
     ) -> Result<Operand<'v>, ValueError> {
+        let missing_reads = ctx.allows_missing_reads(target);
         let target = self.eval_operand(target, ctx)?;
-        if let ([index], Operand::Ref(Value::Vector(items))) = (indices, &target) {
+        if !missing_reads && let ([index], Operand::Ref(Value::Vector(items))) = (indices, &target)
+        {
             let index = self.eval_operand(index, ctx)?;
             if let Operand::Real(x) = index {
                 let index = Value::Number(Number::Real(x));
@@ -1253,7 +1361,7 @@ impl Environment {
                 return Ok(Operand::borrowed(&items[index]));
             }
             return self
-                .index_value(target.into_value(), &[index.into_value()])
+                .index_value(target.into_value(), &[index.into_value()], false)
                 .map(Operand::Owned);
         }
         let mut index_values = Vec::with_capacity(indices.len());
@@ -1261,15 +1369,17 @@ impl Environment {
             index_values.push(self.eval_in(index, ctx)?);
         }
         // A matrix of one column or row is a vector as well.
-        if let ([index @ Value::Number(_)], Operand::Ref(Value::Matrix(matrix))) =
-            (&index_values[..], &target)
+        if !missing_reads
+            && let ([index @ Value::Number(_)], Operand::Ref(Value::Matrix(matrix))) =
+                (&index_values[..], &target)
             && (matrix.cols == 1 || matrix.rows == 1)
         {
             validate_matrix(matrix)?;
             let index = checked_index(index, "index", matrix.data.len(), self.origin)?;
             return Ok(Operand::borrowed(&matrix.data[index]));
         }
-        if let ([row, col], Operand::Ref(Value::Matrix(matrix))) = (&index_values[..], &target)
+        if !missing_reads
+            && let ([row, col], Operand::Ref(Value::Matrix(matrix))) = (&index_values[..], &target)
             && matches!((row, col), (Value::Number(_), Value::Number(_)))
         {
             validate_matrix(matrix)?;
@@ -1277,7 +1387,7 @@ impl Environment {
             let col = checked_index(col, "column", matrix.cols, self.origin)?;
             return Ok(Operand::borrowed(&matrix.data[row * matrix.cols + col]));
         }
-        self.index_value(target.into_value(), &index_values)
+        self.index_value(target.into_value(), &index_values, missing_reads)
             .map(Operand::Owned)
     }
 
@@ -1286,6 +1396,7 @@ impl Environment {
         &self,
         target_value: Value,
         index_values: &[Value],
+        missing_reads: bool,
     ) -> Result<Value, ValueError> {
         if let Some(sentinel) =
             sentinel_many(std::iter::once(&target_value).chain(index_values.iter()))
@@ -1300,7 +1411,16 @@ impl Environment {
                         index_values.len()
                     )));
                 }
-                let index = checked_index(&index_values[0], "index", items.len(), self.origin)?;
+                let index = match checked_index(&index_values[0], "index", items.len(), self.origin)
+                {
+                    Ok(index) => index,
+                    Err(ValueError::IndexOutOfBounds { index, .. })
+                        if missing_reads && index != usize::MAX =>
+                    {
+                        return Ok(zero_fill_for(items.first(), &zero_value()));
+                    }
+                    Err(error) => return Err(error),
+                };
                 items
                     .get(index)
                     .cloned()
@@ -1311,7 +1431,16 @@ impl Environment {
                 if let [index] = index_values
                     && (matrix.cols == 1 || matrix.rows == 1)
                 {
-                    let index = checked_index(index, "index", matrix.data.len(), self.origin)?;
+                    let index = match checked_index(index, "index", matrix.data.len(), self.origin)
+                    {
+                        Ok(index) => index,
+                        Err(ValueError::IndexOutOfBounds { index, .. })
+                            if missing_reads && index != usize::MAX =>
+                        {
+                            return Ok(zero_fill_for(matrix.data.first(), &zero_value()));
+                        }
+                        Err(error) => return Err(error),
+                    };
                     return Ok(matrix.data[index].clone());
                 }
                 if index_values.len() != 2 {
@@ -1320,8 +1449,25 @@ impl Environment {
                         index_values.len()
                     )));
                 }
-                let row = checked_index(&index_values[0], "row", matrix.rows, self.origin)?;
-                let col = checked_index(&index_values[1], "column", matrix.cols, self.origin)?;
+                let row = match checked_index(&index_values[0], "row", matrix.rows, self.origin) {
+                    Ok(row) => row,
+                    Err(ValueError::IndexOutOfBounds { index, .. })
+                        if missing_reads && index != usize::MAX =>
+                    {
+                        return Ok(zero_fill_for(matrix.data.first(), &zero_value()));
+                    }
+                    Err(error) => return Err(error),
+                };
+                let col = match checked_index(&index_values[1], "column", matrix.cols, self.origin)
+                {
+                    Ok(col) => col,
+                    Err(ValueError::IndexOutOfBounds { index, .. })
+                        if missing_reads && index != usize::MAX =>
+                    {
+                        return Ok(zero_fill_for(matrix.data.first(), &zero_value()));
+                    }
+                    Err(error) => return Err(error),
+                };
                 matrix
                     .data
                     .get(row * matrix.cols + col)
@@ -1620,6 +1766,9 @@ impl Environment {
     ) -> Result<Value, ValueError> {
         self.check_stopped()?;
         check_call(function, call_name, args.len(), ctx.depth)?;
+        if let Some(native) = function.native() {
+            return native(&args);
+        }
         let recursive = ctx
             .frame
             .is_some_and(|caller| Arc::ptr_eq(caller.function, function));
@@ -2677,10 +2826,59 @@ impl Environment {
             ProgramStep::Return(expr) => self
                 .eval_program_expr(expr, scope, ctx)
                 .map(|value| StepFlow::Return(Box::new(value))),
-            ProgramStep::Expr(expr) => self
-                .eval_program_expr(expr, scope, ctx)
-                .map(|value| StepFlow::Normal(wanted.then(|| Box::new(value)))),
+            ProgramStep::Expr(expr) => {
+                if let Expr::Program(steps) = expr {
+                    return self.exec_nested_program_expr(steps, scope, ctx, wanted);
+                }
+                self.eval_program_expr(expr, scope, ctx)
+                    .map(|value| StepFlow::Normal(wanted.then(|| Box::new(value))))
+            }
         }
+    }
+
+    #[inline(never)]
+    fn exec_nested_program_expr<'p>(
+        &self,
+        steps: &'p [ProgramStep],
+        scope: &mut ProgramScope<'p>,
+        ctx: &EvalContext<'_>,
+        wanted: bool,
+    ) -> ProgramResult<StepFlow> {
+        // A nested program used as a statement is a command list
+        // from the same program: element assignments update the
+        // enclosing arrays in place, while plain local variables
+        // that the inner block assigns stay local to that block.
+        let mut plain_names = Vec::new();
+        plain_program_targets(steps, &mut plain_names);
+        let saved: Vec<(&str, Option<(Value, bool)>)> = plain_names
+            .into_iter()
+            .map(|name| {
+                let previous = scope.position(name).map(|slot| {
+                    (
+                        scope.vars[slot].value.clone(),
+                        scope.vars[slot].scalar_elements,
+                    )
+                });
+                (name, previous)
+            })
+            .collect();
+        let result = self.exec_program_steps(steps, scope, ctx, wanted);
+        for (name, previous) in saved {
+            match previous {
+                Some((value, scalar_elements)) => {
+                    if let Some(slot) = scope.position(name) {
+                        scope.vars[slot].value = value;
+                        scope.vars[slot].scalar_elements = scalar_elements;
+                    }
+                }
+                None => {
+                    if let Some(slot) = scope.position(name) {
+                        scope.vars.remove(slot);
+                    }
+                }
+            }
+        }
+        result
     }
 
     /// Evaluate an expression inside `scope`, raising inert error values.
@@ -3709,6 +3907,51 @@ fn real_binary_op(op: BinOp, a: f64, b: f64) -> Result<Number, ValueError> {
     }
 }
 
+/// Whether a comparison is one of the ordering relations that Mathcad chains.
+fn is_ordering(op: CompareOp) -> bool {
+    matches!(
+        op,
+        CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge
+    )
+}
+
+/// Flatten the left-nested comparison nodes of a chain such as
+/// `a <= b < c` into its operands and comparison operators.
+fn flatten_ordering_chain<'e>(
+    expr: &'e Expr,
+    ops: &mut Vec<CompareOp>,
+    operands: &mut Vec<&'e Expr>,
+) -> bool {
+    match expr {
+        Expr::Compare { op, lhs, rhs }
+            if is_ordering(*op) && !matches!(rhs.as_ref(), Expr::Compare { .. }) =>
+        {
+            if !flatten_ordering_chain(lhs, ops, operands) {
+                return false;
+            }
+            ops.push(*op);
+            operands.push(rhs);
+            true
+        }
+        Expr::Compare { .. } => false,
+        other => {
+            operands.push(other);
+            true
+        }
+    }
+}
+
+/// Mathcad comparisons yield numeric 0/1 values; boolean results used in
+/// arithmetic or nested comparisons coerce the same way.
+fn boolean_as_number(value: &Value) -> Option<Value> {
+    match value {
+        Value::Bool(flag) => Number::real(if *flag { 1.0 } else { 0.0 })
+            .ok()
+            .map(Value::Number),
+        _ => None,
+    }
+}
+
 #[inline(never)]
 fn apply_binary_op(
     op: BinOp,
@@ -3716,6 +3959,10 @@ fn apply_binary_op(
     right: &Value,
     rules: CalculationRules,
 ) -> Result<Value, ValueError> {
+    let left_number = boolean_as_number(left);
+    let right_number = boolean_as_number(right);
+    let left = left_number.as_ref().unwrap_or(left);
+    let right = right_number.as_ref().unwrap_or(right);
     match op {
         BinOp::Add => left.checked_add(right),
         BinOp::Sub => left.checked_sub(right),
@@ -3851,13 +4098,7 @@ fn vectorized_binary(
     rhs: &Value,
     rules: CalculationRules,
 ) -> Result<Value, ValueError> {
-    vectorized_binary_values(lhs, rhs, |a, b| match op {
-        BinOp::Add => a.checked_add(b),
-        BinOp::Sub => a.checked_sub(b),
-        BinOp::Mul => a.checked_mul(b),
-        BinOp::Div => divide(a, b, rules),
-        BinOp::Pow => a.checked_pow(b),
-    })
+    vectorized_binary_values(lhs, rhs, |a, b| apply_binary_op(op, a, b, rules))
 }
 
 fn vectorized_select(
@@ -4380,7 +4621,7 @@ fn builtin_sigma_sum_product(
             for item in items {
                 if !matches!(
                     item,
-                    Value::Number(_) | Value::Quantity(_) | Value::Undefined
+                    Value::Number(_) | Value::Quantity(_) | Value::Bool(_) | Value::Undefined
                 ) {
                     return Err(ValueError::TypeMismatch {
                         expected: "a number or quantity",
@@ -5849,6 +6090,28 @@ fn zero_fill_for(reference: Option<&Value>, assigned: &Value) -> Value {
     zero_value()
 }
 
+/// A literal or computed dimensionless `0` stored into a dimensioned array
+/// takes the array's dimension, just as Mathcad's zero carries a wildcard
+/// dimension. This keeps later sums of the array dimensionally consistent.
+fn adopt_array_unit(reference: Option<&Value>, value: Value) -> Value {
+    if !matches!(value, Value::Number(Number::Real(x)) if x == 0.0) {
+        return value;
+    }
+    if let Some(Value::Quantity(quantity)) = reference
+        && !quantity.is_point()
+        && let Ok(zero) = Value::quantity(Number::Real(0.0), quantity.dim, quantity.display.clone())
+    {
+        return zero;
+    }
+    value
+}
+
+fn array_unit_reference(elements: &[Value]) -> Option<&Value> {
+    elements
+        .iter()
+        .find(|value| matches!(value, Value::Quantity(q) if !q.is_point()))
+}
+
 fn array_limit_error() -> ValueError {
     ValueError::InvalidArgument(format!(
         "array exceeds maximum of {MAX_MATRIX_LEN} elements"
@@ -5932,6 +6195,7 @@ fn assign_indexed_value(
             if items.len().max(required) > MAX_MATRIX_LEN {
                 return Err(array_limit_error());
             }
+            let value = adopt_array_unit(array_unit_reference(items), value);
             *scalar_elements = check_elements(items, offset, &value, *scalar_elements, "vector")?;
             if required > items.len() {
                 let fill = zero_fill_for(items.first(), &value);
@@ -5972,6 +6236,7 @@ fn assign_indexed_value(
             } else {
                 usize::MAX
             };
+            let value = adopt_array_unit(array_unit_reference(&matrix.data), value);
             *scalar_elements =
                 check_elements(&matrix.data, replaced, &value, *scalar_elements, "matrix")?;
             if total != matrix.data.len() {
@@ -6241,7 +6506,7 @@ fn builtin_sum_product(name: &str, args: &[Value], product: bool) -> Result<Valu
             for item in items {
                 if !matches!(
                     item,
-                    Value::Number(_) | Value::Quantity(_) | Value::Undefined
+                    Value::Number(_) | Value::Quantity(_) | Value::Bool(_) | Value::Undefined
                 ) {
                     return Err(ValueError::TypeMismatch {
                         expected: "a number or quantity",
@@ -6259,6 +6524,13 @@ fn builtin_sum_product(name: &str, args: &[Value], product: bool) -> Result<Valu
     }
 }
 
+fn numeric_value(value: &Value) -> Value {
+    match value {
+        Value::Bool(flag) => Value::Number(Number::Real(f64::from(u8::from(*flag)))),
+        other => other.clone(),
+    }
+}
+
 fn fold_numeric<'a>(
     mut iter: impl Iterator<Item = &'a Value>,
     product: bool,
@@ -6269,12 +6541,13 @@ fn fold_numeric<'a>(
             Number::real(identity).map(Value::Number)
         }
         Some(first) => {
-            let mut acc = first.clone();
+            let mut acc = numeric_value(first);
             for item in iter {
+                let item = numeric_value(item);
                 acc = if product {
-                    acc.checked_mul(item)?
+                    acc.checked_mul(&item)?
                 } else {
-                    acc.checked_add(item)?
+                    acc.checked_add(&item)?
                 };
             }
             Ok(acc)

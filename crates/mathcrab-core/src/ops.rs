@@ -630,6 +630,21 @@ impl Value {
             (Value::Vector(a), Value::Vector(b)) => divide_vectors(a, b),
             (Value::Vector(a), Value::Matrix(b)) if b.cols == 1 => divide_vectors(a, &b.data),
             (Value::Matrix(a), Value::Vector(b)) if a.cols == 1 => divide_vectors(&a.data, b),
+            (Value::Matrix(a), Value::Matrix(b)) if a.cols == 1 && b.cols == 1 => {
+                validate_matrix(a)?;
+                validate_matrix(b)?;
+                if a.rows != b.rows {
+                    return Err(invalid_argument(format!(
+                        "matrix column length {} does not match length {}",
+                        a.rows, b.rows
+                    )));
+                }
+                let mut data = Vec::with_capacity(a.rows);
+                for (left, right) in a.data.iter().zip(&b.data) {
+                    data.push(left.checked_div(right)?);
+                }
+                Value::matrix(a.rows, 1, data)
+            }
             (Value::Matrix(_), Value::Matrix(_)) => {
                 Err(type_mismatch("a scalar divisor", ValueKind::Matrix))
             }
@@ -1049,6 +1064,18 @@ pub(crate) fn compare_values(
                     CompareOp::Ge => a.encode_utf16().ge(b.encode_utf16()),
                     CompareOp::Eq | CompareOp::Ne => false,
                 },
+                // Boolean results act as 0/1 when compared again, so
+                // nested comparisons such as `(a <= b) < c` work.
+                (Value::Bool(a), Value::Bool(b)) => {
+                    let (a, b) = (f64::from(u8::from(*a)), f64::from(u8::from(*b)));
+                    compare_reals(op, a, b, exact)
+                }
+                (Value::Bool(a), Value::Number(Number::Real(b))) => {
+                    compare_reals(op, f64::from(u8::from(*a)), *b, exact)
+                }
+                (Value::Number(Number::Real(a)), Value::Bool(b)) => {
+                    compare_reals(op, *a, f64::from(u8::from(*b)), exact)
+                }
                 (a, b) if is_numeric(a) && is_numeric(b) => {
                     return Err(ValueError::DimensionMismatch);
                 }

@@ -5,11 +5,12 @@
 //! an unknown function is replaced by a parameter, which turns the equations
 //! into ordinary functions of the state for the numerical solvers.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use mathcrab_units::Dimension;
 
-use crate::ast::{Expr, IterationBounds, Statement};
+use crate::ast::{BinOp, Expr, IterationBounds, Statement};
 use crate::error::ValueError;
 use crate::label::NameLabel;
 use crate::solvers::{
@@ -464,7 +465,7 @@ impl<'a> Solved<'a> {
                 let width = if values[which] == 0.0 {
                     1.0
                 } else {
-                    values[which].abs() * 1e-3
+                    (values[which].abs() * 1e-3).max(1e-8)
                 };
                 set(args, which, values[which] + width)?;
                 let moved = mismatch(args)?;
@@ -475,7 +476,7 @@ impl<'a> Solved<'a> {
             }
             let size = |values: &[f64]| values.iter().fold(0.0_f64, |a, b| a.max(b.abs()));
             let rows = jacobian.clone();
-            let target = current.iter().map(|value| -value).collect();
+            let target: Vec<f64> = current.iter().map(|value| -value).collect();
             let change = solve_linear(jacobian, target).ok_or_else(|| {
                 invalid(
                     "the equations cannot be solved for the highest derivatives; there must be \
@@ -501,6 +502,111 @@ impl<'a> Solved<'a> {
             "the equations could not be solved for the highest derivatives",
         ))
     }
+}
+
+/// Differentiate an expression along the independent variable `var` after
+/// unknown functions were replaced by state identifiers.
+fn differentiate_expr(
+    expr: &Expr,
+    var: &str,
+    next_states: &HashMap<String, String>,
+) -> Result<Expr, ValueError> {
+    let d = |inner: &Expr| differentiate_expr(inner, var, next_states);
+    let bin = |op, lhs, rhs| Expr::Binary {
+        op,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+    };
+    let pow = |base, exp| bin(BinOp::Pow, base, exp);
+    let mul = |lhs, rhs| bin(BinOp::Mul, lhs, rhs);
+    let div = |lhs, rhs| bin(BinOp::Div, lhs, rhs);
+    let add = |lhs, rhs| bin(BinOp::Add, lhs, rhs);
+    let sub = |lhs, rhs| bin(BinOp::Sub, lhs, rhs);
+    let neg = |inner| Expr::Neg(Box::new(inner));
+    let num = |value: f64| Expr::Number(value);
+    let call = |name: &str, arg: Expr| Expr::Call {
+        name: name.to_string(),
+        args: vec![arg],
+    };
+    match expr {
+        Expr::Number(_) | Expr::Bool(_) | Expr::String(_) | Expr::AffineQuantity { .. } => {
+            Ok(num(0.0))
+        }
+        Expr::Ident(name) => {
+            if name == var {
+                Ok(num(1.0))
+            } else if let Some(next) = next_states.get(name) {
+                Ok(Expr::Ident(next.clone()))
+            } else {
+                Ok(num(0.0))
+            }
+        }
+        Expr::Neg(inner) | Expr::Not(inner) => Ok(neg(d(inner)?)),
+        Expr::Binary { op, lhs, rhs } => match op {
+            BinOp::Add => Ok(add(d(lhs)?, d(rhs)?)),
+            BinOp::Sub => Ok(sub(d(lhs)?, d(rhs)?)),
+            BinOp::Mul => Ok(add(
+                mul(d(lhs)?, (**rhs).clone()),
+                mul((**lhs).clone(), d(rhs)?),
+            )),
+            BinOp::Div => Ok(div(
+                sub(mul(d(lhs)?, (**rhs).clone()), mul((**lhs).clone(), d(rhs)?)),
+                pow((**rhs).clone(), num(2.0)),
+            )),
+            BinOp::Pow => match rhs.as_ref() {
+                Expr::Number(value) => Ok(mul(
+                    mul(num(*value), pow((**lhs).clone(), num(*value - 1.0))),
+                    d(lhs)?,
+                )),
+                _ => {
+                    let base = (**lhs).clone();
+                    let exponent = (**rhs).clone();
+                    let value = pow(base.clone(), exponent.clone());
+                    let log_base = call("ln", base.clone());
+                    let inner = add(mul(d(rhs)?, log_base), div(mul(exponent, d(lhs)?), base));
+                    Ok(mul(value, inner))
+                }
+            },
+        },
+        Expr::Call { name, args } if args.len() == 1 => {
+            let lower = NameLabel::base(name).to_ascii_lowercase();
+            let arg = args[0].clone();
+            let arg_derivative = d(&arg)?;
+            let result = match lower.as_str() {
+                "sin" => mul(call("cos", arg), arg_derivative),
+                "cos" => neg(mul(call("sin", arg), arg_derivative)),
+                "tan" => div(arg_derivative, pow(call("cos", arg), num(2.0))),
+                "exp" => mul(call("exp", arg), arg_derivative),
+                "ln" | "log" => div(arg_derivative, arg),
+                "sqrt" => div(arg_derivative, mul(num(2.0), call("sqrt", arg))),
+                "sinh" => mul(call("cosh", arg), arg_derivative),
+                "cosh" => mul(call("sinh", arg), arg_derivative),
+                "tanh" => div(arg_derivative, pow(call("cosh", arg), num(2.0))),
+                "asin" => div(
+                    arg_derivative,
+                    call("sqrt", sub(num(1.0), pow(arg, num(2.0)))),
+                ),
+                "acos" => neg(div(
+                    arg_derivative,
+                    call("sqrt", sub(num(1.0), pow(arg, num(2.0)))),
+                )),
+                "atan" => div(arg_derivative, add(num(1.0), pow(arg, num(2.0)))),
+                _ => {
+                    return Err(invalid(format!(
+                        "a solve block constraint cannot be differentiated for {name}"
+                    )));
+                }
+            };
+            Ok(result)
+        }
+        _ => Err(invalid(
+            "a solve block constraint cannot be differentiated for this equation",
+        )),
+    }
+}
+
+fn mentions_any(expr: &Expr, names: &[String]) -> bool {
+    names.iter().any(|name| mentions(expr, name))
 }
 
 /// Whether the name occurs anywhere in `expr`.
@@ -676,6 +782,38 @@ impl Environment {
                         "every constraint must contain one of the unknown functions",
                     ));
                 }
+            }
+        }
+        // Algebraic constraints that do not mention any highest derivative
+        // are differentiated along the independent variable until they relate
+        // the highest derivatives or algebraic unknowns (index reduction).
+        let top_names: Vec<String> = (0..count)
+            .map(|unknown| state_name(unknown, orders[unknown]))
+            .collect();
+        let mut next_states = HashMap::new();
+        for (unknown, &order) in orders.iter().enumerate() {
+            for order in 0..order {
+                next_states.insert(state_name(unknown, order), state_name(unknown, order + 1));
+            }
+        }
+        for pair in &mut differential {
+            let mut rounds = 0;
+            while !mentions_any(&pair.0, &top_names) && !mentions_any(&pair.1, &top_names) {
+                if rounds >= 6 {
+                    return Err(invalid(
+                        "an algebraic constraint cannot be related to the derivative terms",
+                    ));
+                }
+                let left = differentiate_expr(&pair.0, &var, &next_states)?;
+                let right = differentiate_expr(&pair.1, &var, &next_states)?;
+                if left == pair.0 && right == pair.1 {
+                    return Err(invalid(
+                        "an algebraic constraint does not depend on the independent variable",
+                    ));
+                }
+                pair.0 = left;
+                pair.1 = right;
+                rounds += 1;
             }
         }
         if differential.len() != count {

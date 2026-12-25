@@ -6,9 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mathcrab_core::{BinOp, Expr, Statement};
 use mathcrab_document::{
-    Area, InlineNode, Paragraph, ParagraphStyle, Position, Region, RegionKind, RichTextDocument,
-    Worksheet, read_mcdx_bytes, read_mcrab_path, to_mcrab_string,
+    Area, InlineNode, MathFormat, Paragraph, ParagraphStyle, Position, Region, RegionKind,
+    RichTextDocument, SolveBlock, SolveBlockChild, SolveBlockRole, Worksheet, read_mcdx_bytes,
+    read_mcrab_path, to_mcrab_string,
 };
+use mathcrab_parser::parse_statement;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -2001,4 +2003,61 @@ fn convert_html_and_rtf_exports_and_reports_mcdx_warnings() {
     assert_eq!(exit_code(&out), 2);
     assert!(stderr_text(&out).contains(".html or .htm extension"));
     assert!(!bad_rtf.exists());
+}
+
+#[test]
+fn solve_block_results_propagate_in_worksheet_run() {
+    fn child(id: u64, role: SolveBlockRole, source: &str) -> SolveBlockChild {
+        SolveBlockChild {
+            role,
+            region: Region {
+                id,
+                pos: Position::default(),
+                kind: RegionKind::Math(parse_statement(source).unwrap()),
+                disable_calc: false,
+                show_border: false,
+                optimize: false,
+                display_unit: None,
+                result_format: None,
+                math_format: MathFormat::default(),
+                tag: None,
+            },
+        }
+    }
+
+    let mut ws = Worksheet::new("solve block");
+    ws.add(
+        Position { x: 0.0, y: 0.0 },
+        RegionKind::Math(parse_statement("x := 1").unwrap()),
+    );
+    let block = ws.add(
+        Position { x: 0.0, y: 20.0 },
+        RegionKind::SolveBlock(SolveBlock {
+            children: vec![
+                child(100, SolveBlockRole::Constraint, "x^2 == 4"),
+                child(101, SolveBlockRole::Solver, "x := find(x)"),
+            ],
+        }),
+    );
+    let downstream = ws.add(
+        Position { x: 0.0, y: 40.0 },
+        RegionKind::Math(parse_statement("x + 1").unwrap()),
+    );
+    let temp = TempDir::new();
+    let path = temp.write("solve.mcrab", to_mcrab_string(&ws).unwrap());
+    let out = mathcrab(&["run", "--format", "json", utf8_path(&path)]);
+    assert_eq!(exit_code(&out), 0, "stderr={}", stderr_text(&out));
+    let stdout = stdout_text(&out);
+    assert!(
+        stdout.contains(&format!("\"region_id\":{block}")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "{{\"region_id\":{downstream},\"x\":0,\"y\":40,\"value\":3"
+        )),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\"errors\":[]"), "{stdout}");
+    assert_eq!(stderr_text(&out), "");
 }

@@ -5,10 +5,11 @@ use std::path::Path;
 use mathcrab_core::{
     Environment, FormatOptions, Statement, Value, format_value, format_value_in_unit,
 };
+use mathcrab_document::solve_block::{SolveBlockEvaluation, bind_solution, evaluate_solve_block};
 use mathcrab_document::symbolic::SymbolicSeeds;
 use mathcrab_document::{
-    ImportReport, McrabError, Worksheet, environment_for_settings, read_mcdx_bytes_with_report,
-    read_mcrab_path,
+    ImportReport, McrabError, RegionKind, SolveBlock, SolveBlockRole, Worksheet,
+    environment_for_settings, read_mcdx_bytes_with_report, read_mcrab_path,
 };
 use mathcrab_io::IoPolicy;
 use mathcrab_parser::parse_statement;
@@ -221,6 +222,18 @@ impl Session {
         let statement = parse_statement(line).map_err(|error| error.to_string())?;
         self.exec(&statement)
     }
+
+    /// Evaluate a solve-block container and bind its solution for later
+    /// regions.
+    pub(crate) fn eval_solve_block(
+        &mut self,
+        block: &SolveBlock,
+        opts: &FormatOptions,
+    ) -> Result<SolveBlockEvaluation, String> {
+        let evaluation = evaluate_solve_block(block, &self.env, opts)?;
+        bind_solution(&mut self.env, &evaluation);
+        Ok(evaluation)
+    }
 }
 
 /// Parse and execute one text line against an environment.
@@ -267,17 +280,66 @@ pub(crate) fn evaluate_text(src: &str, path: &Path) -> EvalReport {
     report
 }
 
+fn solve_block_descendant_ids(worksheet: &Worksheet) -> std::collections::BTreeSet<u64> {
+    let mut ids = std::collections::BTreeSet::new();
+    for region in worksheet.evaluation_order() {
+        if let RegionKind::SolveBlock(block) = &region.kind {
+            for child in &block.children {
+                ids.extend(child.region.ids());
+            }
+        }
+    }
+    ids
+}
+
+/// A solve block has something to evaluate only when it has an enabled solver
+/// region.
+fn has_enabled_solver(block: &SolveBlock) -> bool {
+    block
+        .children
+        .iter()
+        .any(|child| child.role == SolveBlockRole::Solver && !child.region.disable_calc)
+}
+
+/// Display value for a solve-block region result.
+fn solve_block_success(
+    evaluation: &SolveBlockEvaluation,
+    opts: &FormatOptions,
+) -> (Value, Option<String>) {
+    let value = evaluation
+        .solution
+        .last()
+        .map(|(_, value)| value.clone())
+        .unwrap_or(Value::Undefined);
+    let display = if !evaluation.result_text.is_empty() {
+        evaluation.result_text.clone()
+    } else if evaluation.solution.is_empty() {
+        String::new()
+    } else {
+        evaluation
+            .solution
+            .iter()
+            .map(|(name, value)| format!("{name} = {}", format_value(value, opts)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    (value, (!display.is_empty()).then_some(display))
+}
+
 /// Evaluate the math regions and inline embedded math of a worksheet
 /// (`.mcrab` or imported `.mcdx`) in full evaluation order.
 ///
 /// This includes rich text inline embedded math at its exact paragraph/inline
-/// position and math regions nested inside collapsible areas or solve blocks.
+/// position and math regions nested inside collapsible areas. Solve-block
+/// containers are evaluated as a unit, and their solved variables and
+/// functions are bound for subsequent regions.
 pub(crate) fn evaluate_worksheet(worksheet: &Worksheet, path: &Path) -> EvalReport {
     let env =
         environment_for_settings(&worksheet.calculation).with_io_policy(worksheet_io_policy(path));
     let disabled = worksheet.disabled_region_ids();
-    let items = worksheet.evaluation_order_math();
-    let symbolic = items
+    let solve_children = solve_block_descendant_ids(worksheet);
+    let math_items = worksheet.evaluation_order_math();
+    let symbolic = math_items
         .iter()
         .any(|item| !disabled.contains(&item.region().id) && item.statement().symbolic().is_some());
     let mut session = Session::new(env, symbolic);
@@ -285,24 +347,134 @@ pub(crate) fn evaluate_worksheet(worksheet: &Worksheet, path: &Path) -> EvalRepo
         options: worksheet_format_options(worksheet),
         ..EvalReport::default()
     };
-    for item in items {
+    let options = worksheet_format_options(worksheet);
+
+    // Pre-collect table column statements by region id and hoist global
+    // definitions (`≡`) ahead of regular regions, matching Mathcad Prime.
+    let mut table_columns: std::collections::BTreeMap<u64, Vec<&Statement>> =
+        std::collections::BTreeMap::new();
+    let mut hoisted_globals = std::collections::BTreeSet::new();
+    for item in &math_items {
         let region = item.region();
-        if disabled.contains(&region.id) {
+        if disabled.contains(&region.id) || solve_children.contains(&region.id) {
             continue;
         }
-        let location = Location::Region {
-            id: item.id(),
-            x: region.pos.x,
-            y: region.pos.y,
-        };
-        report.checked += 1;
-        match session.exec(item.statement()) {
-            Ok((value, display)) => report.successes.push(Success {
-                location,
-                value,
-                display,
-            }),
-            Err(message) => report.failures.push(Failure { location, message }),
+        if matches!(region.kind, RegionKind::Table(_)) {
+            table_columns
+                .entry(region.id)
+                .or_default()
+                .push(item.statement());
+        }
+        if matches!(
+            item.statement().base(),
+            Statement::GlobalDefine { .. } | Statement::GlobalDefineDestructure { .. }
+        ) {
+            hoisted_globals.insert(item.id());
+            let location = Location::Region {
+                id: item.id(),
+                x: region.pos.x,
+                y: region.pos.y,
+            };
+            report.checked += 1;
+            match session.exec(item.statement()) {
+                Ok((value, display)) => report.successes.push(Success {
+                    location,
+                    value,
+                    display,
+                }),
+                Err(message) => report.failures.push(Failure { location, message }),
+            }
+        }
+    }
+
+    for region in worksheet.evaluation_order() {
+        if disabled.contains(&region.id) || solve_children.contains(&region.id) {
+            continue;
+        }
+        match &region.kind {
+            RegionKind::Math(statement) => {
+                if hoisted_globals.contains(&region.id) {
+                    continue;
+                }
+                let location = Location::Region {
+                    id: region.id,
+                    x: region.pos.x,
+                    y: region.pos.y,
+                };
+                report.checked += 1;
+                match session.exec(statement) {
+                    Ok((value, display)) => report.successes.push(Success {
+                        location,
+                        value,
+                        display,
+                    }),
+                    Err(message) => report.failures.push(Failure { location, message }),
+                }
+            }
+            RegionKind::RichText(document) => {
+                for embedded in document.embedded_math() {
+                    if embedded.display_only || hoisted_globals.contains(&embedded.id) {
+                        continue;
+                    }
+                    let location = Location::Region {
+                        id: embedded.id,
+                        x: region.pos.x,
+                        y: region.pos.y,
+                    };
+                    report.checked += 1;
+                    match session.exec(embedded.statement) {
+                        Ok((value, display)) => report.successes.push(Success {
+                            location,
+                            value,
+                            display,
+                        }),
+                        Err(message) => report.failures.push(Failure { location, message }),
+                    }
+                }
+            }
+            RegionKind::Table(_) => {
+                if let Some(statements) = table_columns.get(&region.id) {
+                    for statement in statements {
+                        let location = Location::Region {
+                            id: region.id,
+                            x: region.pos.x,
+                            y: region.pos.y,
+                        };
+                        report.checked += 1;
+                        match session.exec(statement) {
+                            Ok((value, display)) => report.successes.push(Success {
+                                location,
+                                value,
+                                display,
+                            }),
+                            Err(message) => report.failures.push(Failure { location, message }),
+                        }
+                    }
+                }
+            }
+            RegionKind::SolveBlock(block) => {
+                if !has_enabled_solver(block) {
+                    continue;
+                }
+                let location = Location::Region {
+                    id: region.id,
+                    x: region.pos.x,
+                    y: region.pos.y,
+                };
+                report.checked += 1;
+                match session.eval_solve_block(block, &options) {
+                    Ok(evaluation) => {
+                        let (value, display) = solve_block_success(&evaluation, &options);
+                        report.successes.push(Success {
+                            location,
+                            value,
+                            display,
+                        });
+                    }
+                    Err(message) => report.failures.push(Failure { location, message }),
+                }
+            }
+            _ => {}
         }
     }
     report

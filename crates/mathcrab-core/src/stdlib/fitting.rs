@@ -1,5 +1,7 @@
 //! Interpolation, regression, curve fitting, and data smoothing.
 
+use mathcrab_units::Dimension;
+
 use crate::error::ValueError;
 use crate::numeric::Number;
 use crate::value::{Value, ValueKind};
@@ -55,62 +57,172 @@ fn same_length(vx: &[f64], vy: &[f64]) -> Result<(), ValueError> {
     Ok(())
 }
 
-fn map_real_x<F>(x: &Value, op: F) -> Result<Value, ValueError>
-where
-    F: Fn(f64) -> Result<f64, ValueError>,
-{
-    match x {
-        Value::Vector(items) => {
-            let mut data = Vec::with_capacity(items.len());
-            for item in items {
-                let xv = real_scalar(item, "a real number")?;
-                data.push(Value::Number(Number::real(op(xv)?)?));
+/// A vector of real values with one shared physical dimension and display unit.
+#[derive(Clone)]
+struct RealSeries {
+    values: Vec<f64>,
+    dim: Dimension,
+    display: Option<String>,
+}
+
+impl RealSeries {
+    fn new(expected: &'static str, allow_matrix: bool) -> Self {
+        let _ = (expected, allow_matrix);
+        Self {
+            values: Vec::new(),
+            dim: Dimension::DIMENSIONLESS,
+            display: None,
+        }
+    }
+
+    fn push(&mut self, value: &Value, expected: &'static str) -> Result<(), ValueError> {
+        let (number, dim, display) = match value {
+            Value::Number(Number::Real(x)) => (*x, Dimension::DIMENSIONLESS, None),
+            Value::Bool(flag) => (f64::from(u8::from(*flag)), Dimension::DIMENSIONLESS, None),
+            Value::Number(Number::Complex(_)) => {
+                return Err(ValueError::TypeMismatch {
+                    expected: "a real number",
+                    found: ValueKind::Number,
+                });
             }
-            Value::vector(data)
+            Value::Quantity(quantity) => {
+                if quantity.is_point() {
+                    return Err(ValueError::InvalidTemperatureOperation);
+                }
+                let Number::Real(x) = quantity.value else {
+                    return Err(ValueError::TypeMismatch {
+                        expected: "a real quantity",
+                        found: ValueKind::Quantity,
+                    });
+                };
+                (x, quantity.dim, quantity.display.clone())
+            }
+            other => {
+                return Err(ValueError::TypeMismatch {
+                    expected,
+                    found: other.kind(),
+                });
+            }
+        };
+        if self.values.is_empty() {
+            self.dim = dim;
+            self.display = display;
+        } else if self.dim != dim {
+            return Err(ValueError::DimensionMismatch);
+        } else if self.display.is_none() {
+            self.display = display;
+        }
+        self.values.push(number);
+        Ok(())
+    }
+
+    fn output(&self, value: f64) -> Result<Value, ValueError> {
+        Value::quantity(Number::real(value)?, self.dim, self.display.clone())
+    }
+}
+
+fn collect_real_series(
+    value: &Value,
+    expected: &'static str,
+    allow_matrix: bool,
+) -> Result<RealSeries, ValueError> {
+    let mut series = RealSeries::new(expected, allow_matrix);
+    match value {
+        Value::Vector(items) => {
+            for item in items {
+                series.push(item, expected)?;
+            }
         }
         Value::Matrix(matrix) => {
-            let mut data = Vec::with_capacity(matrix.data.len());
-            for item in &matrix.data {
-                let xv = real_scalar(item, "a real number")?;
-                data.push(Value::Number(Number::real(op(xv)?)?));
+            if !allow_matrix && matrix.rows != 1 && matrix.cols != 1 {
+                return Err(ValueError::TypeMismatch {
+                    expected: "a vector",
+                    found: ValueKind::Matrix,
+                });
             }
-            Value::matrix(matrix.rows, matrix.cols, data)
+            for item in &matrix.data {
+                series.push(item, expected)?;
+            }
         }
-        _ => {
-            let xv = real_scalar(x, "a real number")?;
-            Number::real(op(xv)?).map(Value::Number)
+        Value::Range(range) => {
+            for index in 0..range.len() {
+                series.push(&range.element(index)?, expected)?;
+            }
+        }
+        item => series.push(item, expected)?,
+    }
+    Ok(series)
+}
+
+fn series_x_argument(value: &Value, x: &RealSeries) -> Result<f64, ValueError> {
+    let mut single = RealSeries::new("a real number", false);
+    match value {
+        Value::Number(Number::Real(number)) => {
+            if !x.dim.is_dimensionless() && *number != 0.0 {
+                return Err(ValueError::DimensionMismatch);
+            }
+            Ok(*number)
+        }
+        Value::Bool(flag) => Ok(f64::from(u8::from(*flag))),
+        Value::Quantity(quantity) => {
+            if quantity.dim != x.dim {
+                return Err(ValueError::DimensionMismatch);
+            }
+            if quantity.is_point() {
+                return Err(ValueError::InvalidTemperatureOperation);
+            }
+            let Number::Real(number) = quantity.value else {
+                return Err(ValueError::TypeMismatch {
+                    expected: "a real quantity",
+                    found: ValueKind::Quantity,
+                });
+            };
+            Ok(number)
+        }
+        other => {
+            single.push(other, "a real number")?;
+            Ok(single.values[0])
         }
     }
 }
 
-fn map_complex_x<F>(x: &Value, op: F) -> Result<Value, ValueError>
+fn map_real_x_units<F>(
+    x_arg: &Value,
+    x_series: &RealSeries,
+    y_series: &RealSeries,
+    op: F,
+) -> Result<Value, ValueError>
 where
-    F: Fn(f64) -> Result<(f64, f64), ValueError>,
+    F: Fn(f64) -> Result<f64, ValueError>,
 {
-    let build = |xv: f64| -> Result<Value, ValueError> {
-        let (re, im) = op(xv)?;
-        Number::complex(re, im).map(Value::Number)
-    };
-    match x {
+    match x_arg {
         Value::Vector(items) => {
             let mut data = Vec::with_capacity(items.len());
             for item in items {
-                let xv = real_scalar(item, "a real number")?;
-                data.push(build(xv)?);
+                let xv = series_x_argument(item, x_series)?;
+                data.push(y_series.output(op(xv)?)?);
             }
             Value::vector(data)
         }
         Value::Matrix(matrix) => {
             let mut data = Vec::with_capacity(matrix.data.len());
             for item in &matrix.data {
-                let xv = real_scalar(item, "a real number")?;
-                data.push(build(xv)?);
+                let xv = series_x_argument(item, x_series)?;
+                data.push(y_series.output(op(xv)?)?);
             }
             Value::matrix(matrix.rows, matrix.cols, data)
         }
+        Value::Range(range) => {
+            let mut data = Vec::with_capacity(range.len());
+            for index in 0..range.len() {
+                let xv = series_x_argument(&range.element(index)?, x_series)?;
+                data.push(y_series.output(op(xv)?)?);
+            }
+            Value::vector(data)
+        }
         _ => {
-            let xv = real_scalar(x, "a real number")?;
-            build(xv)
+            let xv = series_x_argument(x_arg, x_series)?;
+            y_series.output(op(xv)?)
         }
     }
 }
@@ -124,8 +236,21 @@ fn builtin_linterp(args: &[Value]) -> Result<Value, ValueError> {
         [vx, vy, x] => (vx, vy, x),
         _ => return Err(wrong_arity("linterp", "3", args.len())),
     };
-    let vx = real_vector(vx_arg, "a real vector")?;
-    let vy = collect_complex_elements(vy_arg, false, "a real or complex vector")?;
+    let vx_series = collect_real_series(vx_arg, "a real vector", false)?;
+    let vx = vx_series.values.clone();
+    let has_quantity = matches!(vy_arg, Value::Vector(items) if items.iter().any(|v| matches!(v, Value::Quantity(_))))
+        || matches!(vy_arg, Value::Matrix(m) if m.data.iter().any(|v| matches!(v, Value::Quantity(_))))
+        || matches!(vy_arg, Value::Quantity(_));
+    let (vy, y_series) = if has_quantity {
+        let series = collect_real_series(vy_arg, "a real vector", false)?;
+        let values = series.values.iter().map(|x| (*x, 0.0)).collect();
+        (values, Some(series))
+    } else {
+        (
+            collect_complex_elements(vy_arg, false, "a real or complex vector")?,
+            None,
+        )
+    };
     if vx.len() != vy.len() {
         return Err(ValueError::InvalidArgument(
             "unequal vector dimensions".into(),
@@ -139,7 +264,52 @@ fn builtin_linterp(args: &[Value]) -> Result<Value, ValueError> {
     if vx.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(ValueError::InvalidArgument("must be increasing".into()));
     }
-    map_complex_x(x_arg, |xv| interpolate_linear(&vx, &vy, xv))
+    if let Some(y_series) = y_series {
+        return map_real_x_units(x_arg, &vx_series, &y_series, |xv| {
+            interpolate_linear(&vx, &vy, xv).map(|pair| pair.0)
+        });
+    }
+    map_complex_x_units(x_arg, &vx_series, |xv| interpolate_linear(&vx, &vy, xv))
+}
+
+fn map_complex_x_units<F>(x_arg: &Value, x_series: &RealSeries, op: F) -> Result<Value, ValueError>
+where
+    F: Fn(f64) -> Result<(f64, f64), ValueError>,
+{
+    let build = |xv: f64| -> Result<Value, ValueError> {
+        let (re, im) = op(xv)?;
+        Number::complex(re, im).map(Value::Number)
+    };
+    match x_arg {
+        Value::Vector(items) => {
+            let mut data = Vec::with_capacity(items.len());
+            for item in items {
+                let xv = series_x_argument(item, x_series)?;
+                data.push(build(xv)?);
+            }
+            Value::vector(data)
+        }
+        Value::Matrix(matrix) => {
+            let mut data = Vec::with_capacity(matrix.data.len());
+            for item in &matrix.data {
+                let xv = series_x_argument(item, x_series)?;
+                data.push(build(xv)?);
+            }
+            Value::matrix(matrix.rows, matrix.cols, data)
+        }
+        Value::Range(range) => {
+            let mut data = Vec::with_capacity(range.len());
+            for index in 0..range.len() {
+                let xv = series_x_argument(&range.element(index)?, x_series)?;
+                data.push(build(xv)?);
+            }
+            Value::vector(data)
+        }
+        _ => {
+            let xv = series_x_argument(x_arg, x_series)?;
+            build(xv)
+        }
+    }
 }
 
 fn interpolate_linear(vx: &[f64], vy: &[(f64, f64)], x: f64) -> Result<(f64, f64), ValueError> {
@@ -176,13 +346,55 @@ pub(crate) enum SplineKind {
     Parabolic,
 }
 
+fn spline_kind_code(kind: SplineKind) -> f64 {
+    match kind {
+        SplineKind::Linear => 0.0,
+        SplineKind::Parabolic => 1.0,
+        SplineKind::Cubic => 2.0,
+    }
+}
+
 fn builtin_spline(args: &[Value], kind: SplineKind, name: &str) -> Result<Value, ValueError> {
     let (vx_arg, vy_arg) = match args {
         [vx, vy] => (vx, vy),
         _ => return Err(wrong_arity(name, "2", args.len())),
     };
-    let vx = real_vector(vx_arg, "a real vector")?;
-    let vy = real_vector(vy_arg, "a real vector")?;
+    // Two-dimensional grid splines: vx is a 2-column (or 2-row) matrix of
+    // axis coordinates and vy is a matrix of grid values.
+    if let (Value::Matrix(vx_matrix), Value::Matrix(vy_matrix)) = (vx_arg, vy_arg)
+        && ((vx_matrix.cols == 2 && vx_matrix.rows > 1)
+            || (vx_matrix.rows == 2 && vx_matrix.cols > 1))
+        && vy_matrix.rows > 1
+        && vy_matrix.cols > 1
+    {
+        let axes = grid_axes(vx_matrix)?;
+        let grid = grid_values(vy_matrix)?;
+        if axes.0.len() != grid.len()
+            || axes.1.len() != grid.first().map_or(0, Vec::len)
+            || grid.iter().any(|row| row.len() != axes.1.len())
+        {
+            return Err(ValueError::InvalidArgument(
+                "unequal vector dimensions".into(),
+            ));
+        }
+        if axes.0.windows(2).any(|pair| pair[0] >= pair[1])
+            || axes.1.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(ValueError::InvalidArgument(
+                "x values must be in ascending order".into(),
+            ));
+        }
+        return real_vector_value(vec![
+            6.0,
+            spline_kind_code(kind),
+            axes.0.len() as f64,
+            axes.1.len() as f64,
+        ]);
+    }
+    let vx_series = collect_real_series(vx_arg, "a real vector", false)?;
+    let vy_series = collect_real_series(vy_arg, "a real vector", false)?;
+    let vx = vx_series.values.clone();
+    let vy = vy_series.values.clone();
     same_length(&vx, &vy)?;
     if vx.len() < 2 {
         return Err(ValueError::InvalidArgument(
@@ -200,13 +412,37 @@ fn builtin_spline(args: &[Value], kind: SplineKind, name: &str) -> Result<Value,
     let mut vs = vec![0.0; n + 3];
     vs[0] = 0.0;
     vs[1] = 3.0;
-    vs[2] = match kind {
-        SplineKind::Linear => 0.0,
-        SplineKind::Parabolic => 1.0,
-        SplineKind::Cubic => 2.0,
-    };
+    vs[2] = spline_kind_code(kind);
     vs[3..3 + n].copy_from_slice(&second);
     real_vector_value(vs)
+}
+
+/// Axis coordinates from a Mathcad 2D spline coordinate matrix.
+fn grid_axes(matrix: &crate::value::Matrix) -> Result<(Vec<f64>, Vec<f64>), ValueError> {
+    let mut first = RealSeries::new("a real vector", true);
+    let mut second = RealSeries::new("a real vector", true);
+    if matrix.cols == 2 {
+        for row in 0..matrix.rows {
+            first.push(&matrix.data[row * 2], "a real vector")?;
+            second.push(&matrix.data[row * 2 + 1], "a real vector")?;
+        }
+    } else {
+        for col in 0..matrix.cols {
+            first.push(&matrix.data[col], "a real vector")?;
+            second.push(&matrix.data[matrix.cols + col], "a real vector")?;
+        }
+    }
+    Ok((first.values, second.values))
+}
+
+fn grid_values(matrix: &crate::value::Matrix) -> Result<Vec<Vec<f64>>, ValueError> {
+    let mut grid = vec![Vec::with_capacity(matrix.cols); matrix.rows];
+    for (index, item) in matrix.data.iter().enumerate() {
+        let mut series = RealSeries::new("a real number", true);
+        series.push(item, "a real number")?;
+        grid[index / matrix.cols].push(series.values[0]);
+    }
+    Ok(grid)
 }
 
 pub(crate) fn spline_second_derivatives(
@@ -425,10 +661,10 @@ fn builtin_bspline(args: &[Value]) -> Result<Value, ValueError> {
         [vx, vy, u, n] => (vx, vy, u, n),
         _ => return Err(wrong_arity("bspline", "4", args.len())),
     };
-    let vx = real_vector(vx_arg, "a real vector")?;
-    let vy = real_vector(vy_arg, "a real vector")?;
+    let vx = collect_real_series(vx_arg, "a real vector", false)?.values;
+    let vy = collect_real_series(vy_arg, "a real vector", false)?.values;
     same_length(&vx, &vy)?;
-    let u = real_vector(u_arg, "a real vector")?;
+    let u = collect_real_series(u_arg, "a real vector", false)?.values;
     let degree = real_integer(degree_arg)?;
     if !(1..=3).contains(&degree) {
         return Err(ValueError::InvalidArgument(
@@ -506,9 +742,52 @@ fn builtin_interp(args: &[Value]) -> Result<Value, ValueError> {
         [vs, vx, vy, x] => (vs, vx, vy, x),
         _ => return Err(wrong_arity("interp", "4", args.len())),
     };
-    let vs = real_vector(vs_arg, "a vector")?;
-    let vx = real_vector(vx_arg, "a real vector")?;
-    let vy = real_vector(vy_arg, "a real vector")?;
+    let vs_series = collect_real_series(vs_arg, "a vector", false)?;
+    let vs = vs_series.values;
+    // Two-dimensional grid spline descriptor [6, kind, rows, cols].
+    if vs.len() == 4 && vs[0] == 6.0 {
+        let kind = match vs[1] {
+            0.0 => SplineKind::Linear,
+            1.0 => SplineKind::Parabolic,
+            2.0 => SplineKind::Cubic,
+            _ => {
+                return Err(ValueError::InvalidArgument(
+                    "invalid spline interpolation vector".into(),
+                ));
+            }
+        };
+        let (vx_matrix, vy_matrix) = match (vx_arg, vy_arg) {
+            (Value::Matrix(vx), Value::Matrix(vy)) => (vx, vy),
+            _ => {
+                return Err(ValueError::InvalidArgument(
+                    "invalid spline interpolation vector".into(),
+                ));
+            }
+        };
+        let (ax0, ax1) = grid_axes(vx_matrix)?;
+        let grid = grid_values(vy_matrix)?;
+        if ax0.len() != vs[2] as usize
+            || ax1.len() != vs[3] as usize
+            || grid.len() != ax0.len()
+            || grid.iter().any(|row| row.len() != ax1.len())
+        {
+            return Err(ValueError::InvalidArgument(
+                "invalid spline interpolation vector".into(),
+            ));
+        }
+        return map_grid_query(x_arg, &RealSeries::new("a real vector", true), |point| {
+            if point.len() != 2 {
+                return Err(ValueError::InvalidArgument(
+                    "two-dimensional interp expects a 2 element query".into(),
+                ));
+            }
+            eval_grid_spline(&ax0, &ax1, &grid, kind, point[0], point[1])
+        });
+    }
+    let vx_series = collect_real_series(vx_arg, "a real vector", false)?;
+    let vy_series = collect_real_series(vy_arg, "a real vector", false)?;
+    let vx = vx_series.values.clone();
+    let vy = vy_series.values.clone();
     same_length(&vx, &vy)?;
     if vx.is_empty() {
         return Err(ValueError::InvalidArgument(
@@ -525,7 +804,9 @@ fn builtin_interp(args: &[Value]) -> Result<Value, ValueError> {
             ));
         }
         let second = &vs[3..3 + n];
-        return map_real_x(x_arg, |x| eval_cubic_spline(&vx, &vy, second, x));
+        return map_real_x_units(x_arg, &vx_series, &vy_series, |x| {
+            eval_cubic_spline(&vx, &vy, second, x)
+        });
     }
     // Loess descriptor: [1.0, span, ...padding to length(vx) + 3].
     if vs.len() == n + 3 && vs[0] == 1.0 {
@@ -533,7 +814,9 @@ fn builtin_interp(args: &[Value]) -> Result<Value, ValueError> {
         if span <= 0.0 {
             return Err(ValueError::InvalidArgument("span must be positive".into()));
         }
-        return map_real_x(x_arg, |x| loess_eval(&vx, &vy, span, x));
+        return map_real_x_units(x_arg, &vx_series, &vy_series, |x| {
+            loess_eval(&vx, &vy, span, x)
+        });
     }
     // Flat adaptation of the nested B-spline descriptor: [4.0, degree, knot_len,
     // coeff_count, knots..., coeffs...].
@@ -562,7 +845,9 @@ fn builtin_interp(args: &[Value]) -> Result<Value, ValueError> {
         }
         let knots = &vs[4..4 + knot_len];
         let coeffs = &vs[4 + knot_len..4 + knot_len + coeff_count];
-        return map_real_x(x_arg, |x| eval_bspline(knots, coeffs, p, x));
+        return map_real_x_units(x_arg, &vx_series, &vy_series, |x| {
+            eval_bspline(knots, coeffs, p, x)
+        });
     }
     // Polynomial regression descriptor from regress(): [3.0, 3.0, degree, c0..ck].
     if vs.len() >= 4 && vs[0] == 3.0 && vs[1] == 3.0 {
@@ -572,13 +857,41 @@ fn builtin_interp(args: &[Value]) -> Result<Value, ValueError> {
                 "invalid regression interpolation vector".into(),
             ));
         }
+        // Multivariate regression query: vx is a matrix of coordinates and
+        // x_arg is the query point vector.
+        if let Value::Matrix(vx_matrix) = vx_arg
+            && vx_matrix.cols > 1
+        {
+            let terms =
+                multivariate_term_count(vx_matrix.cols, degree as usize).ok_or_else(|| {
+                    ValueError::InvalidArgument("invalid regression interpolation vector".into())
+                })?;
+            if vs.len() != 3 + terms {
+                return Err(ValueError::InvalidArgument(
+                    "invalid regression interpolation vector".into(),
+                ));
+            }
+            let coeffs = &vs[3..];
+            return map_multivariate_query(x_arg, &vy_series, |point| {
+                if point.len() != vx_matrix.cols {
+                    return Err(ValueError::InvalidArgument(
+                        "regression query dimension does not match data".into(),
+                    ));
+                }
+                eval_multivariate_polynomial(
+                    &multivariate_exponents(vx_matrix.cols, degree as usize)?,
+                    coeffs,
+                    &point,
+                )
+            });
+        }
         if vs.len() != 4 + degree as usize {
             return Err(ValueError::InvalidArgument(
                 "invalid regression interpolation vector".into(),
             ));
         }
         let coeffs = &vs[3..];
-        return map_real_x(x_arg, |x| {
+        return map_real_x_units(x_arg, &vx_series, &vy_series, |x| {
             let mut value = 0.0;
             for coeff in coeffs.iter().rev() {
                 value = value * x + *coeff;
@@ -592,8 +905,8 @@ fn builtin_interp(args: &[Value]) -> Result<Value, ValueError> {
     }
     if vs.len() <= n && !vs.is_empty() {
         // Raw polynomial coefficient vector fallback.
-        let coeffs = vs;
-        return map_real_x(x_arg, |x| {
+        let coeffs = &vs;
+        return map_real_x_units(x_arg, &vx_series, &vy_series, |x| {
             let mut value = 0.0;
             for coeff in coeffs.iter().rev() {
                 value = value * x + *coeff;
@@ -608,6 +921,172 @@ fn builtin_interp(args: &[Value]) -> Result<Value, ValueError> {
     Err(ValueError::InvalidArgument(
         "unrecognised interpolation vector".into(),
     ))
+}
+
+/// Evaluate a two-dimensional tensor-product spline from axis vectors and grid.
+fn eval_grid_spline(
+    ax0: &[f64],
+    ax1: &[f64],
+    grid: &[Vec<f64>],
+    kind: SplineKind,
+    q0: f64,
+    q1: f64,
+) -> Result<f64, ValueError> {
+    let mut column = Vec::with_capacity(grid.len());
+    for row in grid {
+        let second = spline_second_derivatives(ax1, row, kind)?;
+        column.push(eval_cubic_spline(ax1, row, &second, q1)?);
+    }
+    let second = spline_second_derivatives(ax0, &column, kind)?;
+    eval_cubic_spline(ax0, &column, &second, q0)
+}
+
+fn map_grid_query<F>(x_arg: &Value, x_series: &RealSeries, op: F) -> Result<Value, ValueError>
+where
+    F: Fn(&[f64]) -> Result<f64, ValueError>,
+{
+    let point_of = |value: &Value| -> Result<Vec<f64>, ValueError> {
+        let values = match value {
+            Value::Vector(items) => items.to_vec(),
+            Value::Matrix(matrix) if matrix.cols == 1 || matrix.rows == 1 => matrix.data.clone(),
+            other => vec![other.clone()],
+        };
+        let mut point = Vec::with_capacity(values.len());
+        for item in values {
+            point.push(series_x_argument(&item, x_series)?);
+        }
+        Ok(point)
+    };
+    match x_arg {
+        Value::Vector(items) => {
+            let mut data = Vec::with_capacity(items.len());
+            for item in items {
+                let point = point_of(item)?;
+                data.push(Value::Number(Number::real(op(&point)?)?));
+            }
+            Value::vector(data)
+        }
+        Value::Matrix(matrix) if matrix.cols == 1 || matrix.rows == 1 => {
+            let point = point_of(x_arg)?;
+            Number::real(op(&point)?).map(Value::Number)
+        }
+        Value::Matrix(matrix) => {
+            let mut data = Vec::with_capacity(matrix.data.len());
+            for item in &matrix.data {
+                let point = point_of(item)?;
+                data.push(Value::Number(Number::real(op(&point)?)?));
+            }
+            Value::matrix(matrix.rows, matrix.cols, data)
+        }
+        _ => {
+            let point = point_of(x_arg)?;
+            Number::real(op(&point)?).map(Value::Number)
+        }
+    }
+}
+
+fn map_multivariate_query<F>(
+    x_arg: &Value,
+    y_series: &RealSeries,
+    op: F,
+) -> Result<Value, ValueError>
+where
+    F: Fn(Vec<f64>) -> Result<f64, ValueError>,
+{
+    let point_of = |value: &Value| -> Result<Vec<f64>, ValueError> {
+        let series = collect_real_series(value, "a real number", true)?;
+        if !matches!(value, Value::Vector(_) | Value::Matrix(_)) {
+            return Err(ValueError::TypeMismatch {
+                expected: "a vector",
+                found: value.kind(),
+            });
+        }
+        Ok(series.values)
+    };
+    match x_arg {
+        Value::Vector(_) | Value::Matrix(_) => {
+            // A query vector [x; y] is one point; a matrix with more columns
+            // would be a list of points only when each column matches.
+            let point = point_of(x_arg)?;
+            y_series.output(op(point)?)
+        }
+        _ => {
+            let series = collect_real_series(x_arg, "a real number", false)?;
+            y_series.output(op(series.values)?)
+        }
+    }
+}
+
+fn multivariate_term_count(variables: usize, degree: usize) -> Option<usize> {
+    if variables == 0 || degree == 0 {
+        return None;
+    }
+    let mut count = 1usize;
+    for k in 1..=degree {
+        let numerator = (variables + k - 1) as u128;
+        // C(variables + k - 1, k)
+        let mut combination = 1u128;
+        for i in 1..=k as u128 {
+            combination = combination.checked_mul(numerator - i + 1)?.checked_div(i)?;
+        }
+        count = count.checked_add(usize::try_from(combination).ok()?)?;
+    }
+    Some(count)
+}
+
+fn multivariate_exponents(variables: usize, degree: usize) -> Result<Vec<Vec<usize>>, ValueError> {
+    fn extend(
+        variables: usize,
+        remaining: usize,
+        current: &mut Vec<usize>,
+        out: &mut Vec<Vec<usize>>,
+    ) {
+        if current.len() == variables {
+            if remaining == 0 {
+                out.push(current.clone());
+            }
+            return;
+        }
+        for power in (0..=remaining).rev() {
+            current.push(power);
+            extend(variables, remaining - power, current, out);
+            current.pop();
+        }
+    }
+    let mut out = Vec::new();
+    for total in (1..=degree).rev() {
+        // Terms are ordered highest degree first, with earlier variables
+        // taking larger exponents, so a degree-1 plane is [x, y, 1].
+        let mut current = Vec::with_capacity(variables);
+        extend(variables, total, &mut current, &mut out);
+    }
+    out.push(vec![0; variables]);
+    Ok(out)
+}
+
+fn eval_multivariate_polynomial(
+    exponents: &[Vec<usize>],
+    coefficients: &[f64],
+    point: &[f64],
+) -> Result<f64, ValueError> {
+    if exponents.len() != coefficients.len() {
+        return Err(ValueError::InvalidArgument(
+            "invalid regression interpolation vector".into(),
+        ));
+    }
+    let mut sum = 0.0;
+    for (exponent, coefficient) in exponents.iter().zip(coefficients) {
+        let mut term = *coefficient;
+        for (variable, power) in point.iter().zip(exponent) {
+            term *= variable.powi(*power as i32);
+        }
+        sum += term;
+    }
+    if sum.is_finite() {
+        Ok(sum)
+    } else {
+        Err(ValueError::NonFiniteResult)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -672,15 +1151,60 @@ fn builtin_regress(args: &[Value]) -> Result<Value, ValueError> {
         [vx, vy, k] => (vx, vy, k),
         _ => return Err(wrong_arity("regress", "3", args.len())),
     };
-    let vx = real_vector(vx_arg, "a real vector")?;
-    let vy = real_vector(vy_arg, "a real vector")?;
-    same_length(&vx, &vy)?;
     let degree = real_integer(degree_arg)?;
     if degree < 1 {
         return Err(ValueError::InvalidArgument(
             "must be positive integer".into(),
         ));
     }
+    let vy_series = collect_real_series(vy_arg, "a real vector", true)?;
+    let vy = vy_series.values.clone();
+    // Matrix vx: each column is an independent variable (multivariate
+    // polynomial regression, e.g. a planar fit for two columns).
+    if let Value::Matrix(vx_matrix) = vx_arg
+        && vx_matrix.cols > 1
+        && vx_matrix.rows > 1
+    {
+        let rows = vx_matrix.rows;
+        let variables = vx_matrix.cols;
+        if vy.len() != rows {
+            return Err(ValueError::InvalidArgument(
+                "unequal vector dimensions".into(),
+            ));
+        }
+        let mut columns = vec![Vec::with_capacity(rows); variables];
+        for (index, item) in vx_matrix.data.iter().enumerate() {
+            let mut series = RealSeries::new("a real number", true);
+            series.push(item, "a real number")?;
+            columns[index % variables].push(series.values[0]);
+        }
+        let exponents = multivariate_exponents(variables, degree as usize)?;
+        let terms = exponents.len();
+        if rows < terms {
+            return Err(ValueError::InvalidArgument(
+                "There must be at least as many data points as parameters".into(),
+            ));
+        }
+        let mut matrix = vec![vec![0.0; terms]; rows];
+        for (row, cells) in matrix.iter_mut().enumerate() {
+            for (col, exponent) in exponents.iter().enumerate() {
+                let mut value = 1.0;
+                for (variable, power) in exponent.iter().enumerate() {
+                    value *= columns[variable][row].powi(*power as i32);
+                }
+                cells[col] = value;
+            }
+        }
+        let coeffs = least_squares(&matrix, &vy)?;
+        let mut vs = Vec::with_capacity(coeffs.len() + 3);
+        vs.push(3.0);
+        vs.push(3.0);
+        vs.push(degree as f64);
+        vs.extend_from_slice(&coeffs);
+        return real_vector_value(vs);
+    }
+    let vx = collect_real_series(vx_arg, "a real vector", false)?.values;
+    same_length(&vx, &vy)?;
     let terms = degree as usize + 1;
     if vx.len() < terms {
         return Err(ValueError::InvalidArgument(

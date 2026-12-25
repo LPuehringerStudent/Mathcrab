@@ -276,6 +276,11 @@ fn constant_and_unit_aliases_agree() {
     }
     assert_eq!(lookup_constant("ε₀"), lookup_constant("ε_0"));
     assert_eq!(lookup_constant("Φ₀"), lookup_constant("Φ_0"));
+    // Flat rich-text spellings of subscripted constants (Glossary.mcdx).
+    assert_eq!(lookup_constant("NA"), lookup_constant("N_A"));
+    assert_eq!(lookup_constant("ec"), lookup_constant("e_c"));
+    assert_eq!(lookup_constant("R_"), lookup_constant("R_∞"));
+    assert_eq!(lookup_constant("R∞"), lookup_constant("R_∞"));
     for unknown in ["", ".", "x.1", "N.B", "N.", "in", "kN_A"] {
         assert_eq!(dotted_constant_name(unknown), None, "{unknown}");
         assert_eq!(lookup_constant(unknown), None, "{unknown}");
