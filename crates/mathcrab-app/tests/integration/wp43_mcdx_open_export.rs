@@ -109,7 +109,7 @@ fn synthetic_mcdx() -> Vec<u8> {
       <math><ml:define><ml:id>x</ml:id><ml:real>6</ml:real></ml:define></math>
     </region>
     <region region-id="1" top="54" left="9">
-      <math><ml:apply><ml:mult/><ml:id>x</ml:id><ml:real>7</ml:real></ml:apply></math>
+      <math><ml:eval><ml:apply><ml:mult/><ml:id>x</ml:id><ml:real>7</ml:real></ml:apply></ml:eval></math>
     </region>
     <region region-id="2" top="90" left="9">
       <text><FlowDocument xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
