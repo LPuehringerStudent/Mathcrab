@@ -606,6 +606,7 @@ pub const PLOT_TICK_FORMATS: &[(PlotTickFormat, &str)] = &[
 /// Places of the legend; `None` hides it.
 pub const PLOT_LEGENDS: &[(Option<PlotLegendPosition>, &str)] = &[
     (None, "No legend"),
+    (Some(PlotLegendPosition::Below), "Below"),
     (Some(PlotLegendPosition::TopLeft), "Top left"),
     (Some(PlotLegendPosition::TopRight), "Top right"),
     (Some(PlotLegendPosition::BottomLeft), "Bottom left"),

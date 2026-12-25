@@ -681,18 +681,18 @@ fn matrix_geometry_and_edge_cases() {
             assert_close(node.row_heights[1].0, 12.0, 1e-4);
             assert_close(node.row_baselines[0].0, 9.6, 1e-4);
             assert_close(node.column_gap.0, 9.6, 1e-5);
-            assert_close(node.row_gap.0, 4.8, 1e-5);
+            assert_close(node.row_gap.0, 0.75, 1e-5);
         }
         other => panic!("expected Matrix, got {other:?}"),
     }
-    // Width: 21.6 + 14.4 + 9.6 = 45.6. Height: 12 + 12 + 4.8 = 28.8.
-    // Baseline: 14.4 + (9.6 - 6), centring the grid on the math axis.
-    assert_metrics(&matrix, 45.6, 28.8, 18.0);
+    // Width: 21.6 + 14.4 + 9.6 = 45.6. Height: 12 + 12 + 0.75 = 24.75.
+    // Baseline: 12.375 + (9.6 - 6), centring the grid on the math axis.
+    assert_metrics(&matrix, 45.6, 24.75, 15.975);
     assert_invariants(&matrix);
 
     let jagged = vec![vec![cell(1.0), cell(22.0)], vec![cell(333.0)]];
     let jagged_matrix = layout_matrix(&jagged, &style);
-    assert_metrics(&jagged_matrix, 45.6, 28.8, 18.0);
+    assert_metrics(&jagged_matrix, 45.6, 24.75, 15.975);
     match &jagged_matrix {
         LayoutBox::Matrix(node) => {
             assert_eq!(node.rows.len(), 2);

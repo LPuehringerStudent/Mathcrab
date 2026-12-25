@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IterationBounds,
     LimitDirection, LogicalOp, NameLabel, NumericEval, ProgramStep, Statement, SymbolicKeyword,
-    literal_subscript,
+    literal_identifier_text, literal_subscript,
 };
 
 use crate::geometry::{Baseline, Height, Metrics, Width};
@@ -78,7 +78,8 @@ pub struct LayoutStyle {
     pub radical_rule_thickness: f32,
     /// Horizontal gap between matrix columns, in em (default `0.8`).
     pub matrix_column_gap: f32,
-    /// Vertical gap between matrix rows, in em (default `0.4`).
+    /// Vertical gap between matrix rows, in em (default `0.0625`, Mathcad
+    /// Prime's one-DIP matrix row spacing at the 12 pt math size).
     pub matrix_row_gap: f32,
     /// Draw identifiers in italic (default `true`).
     pub italic_identifiers: bool,
@@ -100,7 +101,7 @@ impl Default for LayoutStyle {
             radical_sign_width: 0.7,
             radical_rule_thickness: 0.06,
             matrix_column_gap: 0.8,
-            matrix_row_gap: 0.4,
+            matrix_row_gap: 0.0625,
             italic_identifiers: true,
         }
     }
@@ -641,7 +642,8 @@ fn layout_identifier(
         None => TextStyle::for_role(TextRole::Variable, style.italic_identifiers),
     };
     let part = |text: &str, font_size: f32| {
-        let mut run = text_run(text.into(), font_size, text_style, shaper, None);
+        let visible = literal_identifier_text(text).into_owned();
+        let mut run = text_run(visible.into(), font_size, text_style, shaper, None);
         run.label = label;
         LayoutBox::Text(run)
     };

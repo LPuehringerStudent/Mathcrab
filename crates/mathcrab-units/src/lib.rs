@@ -914,6 +914,14 @@ const UNITS: &[UnitDef] = &[
         prefixable: false,
         affine: false,
     },
+    UnitDef {
+        symbol: "%",
+        name: "percent",
+        factor: 0.01,
+        dim: Dimension::DIMENSIONLESS,
+        prefixable: false,
+        affine: false,
+    },
     // --- imperial / US customary -------------------------------------
     UnitDef {
         symbol: "in",

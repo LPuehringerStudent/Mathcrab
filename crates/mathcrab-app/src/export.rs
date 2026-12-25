@@ -842,16 +842,25 @@ fn draw_rich_text_region(
             skip_caret_stops: true,
         },
     );
+    // Mathcad anchors rich-text regions at the first line's baseline
+    // (`RichTextBase.VerticalAlignmentOffset = -Baseline`), so the text block
+    // shifts up by its first-line baseline instead of starting at the region top.
+    let draw_origin = Point {
+        x: content_origin.x,
+        y: content_origin.y
+            - REGION_PADDING
+            - layout.lines.first().map_or(0.0, |line| line.baseline),
+    };
     // On a dark block only the underline marks a link.
     let link_color = math_ink.unwrap_or(COLORS.link);
     for line in &layout.lines {
-        let baseline = content_origin.y + line.baseline;
+        let baseline = draw_origin.y + line.baseline;
         if let Some(marker) = &line.marker {
             draw_styled_pdf_text(
                 surface,
                 fonts,
                 StyledTextSpec {
-                    x: content_origin.x + marker.x,
+                    x: draw_origin.x + marker.x,
                     baseline,
                     text: &marker.text,
                     family: None,
@@ -875,8 +884,8 @@ fn draw_rich_text_region(
                     if text.is_empty() {
                         continue;
                     }
-                    let x = content_origin.x + segment.x;
-                    let segment_baseline = content_origin.y + segment.baseline;
+                    let x = draw_origin.x + segment.x;
+                    let segment_baseline = draw_origin.y + segment.baseline;
                     let visual_width = segment.visual_width();
                     // Background highlight rectangle.
                     if let Some(highlight) = style.highlight.as_deref()
@@ -976,9 +985,9 @@ fn draw_rich_text_region(
                         &MathFontShaper,
                         LayoutOptions::with_unit_predicate(&unit_pred),
                     );
-                    let math_top = content_origin.y + segment.baseline - layout_box.baseline().0;
+                    let math_top = draw_origin.y + segment.baseline - layout_box.baseline().0;
                     let math_origin = Point {
-                        x: content_origin.x + segment.x + EMBEDDED_MATH_PAD_X,
+                        x: draw_origin.x + segment.x + EMBEDDED_MATH_PAD_X,
                         y: math_top,
                     };
                     let ops = layout_to_draw_ops(&layout_box, math_origin);
@@ -994,7 +1003,7 @@ fn draw_rich_text_region(
                                 fonts,
                                 TextRunSpec {
                                     x: result_x,
-                                    baseline: content_origin.y + segment.baseline,
+                                    baseline: draw_origin.y + segment.baseline,
                                     text: result,
                                     font_size: TEXT_FONT_SIZE,
                                     italic: false,
@@ -1009,7 +1018,7 @@ fn draw_rich_text_region(
                         } else {
                             let combined =
                                 embedded_result_layout(result, &math_style, &MathFontShaper);
-                            let baseline = content_origin.y + segment.baseline;
+                            let baseline = draw_origin.y + segment.baseline;
                             let origin = Point {
                                 x: result_x,
                                 y: baseline - combined.baseline().0,
@@ -1520,7 +1529,16 @@ fn draw_region(
                 budget.record_op()?;
                 fill_rect(surface, line, ink.unwrap_or(COLORS.ink));
             }
-            let ops = math_layout_to_draw_ops(layout, &style, content_origin);
+            // Mathcad anchors a math region at its baseline (`VerticalAlignmentOffset
+            // = -TextBaselineOffset`), not at the top of its layout box.  Placing the
+            // body baseline on `region.pos.y` keeps matrices, fractions and their
+            // region boxes at the same Y coordinate as Mathcad Prime.
+            let body_baseline = finite_or_zero(layout.body.metrics().baseline.0);
+            let math_origin = Point {
+                x: content_origin.x,
+                y: pos_y - body_baseline,
+            };
+            let ops = math_layout_to_draw_ops(layout, &style, math_origin);
             for op in &ops {
                 draw_math_op(surface, fonts, op, Some(look), ink, budget)?;
             }
@@ -1537,9 +1555,9 @@ fn draw_region(
                         let clean = raw.strip_prefix("= ").unwrap_or(&raw);
                         let result_layout = formatted_result_layout(clean, &style, &shaper);
                         let combined = layout_equals_result(result_layout, &style, &shaper);
-                        let result_baseline = content_origin.y + baseline;
+                        let result_baseline = math_origin.y + baseline;
                         let result_origin = Point {
-                            x: content_origin.x + origin.x,
+                            x: math_origin.x + origin.x,
                             y: result_baseline - combined.baseline().0,
                         };
                         for op in layout_to_draw_ops(&combined, result_origin) {
@@ -1582,7 +1600,9 @@ fn draw_region(
                     continue;
                 }
                 let line_text = &text[line.start..line.end];
-                let line_top = content_origin.y + geometry.line_top(index);
+                // Text regions are baseline-anchored in Mathcad Prime, like math
+                // regions.  Line 0's baseline sits on the region Y coordinate.
+                let line_top = (pos_y - TEXT_FONT_SIZE * 0.8) + geometry.line_top(index);
                 draw_text_run(
                     surface,
                     fonts,
@@ -2218,7 +2238,6 @@ fn draw_document_region(
                     colors.text,
                 )?;
             }
-            stroke_rect(surface, Rect::new(x, y, width, height), 0.8, colors.border);
         }
         DocumentRegionKind::Table { table } => {
             let columns = table.columns.len().max(1);

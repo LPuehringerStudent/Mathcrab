@@ -2580,6 +2580,7 @@ fn build_region_display(
             } else if empty_source || effective_statement.is_none() {
                 placeholder_math_layout()
             } else {
+                let display_only = region.disable_calc;
                 let defined = order.names_at(region.id, region_statement(region, editor));
                 let statement = effective_statement
                     .take()
@@ -2598,7 +2599,9 @@ fn build_region_display(
                     chained_outcome: outcome.clone().filter(|_| chained),
                 };
                 let is_unit = |name: &str| {
-                    mathcrab_core::lookup_unit_info(name).is_some() && !defined.contains(name)
+                    !display_only
+                        && mathcrab_core::lookup_unit_info(name).is_some()
+                        && !defined.contains(name)
                 };
                 cache.math(region.id, inputs, &is_unit, |inputs, is_unit| {
                     math_layout(

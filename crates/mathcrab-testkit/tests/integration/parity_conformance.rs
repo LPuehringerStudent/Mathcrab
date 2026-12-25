@@ -467,6 +467,8 @@ fn conformance_worksheet() -> Worksheet {
                 list_kind: ListKind::Bullet,
                 indent_level: 2,
                 style_name: NamedTextStyle::Heading1,
+                left_indent_pt: 0.0,
+                text_indent_pt: 0.0,
             },
             vec![
                 InlineNode::Run {

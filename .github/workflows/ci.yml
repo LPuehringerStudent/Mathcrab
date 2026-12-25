@@ -45,6 +45,8 @@ jobs:
       - name: Install mold linker
         run: sudo apt-get update && sudo apt-get install -y mold
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
       - run: cargo clippy --workspace --all-targets
 
   test:
@@ -63,8 +65,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y mold
           echo "RUSTFLAGS=-D warnings -C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+      - name: Use lld-link on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          echo "RUSTFLAGS=-D warnings -C linker=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
+      - name: Run workspace tests (Linux, including doctests)
+        if: runner.os == 'Linux'
+        run: cargo test --workspace
+      - name: Run workspace tests (macOS/Windows)
+        if: runner.os != 'Linux'
+        run: cargo test --workspace --lib --bins --tests
 
   docs:
     name: docs
@@ -78,4 +92,6 @@ jobs:
       - name: Install mold linker
         run: sudo apt-get update && sudo apt-get install -y mold
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
       - run: cargo doc --workspace --no-deps

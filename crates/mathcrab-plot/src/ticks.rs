@@ -9,7 +9,12 @@ const EPS: f64 = 1.0e-12;
 /// Most digits after the decimal point of a tick value.
 pub const MAX_TICK_DECIMALS: u8 = 12;
 
-/// Compute a nice linear tick step (1, 2, or 5 times a power of ten).
+/// Compute a Mathcad-style linear tick step.
+///
+/// Prime's `AxisModel.CalculateBetterTickmarks` rounds the raw step
+/// `span / intervals` to the nearest half decade (`1`, `1.5`, `2`, ... times
+/// a power of ten), which yields clean steps such as `0.25` for a `0..2.5`
+/// range split into ten intervals.
 ///
 /// Returns `1.0` for non-finite or non-positive spans.
 pub fn nice_linear_step(span: f64, target_ticks: usize) -> f64 {
@@ -19,17 +24,13 @@ pub fn nice_linear_step(span: f64, target_ticks: usize) -> f64 {
     let target = target_ticks.max(1) as f64;
     let raw = span / target;
     let magnitude = 10f64.powf(raw.log10().floor());
-    let normalized = raw / magnitude;
-    let nice = if normalized <= 1.0 {
-        1.0
-    } else if normalized <= 2.0 {
-        2.0
-    } else if normalized <= 5.0 {
-        5.0
+    let unit = 0.5 * magnitude;
+    let step = (raw / unit).round_ties_even() * unit;
+    if step.is_finite() && step > 0.0 {
+        step
     } else {
-        10.0
-    };
-    nice * magnitude
+        magnitude
+    }
 }
 
 /// Generate nice linear ticks within `[min, max]`.

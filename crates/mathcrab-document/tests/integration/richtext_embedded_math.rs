@@ -226,6 +226,8 @@ fn rich_worksheet() -> (Worksheet, u64) {
                 list_kind: ListKind::Bullet,
                 indent_level: 2,
                 style_name: NamedTextStyle::Heading1,
+                left_indent_pt: 0.0,
+                text_indent_pt: 0.0,
             },
             vec![
                 InlineNode::run("Bold ", styled.clone()),
@@ -254,6 +256,8 @@ fn rich_worksheet() -> (Worksheet, u64) {
                 list_kind: ListKind::Numbered,
                 indent_level: 1,
                 style_name: NamedTextStyle::Title,
+                left_indent_pt: 0.0,
+                text_indent_pt: 0.0,
             },
             vec![
                 InlineNode::plain_run("See "),
@@ -283,6 +287,8 @@ fn rich_worksheet() -> (Worksheet, u64) {
                 list_kind: ListKind::None,
                 indent_level: 0,
                 style_name: NamedTextStyle::Heading3,
+                left_indent_pt: 0.0,
+                text_indent_pt: 0.0,
             },
             vec![],
         ),
@@ -591,6 +597,8 @@ fn rejects_malformed_font_family_and_paragraph_tokens() {
                     list_kind: ListKind::Numbered,
                     indent_level: MAX_INDENT_LEVEL,
                     style_name: NamedTextStyle::Heading2,
+                    left_indent_pt: 0.0,
+                    text_indent_pt: 0.0,
                 }
             );
         }

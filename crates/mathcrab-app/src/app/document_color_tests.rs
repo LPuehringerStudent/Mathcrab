@@ -417,8 +417,15 @@ fn canvas_and_pdf_paint_every_block_in_the_same_colors() {
                 "{name}: {what} only on screen, only in the PDF (screen {screen:?}, PDF {pdf:?})"
             );
         }
+        // A raster image is painted as an image XObject, so it has no PDF
+        // colour operators to compare against the canvas texture.
+        let raster_only = matches!(
+            &region.kind,
+            DocumentRegionKind::Image { content }
+                if matches!(content.source, ImageSource::Embedded { .. })
+        );
         assert!(
-            !pdf.text.is_empty() || !pdf.lines.is_empty(),
+            raster_only || !pdf.text.is_empty() || !pdf.lines.is_empty(),
             "{name}: nothing compared"
         );
     }

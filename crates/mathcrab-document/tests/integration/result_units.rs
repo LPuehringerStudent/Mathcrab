@@ -66,6 +66,18 @@ fn the_unit_is_saved_and_exported() {
 }
 
 #[test]
+fn percent_unit_override_is_imported_as_percent() {
+    let legacy = r#"<ml:unitOverride><ml:apply><ml:percent/><ml:real>1</ml:real></ml:apply></ml:unitOverride>"#;
+    let ident = r#"<ml:unitOverride><ml:id>%</ml:id></ml:unitOverride>"#;
+    for element in [legacy, ident] {
+        let worksheet = import_math(&format!(
+            "<ml:eval><ml:real>0.8310157</ml:real>{element}</ml:eval>"
+        ));
+        assert_eq!(worksheet.regions()[0].display_unit.as_deref(), Some("%"));
+    }
+}
+
+#[test]
 fn unit_expressions_as_text() {
     let text = |source: &str| unit_text(parse_statement(source).unwrap().expr());
     for (source, expected) in [

@@ -312,6 +312,63 @@ pub(crate) struct LayoutInfo {
     pub(crate) title_baseline: f64,
     /// True when the contour color bar width was reserved on the right.
     pub(crate) colorbar_reserved: bool,
+    /// Dedicated legend box below the X axis and tick labels, when the legend
+    /// is visible with [`LegendPosition::Below`].
+    pub(crate) legend_below: Option<Rect>,
+}
+
+/// Geometry shared by legend margin reservation and legend drawing.
+pub(crate) struct LegendGeometry {
+    pub(crate) font_size: f64,
+    pub(crate) metrics: TextMetrics,
+    pub(crate) row_height: f64,
+    pub(crate) sample_width: f64,
+    pub(crate) padding: f64,
+    pub(crate) box_width: f64,
+    pub(crate) box_height: f64,
+    pub(crate) count: usize,
+}
+
+impl LegendGeometry {
+    pub(crate) fn new(plot: &EvaluatedPlot, options: &PlotLayoutOptions) -> Option<Self> {
+        if !plot.legend.visible {
+            return None;
+        }
+        let entries: Vec<&str> = plot
+            .traces
+            .iter()
+            .filter_map(|trace| trace.name.as_deref())
+            .filter(|name| !name.is_empty())
+            .collect();
+        if entries.is_empty() {
+            return None;
+        }
+        let font_size = if plot.legend.font_size.is_finite() && plot.legend.font_size > 0.0 {
+            plot.legend.font_size
+        } else {
+            options.font_size
+        };
+        let metrics = measure_text("Ag", font_size);
+        let row_height = metrics.height + 4.0;
+        let sample_width = 18.0;
+        let padding = 6.0;
+        let text_width = entries
+            .iter()
+            .map(|name| measure_text(name, font_size).width)
+            .fold(0.0, f64::max);
+        let box_width = padding * 2.0 + sample_width + 6.0 + text_width;
+        let box_height = padding * 2.0 + row_height * entries.len() as f64;
+        Some(Self {
+            font_size,
+            metrics,
+            row_height,
+            sample_width,
+            padding,
+            box_width,
+            box_height,
+            count: entries.len(),
+        })
+    }
 }
 
 fn validate_layout_options(options: &PlotLayoutOptions) -> Result<(), PlotError> {
@@ -394,6 +451,16 @@ pub(crate) fn compute_layout(
     if x_label_height > 0.0 {
         bottom += options.label_gap + x_label_height;
     }
+    // Reserve a dedicated band below the tick labels and X-axis title for a
+    // visible `Below` legend.  This keeps the legend off the axis line and
+    // tick labels even on short plots.
+    let bottom_without_legend = bottom;
+    let legend_geometry = LegendGeometry::new(plot, options);
+    let legend_below_reserve = legend_geometry
+        .as_ref()
+        .filter(|_| plot.legend.position == LegendPosition::Below)
+        .map_or(0.0, |legend| legend.box_height + options.label_gap);
+    bottom += legend_below_reserve;
 
     if let Some(axis) = secondary_y {
         let tick_width = max_tick_width(axis, options.font_size);
@@ -472,11 +539,26 @@ pub(crate) fn compute_layout(
     } else {
         raw_area
     };
+    let legend_below = legend_geometry
+        .filter(|_| plot.legend.position == LegendPosition::Below)
+        .map(|legend| {
+            let left = (plot_area.x + (plot_area.width - legend.box_width) * 0.5)
+                .max(options.outer_margin)
+                .min(
+                    (options.width - options.outer_margin - legend.box_width)
+                        .max(options.outer_margin),
+                );
+            let top = plot_area.bottom()
+                + (bottom_without_legend - options.outer_margin)
+                + options.label_gap;
+            Rect::new(left, top, legend.box_width, legend.box_height)
+        });
     Ok(LayoutInfo {
         plot_area,
         title_metrics,
         title_baseline,
         colorbar_reserved,
+        legend_below,
     })
 }
 
@@ -1717,56 +1799,56 @@ fn draw_legend(
     options: &PlotLayoutOptions,
     ops: &mut Vec<PlotDrawOp>,
 ) {
-    if !plot.legend.visible {
+    let Some(legend) = LegendGeometry::new(plot, options) else {
         return;
-    }
+    };
     let entries: Vec<&EvaluatedTrace> = plot
         .traces
         .iter()
         .filter(|trace| trace.name.as_ref().is_some_and(|name| !name.is_empty()))
         .collect();
-    if entries.is_empty() {
-        return;
-    }
-    let font_size = if plot.legend.font_size.is_finite() && plot.legend.font_size > 0.0 {
-        plot.legend.font_size
-    } else {
-        options.font_size
-    };
-    let metrics = measure_text("Ag", font_size);
-    let row_height = metrics.height + 4.0;
-    let sample_width = 18.0;
-    let padding = 6.0;
-    let text_width = entries
-        .iter()
-        .filter_map(|trace| trace.name.as_deref())
-        .map(|name| measure_text(name, font_size).width)
-        .fold(0.0, f64::max);
-    let box_width = padding * 2.0 + sample_width + 6.0 + text_width;
-    let box_height = padding * 2.0 + row_height * entries.len() as f64;
     let margin = 6.0;
     let area = layout.plot_area;
-    let x = match plot.legend.position {
-        LegendPosition::TopRight | LegendPosition::BottomRight => area.right() - margin - box_width,
-        LegendPosition::TopLeft | LegendPosition::BottomLeft => area.left() + margin,
+    let rect = if plot.legend.position == LegendPosition::Below {
+        layout.legend_below.unwrap_or_else(|| {
+            Rect::new(
+                area.x,
+                area.bottom() + options.label_gap,
+                legend.box_width,
+                legend.box_height,
+            )
+        })
+    } else {
+        let x = match plot.legend.position {
+            LegendPosition::Below | LegendPosition::TopRight | LegendPosition::BottomRight => {
+                area.right() - margin - legend.box_width
+            }
+            LegendPosition::TopLeft | LegendPosition::BottomLeft => area.left() + margin,
+        };
+        let y = match plot.legend.position {
+            LegendPosition::Below | LegendPosition::TopRight | LegendPosition::TopLeft => {
+                area.top() + margin
+            }
+            LegendPosition::BottomRight | LegendPosition::BottomLeft => {
+                area.bottom() - margin - legend.box_height
+            }
+        };
+        Rect::new(x, y, legend.box_width, legend.box_height)
     };
-    let y = match plot.legend.position {
-        LegendPosition::TopRight | LegendPosition::TopLeft => area.top() + margin,
-        LegendPosition::BottomRight | LegendPosition::BottomLeft => {
-            area.bottom() - margin - box_height
-        }
-    };
-    let rect = Rect::new(x, y, box_width, box_height);
     ops.push(PlotDrawOp::Rect {
         rect,
         fill: plot.legend.background,
         stroke: Some(Stroke::new(plot.legend.border_color, 0.5, LineStyle::Solid)),
     });
-    for (index, trace) in entries.iter().enumerate() {
-        let row_top = y + padding + row_height * index as f64;
+    let font_size = legend.font_size;
+    let row_height = legend.row_height;
+    let padding = legend.padding;
+    let sample_width = legend.sample_width;
+    for (index, trace) in entries.iter().take(legend.count).enumerate() {
+        let row_top = rect.y + padding + row_height * index as f64;
         let center_y = row_top + row_height * 0.5;
-        let sample_start = Point::new(x + padding, center_y);
-        let sample_end = Point::new(x + padding + sample_width, center_y);
+        let sample_start = Point::new(rect.x + padding, center_y);
+        let sample_end = Point::new(rect.x + padding + sample_width, center_y);
         let stroke = Stroke::new(trace.color, trace.thickness, trace.line_style);
         let middle = Point::new((sample_start.x + sample_end.x) * 0.5, center_y);
         if matches!(
@@ -1774,10 +1856,13 @@ fn draw_legend(
             TraceStyle::Column | TraceStyle::Bar | TraceStyle::Box
         ) && plot.kind == PlotKind::Xy
         {
-            let size = metrics.height * 0.7;
-            let rect = Rect::new(middle.x - size * 0.5, middle.y - size * 0.5, size, size);
+            let size = legend.metrics.height * 0.7;
+            let swatch = Rect::new(middle.x - size * 0.5, middle.y - size * 0.5, size, size);
             let color = trace.color;
-            ops.push(PlotDrawOp::Bar { rect, color });
+            ops.push(PlotDrawOp::Bar {
+                rect: swatch,
+                color,
+            });
         } else {
             if trace.line_style != LineStyle::None {
                 ops.push(PlotDrawOp::Line {

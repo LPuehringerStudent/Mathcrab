@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use mathcrab_document::{Position, RegionKind, Worksheet};
 
 use crate::document_regions::{
-    MIN_IMAGE_SIZE_PT, TABLE_HEADER_HEIGHT_PT, TABLE_UNIT_HEIGHT_PT, solve_block_size, table_size,
+    TABLE_HEADER_HEIGHT_PT, TABLE_UNIT_HEIGHT_PT, solve_block_size, table_size,
 };
 use crate::domain::Size as DisplaySize;
 
@@ -94,12 +94,12 @@ pub fn default_bounds_map(worksheet: &Worksheet) -> BTreeMap<u64, DisplaySize> {
             RegionKind::Image(content) => worksheet
                 .region_size(region.id)
                 .map(|size| DisplaySize {
-                    width: size.width.max(MIN_IMAGE_SIZE_PT),
-                    height: size.height.max(MIN_IMAGE_SIZE_PT),
+                    width: size.width.max(0.1),
+                    height: size.height.max(0.1),
                 })
                 .unwrap_or(DisplaySize {
-                    width: content.display_width.max(MIN_IMAGE_SIZE_PT),
-                    height: content.display_height.max(MIN_IMAGE_SIZE_PT),
+                    width: content.display_width.max(0.1),
+                    height: content.display_height.max(0.1),
                 }),
             RegionKind::Table(table) => worksheet
                 .region_size(region.id)

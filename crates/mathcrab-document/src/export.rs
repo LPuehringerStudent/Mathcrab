@@ -20,6 +20,7 @@ use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranchKind, Environment, Expr, FormatOptions, IntegralAlgorithm,
     IterationBounds, LimitDirection, LogicalOp, NameLabel, Number, NumericEval, ProgramStep,
     Statement, SymbolicKeyword, Value, format_value, format_value_in_unit, is_valid_identifier,
+    literal_identifier_text,
 };
 use mathcrab_plot::{
     AxisOverrideExpressions, Color as PlotColor, PlotDrawOp, PlotLayoutOptions, PlotLimits,
@@ -1364,9 +1365,15 @@ fn render_rich_text_html(
             TextAlignment::Justify => "justify",
         };
         let indent = u32::from(paragraph.style.indent_level) * 24;
+        let left = indent as f32 + paragraph.style.left_indent_pt.max(0.0);
+        let margin_left = if paragraph.style.left_indent_pt == 0.0 {
+            format!("{indent}pt")
+        } else {
+            format!("{left:.2}pt")
+        };
         let _ = write!(
             out,
-            "<p class=\"{class}\" style=\"text-align:{align};margin-left:{indent}pt\">"
+            "<p class=\"{class}\" style=\"text-align:{align};margin-left:{margin_left}\">"
         );
         match paragraph.style.list_kind {
             ListKind::Bullet => out.push_str("<span class=\"list-marker\">• </span>"),
@@ -1961,8 +1968,14 @@ fn escape_attr(text: &str) -> Cow<'_, str> {
 /// Defined name and `:=` or `≡`; empty for an evaluation.
 fn mathml_definition_head(statement: &Statement) -> String {
     match statement {
-        Statement::Define { name, .. } => format!("<mi>{}</mi><mo>:=</mo>", escape_xml(name)),
-        Statement::GlobalDefine { name, .. } => format!("<mi>{}</mi><mo>≡</mo>", escape_xml(name)),
+        Statement::Define { name, .. } => format!(
+            "<mi>{}</mi><mo>:=</mo>",
+            escape_xml(&literal_identifier_text(name))
+        ),
+        Statement::GlobalDefine { name, .. } => format!(
+            "<mi>{}</mi><mo>≡</mo>",
+            escape_xml(&literal_identifier_text(name))
+        ),
         Statement::DefineElements { target, .. } => {
             format!("{}<mo>:=</mo>", mathml_expr(target))
         }
@@ -1975,7 +1988,7 @@ fn mathml_definition_head(statement: &Statement) -> String {
         Statement::DefineFunction { name, params, .. } => {
             let params = params
                 .iter()
-                .map(|param| format!("<mi>{}</mi>", escape_xml(param)))
+                .map(|param| format!("<mi>{}</mi>", escape_xml(&literal_identifier_text(param))))
                 .collect::<Vec<_>>()
                 .join("<mo>,</mo>");
             format!(
@@ -2099,7 +2112,7 @@ fn mathml_expr(expr: &Expr) -> String {
             escape_xml(&format_number(*value)),
             escape_xml(unit)
         ),
-        Expr::Ident(name) => format!("<mi>{}</mi>", escape_xml(name)),
+        Expr::Ident(name) => format!("<mi>{}</mi>", escape_xml(&literal_identifier_text(name))),
         Expr::Neg(inner) => format!("<mrow><mo>-</mo>{}</mrow>", mathml_expr(inner)),
         Expr::Not(inner) => format!("<mrow><mo>¬</mo>{}</mrow>", mathml_expr(inner)),
         Expr::Call { name, args } => mathml_call(name, args),
@@ -2807,7 +2820,8 @@ fn render_paragraph_rtf(
     };
     let look = crate::TextStyle::built_in(paragraph.style.style_name);
     let size = look.format.font_size.map_or(22.0, |size| size * 2.0);
-    let indent = u32::from(paragraph.style.indent_level) * 360;
+    let indent = u32::from(paragraph.style.indent_level) * 360
+        + (paragraph.style.left_indent_pt.max(0.0) * 20.0).round() as u32;
     let _ = write!(
         out,
         "\\pard\\plain\\f0{align}\\fs{size}\\li{indent}{shading} "
@@ -3015,7 +3029,7 @@ fn expr_linear(expr: &Expr) -> String {
         Expr::Bool(value) => if *value { "true" } else { "false" }.to_string(),
         Expr::String(text) => format!("{text:?}"),
         Expr::AffineQuantity { value, unit } => format!("{} {unit}", format_number(*value)),
-        Expr::Ident(name) => name.clone(),
+        Expr::Ident(name) => literal_identifier_text(name).into_owned(),
         Expr::Neg(inner) => format!("-({})", expr_linear(inner)),
         Expr::Not(inner) => format!("!({})", expr_linear(inner)),
         Expr::Call { name, args } => match (name.as_str(), args.len()) {

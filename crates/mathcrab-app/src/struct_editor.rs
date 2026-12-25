@@ -11632,10 +11632,16 @@ fn layout_identifier_text(
     let is_leaf = path.is_some();
     if let Some((base, suffix)) = mathcrab_core::literal_subscript(text.trim()) {
         let script = script_style(style);
-        let base_box =
-            make_text_annotated(base.to_string(), style.font_size, ts, shaper, None, false);
+        let base_box = make_text_annotated(
+            mathcrab_core::literal_identifier_text(base).into_owned(),
+            style.font_size,
+            ts,
+            shaper,
+            None,
+            false,
+        );
         let script_box = make_text_annotated(
-            suffix.to_string(),
+            mathcrab_core::literal_identifier_text(suffix).into_owned(),
             script.font_size,
             ts,
             shaper,
@@ -11670,7 +11676,14 @@ fn layout_identifier_text(
             ],
         }
     } else {
-        make_text_annotated(text, style.font_size, ts, shaper, path, is_leaf)
+        make_text_annotated(
+            mathcrab_core::literal_identifier_text(text).into_owned(),
+            style.font_size,
+            ts,
+            shaper,
+            path,
+            is_leaf,
+        )
     }
 }
 

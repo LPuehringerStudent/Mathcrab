@@ -494,6 +494,8 @@ fn hyperlink_dialog_find_replace_panel_and_replace_all_undo() {
             list_kind: ListKind::None,
             indent_level: 0,
             style_name: NamedTextStyle::Heading1,
+            left_indent_pt: 0.0,
+            text_indent_pt: 0.0,
         },
         vec![
             InlineNode::run(
@@ -1373,6 +1375,8 @@ fn combined_presentation_pdf_exports_headers_plots_and_rich_text() {
             list_kind: ListKind::Bullet,
             indent_level: 0,
             style_name: NamedTextStyle::Heading1,
+            left_indent_pt: 0.0,
+            text_indent_pt: 0.0,
         },
         vec![
             InlineNode::run(

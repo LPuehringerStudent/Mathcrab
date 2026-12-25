@@ -46,12 +46,18 @@ pub const MIN_PLOT_HEIGHT_PT: f32 = 140.0;
 
 /// Plot layout geometry shared with the deterministic plot engine.
 pub(crate) const PLOT_OUTER_MARGIN: f32 = 6.0;
-const PLOT_FONT_SIZE: f32 = 9.0;
-const PLOT_TITLE_FONT_SIZE: f32 = 11.0;
+// Mathcad Prime draws plot tick labels at 8 DIP (6 pt) with 0.5 DIP axes
+// (`PlotGraphAxisConsts.TicksTextSize`, `PlotGraphLinearAxisBase.OnRender`).
+const PLOT_FONT_SIZE: f32 = 6.0;
+const PLOT_TITLE_FONT_SIZE: f32 = 9.0;
 const PLOT_TICK_LENGTH: f32 = 3.0;
-const PLOT_LABEL_GAP: f32 = 3.0;
-const PLOT_AXIS_LINE_WIDTH: f32 = 0.8;
+const PLOT_LABEL_GAP: f32 = 2.5;
+const PLOT_AXIS_LINE_WIDTH: f32 = 0.5;
 const PLOT_BAR_WIDTH_RATIO: f32 = 0.8;
+/// Bottom margin (document points) kept clear below the X axis for a figure
+/// legend typed in the region's blank space, matching Prime's plot region
+/// which reserves one inch below its graph area when axis expressions are off.
+pub(crate) const PLOT_BELOW_LEGEND_MARGIN_PT: f32 = 72.0;
 /// Right edge of the rotated Y axis label.
 pub(crate) const Y_LABEL_RIGHT: f32 =
     PLOT_OUTER_MARGIN + PLOT_FONT_SIZE * 0.8 + PLOT_FONT_SIZE * 1.05 * 0.5 + 2.5;
@@ -930,7 +936,14 @@ fn arrange_plot(
     is_unit: &dyn Fn(&str) -> bool,
 ) -> PlotRenderData {
     let fields = PlotFields::new(region, (width, height), draft, is_unit);
-    let scene_rect = fields.scene_rect();
+    let mut scene_rect = fields.scene_rect();
+    if !region.show_axis_expressions
+        && matches!(region.plot.kind, PlotKind::Xy | PlotKind::Polar)
+        && (!region.plot.legend.visible
+            || region.plot.legend.position != mathcrab_plot::LegendPosition::Below)
+    {
+        scene_rect.height = (scene_rect.height - PLOT_BELOW_LEGEND_MARGIN_PT).max(20.0);
+    }
     let options = PlotLayoutOptions {
         width: f64::from(scene_rect.width),
         height: f64::from(scene_rect.height),

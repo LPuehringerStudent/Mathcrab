@@ -1976,7 +1976,7 @@ fn matching_outer_paren(text: &str) -> Option<usize> {
 
 fn starts_like_unit(text: &str) -> bool {
     let first = text.chars().next();
-    matches!(first, Some(ch) if ch.is_alphabetic() || ch == '°' || ch == 'µ' || ch == 'Ω')
+    matches!(first, Some(ch) if ch.is_alphabetic() || matches!(ch, '°' | 'µ' | 'Ω' | '%'))
 }
 
 fn attach_unit_suffix(
@@ -2420,6 +2420,29 @@ mod tests {
     use super::*;
     use mathcrab_core::{Matrix, Number};
     use mathcrab_render::DeterministicShaper;
+
+    #[test]
+    fn percent_unit_override_scales_by_one_hundred_and_rounds_like_prime() {
+        let fmt = ResultFormat::default();
+        let number = |value| Value::Number(Number::real(value).unwrap());
+        assert_eq!(
+            format_value_in_unit_with_result_format(&number(0.8310157), "%", &fmt).unwrap(),
+            "83.102 %"
+        );
+        assert_eq!(
+            format_value_in_unit_with_result_format(&number(0.997985), "%", &fmt).unwrap(),
+            "99.799 %"
+        );
+        // Core formatting agrees for exported HTML/RTF and CLI output.
+        let core_opts = mathcrab_core::FormatOptions {
+            fixed_decimals: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(
+            mathcrab_core::format_value_in_unit(&number(0.8310157), "%", &core_opts).unwrap(),
+            "83.102 %"
+        );
+    }
 
     #[test]
     fn number_styles_and_precision() {
