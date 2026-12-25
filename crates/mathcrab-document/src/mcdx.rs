@@ -2267,7 +2267,9 @@ fn statement_contains_placeholder(statement: &Statement) -> bool {
         Statement::Define { name, expr } | Statement::GlobalDefine { name, expr } => {
             name == PLACEHOLDER_TOKEN || expr_contains_placeholder(expr)
         }
-        Statement::DefineElements { target, expr } => {
+        Statement::DefineElements { target, expr }
+        | Statement::DefineDestructure { target, expr }
+        | Statement::GlobalDefineDestructure { target, expr } => {
             expr_contains_placeholder(target) || expr_contains_placeholder(expr)
         }
         Statement::DefineFunction { name, params, body } => {
@@ -2304,7 +2306,8 @@ fn bounds_contains_placeholder(bounds: &IterationBounds) -> bool {
 
 fn steps_contain_placeholder(steps: &[ProgramStep]) -> bool {
     steps.iter().any(|step| match step {
-        ProgramStep::LocalAssign { target, expr } => {
+        ProgramStep::LocalAssign { target, expr }
+        | ProgramStep::LocalDestructure { target, expr } => {
             expr_contains_placeholder(target) || expr_contains_placeholder(expr)
         }
         ProgramStep::If {
