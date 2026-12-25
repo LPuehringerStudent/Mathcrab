@@ -484,19 +484,25 @@ fn mark_labels(xml: String) -> Result<String, McdxError> {
             special.insert(name);
         }
         if let Some(label) = label {
-            names.push((name, label, text.range()));
+            names.push((name, label, text.range(), is_display_only_math_id(node)));
         }
     }
     let mut marks = Vec::new();
-    for (name, label, range) in names {
-        let matters = match label {
-            NameLabel::Variable | NameLabel::Function => {
-                special.contains(name) || variables.contains(name) && functions.contains(name)
-            }
-            _ => {
-                special.contains(name)
-                    || ordinary.contains(name)
-                        && matches!(label, NameLabel::Unit | NameLabel::Constant)
+    for (name, label, range, display_only) in names {
+        let matters = if display_only {
+            // Display-only formulas carry no calculation context; only a
+            // Prime UNIT or CONSTANT label makes a name a unit there.
+            matches!(label, NameLabel::Unit | NameLabel::Constant)
+        } else {
+            match label {
+                NameLabel::Variable | NameLabel::Function => {
+                    special.contains(name) || variables.contains(name) && functions.contains(name)
+                }
+                _ => {
+                    special.contains(name)
+                        || ordinary.contains(name)
+                            && matches!(label, NameLabel::Unit | NameLabel::Constant)
+                }
             }
         };
         if matters && mathcrab_core::is_valid_identifier(name) {
@@ -518,6 +524,30 @@ fn mark_labels(xml: String) -> Result<String, McdxError> {
     }
     marked.push_str(&xml[copied..]);
     Ok(marked)
+}
+
+/// Whether this `<ml:id>` belongs to a bare expression region (Prime displays
+/// it without calculating it).
+fn is_display_only_math_id(node: Node<'_, '_>) -> bool {
+    let Some(math) = node
+        .ancestors()
+        .skip(1)
+        .find(|ancestor| ancestor.is_element() && local_name(*ancestor) == "math")
+    else {
+        return false;
+    };
+    let expression = math
+        .children()
+        .filter(Node::is_element)
+        .find(|child| !matches!(local_name(*child), "resultFormat" | "formattingOverride"));
+    matches!(
+        expression,
+        Some(expression)
+            if !matches!(
+                local_name(expression),
+                "define" | "globalDefine" | "eval" | "symEval"
+            )
+    )
 }
 
 /// Label stored with a name.
@@ -1193,6 +1223,7 @@ struct XamlContext {
     alignment: TextAlignment,
     list_kind: ListKind,
     indent_level: u8,
+    preserve_space: bool,
 }
 
 impl Default for XamlContext {
@@ -1202,8 +1233,20 @@ impl Default for XamlContext {
             alignment: TextAlignment::Left,
             list_kind: ListKind::None,
             indent_level: 0,
+            preserve_space: false,
         }
     }
+}
+
+/// One placeholder `<Run> </Run>` standing in for inline embedded math.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct XamlPlaceholder {
+    /// Paragraph index in the parsed document.
+    paragraph: usize,
+    /// Character offset inside the paragraph's plain text.
+    char_offset: usize,
+    /// WPF `TextPointer` symbol offset before the placeholder `<Run>`.
+    pointer_offset: usize,
 }
 
 #[derive(Default)]
@@ -1214,13 +1257,15 @@ struct XamlCollector {
     current: Option<Paragraph>,
     /// Paragraph/character positions of one-space `Run` placeholders that
     /// Prime serializes in place of inline embedded math objects.
-    placeholders: Vec<(usize, usize)>,
+    placeholders: Vec<XamlPlaceholder>,
+    /// Current WPF `TextPointer` symbol offset while traversing the XAML tree.
+    pointer_offset: usize,
 }
 
 /// Parsed rich text plus the positions of inline embedded-math placeholders.
 struct ParsedText {
     document: RichTextDocument,
-    placeholders: Vec<(usize, usize)>,
+    placeholders: Vec<XamlPlaceholder>,
 }
 
 impl XamlCollector {
@@ -1234,6 +1279,8 @@ impl XamlCollector {
                 list_kind: ctx.list_kind,
                 indent_level: ctx.indent_level.min(MAX_INDENT_LEVEL),
                 style_name: NamedTextStyle::Normal,
+                left_indent_pt: 0.0,
+                text_indent_pt: 0.0,
             };
             self.current = Some(Paragraph::new(style, Vec::new()));
         }
@@ -1275,10 +1322,28 @@ impl XamlCollector {
             .map_or(0, |paragraph| paragraph.plain_text().chars().count())
     }
 
-    fn mark_placeholder(&mut self) -> (usize, usize) {
-        let position = (self.paragraphs.len(), self.current_paragraph_chars());
-        self.placeholders.push(position);
-        position
+    fn enter_element(&mut self) {
+        self.pointer_offset = self.pointer_offset.saturating_add(1);
+    }
+
+    fn leave_element(&mut self) {
+        self.pointer_offset = self.pointer_offset.saturating_add(1);
+    }
+
+    fn count_pointer_text(&mut self, text: &str) {
+        self.pointer_offset = self
+            .pointer_offset
+            .saturating_add(text.encode_utf16().count());
+    }
+
+    fn mark_placeholder(&mut self, pointer_offset: usize) -> XamlPlaceholder {
+        let placeholder = XamlPlaceholder {
+            paragraph: self.paragraphs.len(),
+            char_offset: self.current_paragraph_chars(),
+            pointer_offset,
+        };
+        self.placeholders.push(placeholder);
+        placeholder
     }
 
     fn push_run(&mut self, text: &str, style: &TextRunStyle, ctx: &XamlContext) {
@@ -1377,6 +1442,40 @@ fn parse_named_text_style(raw: &str) -> Option<NamedTextStyle> {
     }
 }
 
+/// WPF property elements such as `<Run.FontFamily>` or
+/// `<Run.TextDecorations>` set a property of their parent; they are not text
+/// content and must never contribute characters to the document.
+fn is_xaml_property_element(name: &str) -> bool {
+    name.contains('.')
+}
+
+/// Whether `xml:space="preserve"` is in effect on `node`, inheriting
+/// `inherited` when the element does not set it.
+fn xaml_space_preserve(node: Node<'_, '_>, inherited: bool) -> bool {
+    node.attributes()
+        .find(|attribute| {
+            attribute.name() == "space"
+                && attribute.namespace() == Some("http://www.w3.org/XML/1998/namespace")
+        })
+        .map(|attribute| attribute.value().trim().eq_ignore_ascii_case("preserve"))
+        .unwrap_or(inherited)
+}
+
+/// Left `Margin` (first component of a WPF `Thickness`) in points.
+fn xaml_paragraph_left_indent(node: Node<'_, '_>) -> f32 {
+    attr_ci(node, "Margin")
+        .and_then(parse_thickness)
+        .map_or(0.0, |margins| margins.left.max(0.0))
+}
+
+/// `TextIndent` in points.
+fn xaml_paragraph_text_indent(node: Node<'_, '_>) -> f32 {
+    attr_ci(node, "TextIndent")
+        .and_then(|raw| raw.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .map_or(0.0, |value| value * POINTS_PER_DIP)
+}
+
 fn parse_xaml_block(
     node: Node<'_, '_>,
     collector: &mut XamlCollector,
@@ -1389,7 +1488,20 @@ fn parse_xaml_block(
             "{label} XAML nesting is too deep"
         )));
     }
-    match local_name(node) {
+    let name = local_name(node);
+    if is_xaml_property_element(name) {
+        return Ok(());
+    }
+    let element_ctx = XamlContext {
+        preserve_space: xaml_space_preserve(node, ctx.preserve_space),
+        ..ctx.clone()
+    };
+    let ctx = &element_ctx;
+    let counts_edges = depth > 0;
+    if counts_edges {
+        collector.enter_element();
+    }
+    match name {
         "Paragraph" => {
             let mut paragraph_ctx = ctx.clone();
             if let Some(raw) =
@@ -1409,6 +1521,8 @@ fn parse_xaml_block(
                     list_kind: paragraph_ctx.list_kind,
                     indent_level: paragraph_ctx.indent_level.min(MAX_INDENT_LEVEL),
                     style_name,
+                    left_indent_pt: xaml_paragraph_left_indent(node),
+                    text_indent_pt: xaml_paragraph_text_indent(node),
                 };
                 if let Some(alignment) =
                     attr_ci(node, "TextAlignment").and_then(parse_text_alignment)
@@ -1422,6 +1536,8 @@ fn parse_xaml_block(
                     list_kind: paragraph_ctx.list_kind,
                     indent_level: paragraph_ctx.indent_level.min(MAX_INDENT_LEVEL),
                     style_name: NamedTextStyle::Normal,
+                    left_indent_pt: xaml_paragraph_left_indent(node),
+                    text_indent_pt: xaml_paragraph_text_indent(node),
                 };
                 collector.start_paragraph(style);
             }
@@ -1521,6 +1637,8 @@ fn parse_xaml_block(
                     },
                     indent_level: ctx.indent_level.min(MAX_INDENT_LEVEL),
                     style_name: NamedTextStyle::Normal,
+                    left_indent_pt: 0.0,
+                    text_indent_pt: 0.0,
                 };
                 collector.start_paragraph(style);
                 parse_xaml_inline_children(node, collector, ctx, depth + 1, label)?;
@@ -1561,6 +1679,9 @@ fn parse_xaml_block(
         _ => {
             parse_xaml_inline_element(node, collector, ctx, depth + 1, label)?;
         }
+    }
+    if counts_edges {
+        collector.leave_element();
     }
     Ok(())
 }
@@ -1615,13 +1736,26 @@ fn parse_xaml_inline_element(
         )));
     }
     let name = local_name(node);
+    if is_xaml_property_element(name) {
+        return Ok(());
+    }
     if is_xaml_block_element(name) {
         return parse_xaml_block(node, collector, ctx, depth, label);
     }
+    let element_ctx = XamlContext {
+        preserve_space: xaml_space_preserve(node, ctx.preserve_space),
+        ..ctx.clone()
+    };
+    let ctx = &element_ctx;
     let mut style = ctx.style.clone();
     apply_xaml_style_attrs(node, &mut style);
     let mut child_ctx = ctx.clone();
-    match name {
+    let counts_edges = depth > 0;
+    let before_enter = collector.pointer_offset;
+    if counts_edges {
+        collector.enter_element();
+    }
+    let result = match name {
         "Bold" => {
             style.bold = true;
             child_ctx.style = style;
@@ -1641,12 +1775,17 @@ fn parse_xaml_inline_element(
             push_xaml_linebreak(collector, &style, &child_ctx);
             Ok(())
         }
+        "Tab" => {
+            collector.push_run("\t", &style, &child_ctx);
+            Ok(())
+        }
         "Run" => {
             child_ctx.style = style;
             if is_placeholder_space_run(node) {
                 // Preserve the placeholder space verbatim: it is replaced by
                 // the embedded math object located by `text-caret-position`.
-                collector.mark_placeholder();
+                collector.mark_placeholder(before_enter);
+                collector.count_pointer_text(" ");
                 collector.push_run(" ", &child_ctx.style, &child_ctx);
                 Ok(())
             } else {
@@ -1677,7 +1816,15 @@ fn parse_xaml_inline_element(
                     false => value.to_string(),
                 });
             let mut runs = Vec::new();
-            collect_xaml_hyperlink_runs(node, &style, depth + 1, label, &mut runs)?;
+            collect_xaml_hyperlink_runs(
+                node,
+                &style,
+                ctx.preserve_space,
+                collector,
+                depth + 1,
+                label,
+                &mut runs,
+            )?;
             if let Some(url) = url.filter(|url| is_safe_hyperlink_url(url)) {
                 collector.push_hyperlink(url, runs, &child_ctx);
             } else {
@@ -1692,7 +1839,11 @@ fn parse_xaml_inline_element(
             child_ctx.style = style;
             parse_xaml_inline_children(node, collector, &child_ctx, depth, label)
         }
+    };
+    if counts_edges && result.is_ok() {
+        collector.leave_element();
     }
+    result
 }
 
 fn is_safe_hyperlink_url(url: &str) -> bool {
@@ -1717,6 +1868,15 @@ fn is_placeholder_space_run(node: Node<'_, '_>) -> bool {
     if node.children().any(|child| child.is_element()) {
         return false;
     }
+    // Prime's math placeholders are bare `<Run> </Run>` elements. A styled
+    // run holding one space (`<Run FontWeight="Bold"> </Run>`) is ordinary
+    // text, not a math placeholder.
+    if node.attributes().any(|attribute| {
+        !(attribute.name() == "space"
+            && attribute.namespace() == Some("http://www.w3.org/XML/1998/namespace"))
+    }) {
+        return false;
+    }
     let mut text = String::new();
     for child in node.children() {
         if child.is_text()
@@ -1731,6 +1891,8 @@ fn is_placeholder_space_run(node: Node<'_, '_>) -> bool {
 fn collect_xaml_hyperlink_runs(
     node: Node<'_, '_>,
     base_style: &TextRunStyle,
+    inherited_preserve: bool,
+    collector: &mut XamlCollector,
     depth: usize,
     label: &str,
     out: &mut Vec<TextRun>,
@@ -1740,22 +1902,30 @@ fn collect_xaml_hyperlink_runs(
             "{label} XAML nesting is too deep"
         )));
     }
+    let parent_preserve = xaml_space_preserve(node, inherited_preserve);
     for child in node.children() {
         if child.is_text() {
             if let Some(chunk) = child.text() {
-                if chunk.contains(['\n', '\r']) {
+                if !parent_preserve && chunk.contains(['\n', '\r']) {
                     continue;
                 }
                 if chunk.chars().all(char::is_whitespace) {
-                    if chunk == " " && !out.is_empty() {
-                        push_hyperlink_run(out, " ", base_style);
+                    if (chunk == " " || parent_preserve) && !out.is_empty() {
+                        collector.count_pointer_text(chunk);
+                        push_hyperlink_run(out, chunk, base_style);
                     }
                 } else {
+                    collector.count_pointer_text(chunk);
                     push_hyperlink_run(out, chunk, base_style);
                 }
             }
         } else if child.is_element() {
             let name = local_name(child);
+            if is_xaml_property_element(name) {
+                continue;
+            }
+            let preserve = xaml_space_preserve(child, parent_preserve);
+            collector.enter_element();
             let mut style = base_style.clone();
             apply_xaml_style_attrs(child, &mut style);
             let mut child_style = style.clone();
@@ -1767,14 +1937,27 @@ fn collect_xaml_hyperlink_runs(
                 child_style.underline = true;
             } else if name == "LineBreak" {
                 push_hyperlink_run(out, "\n", &style);
+                collector.leave_element();
+                continue;
+            } else if name == "Tab" {
+                push_hyperlink_run(out, "\t", &style);
+                collector.leave_element();
                 continue;
             }
-            collect_xaml_hyperlink_runs(child, &child_style, depth + 1, label, out)?;
+            collect_xaml_hyperlink_runs(
+                child,
+                &child_style,
+                preserve,
+                collector,
+                depth + 1,
+                label,
+                out,
+            )?;
+            collector.leave_element();
         }
     }
     Ok(())
 }
-
 fn push_hyperlink_run(out: &mut Vec<TextRun>, text: &str, style: &TextRunStyle) {
     if text.is_empty() {
         return;
@@ -1811,6 +1994,11 @@ fn push_xaml_text(
     if chunk.is_empty() {
         return;
     }
+    if ctx.preserve_space {
+        collector.count_pointer_text(chunk);
+        collector.push_run(chunk, style, ctx);
+        return;
+    }
     if chunk.contains(['\n', '\r']) {
         // Pretty-printed XAML indentation is not document content.
         let trimmed =
@@ -1818,6 +2006,7 @@ fn push_xaml_text(
         if trimmed.is_empty() {
             return;
         }
+        collector.count_pointer_text(trimmed);
         collector.push_run(trimmed, style, ctx);
         return;
     }
@@ -1838,10 +2027,12 @@ fn push_xaml_text(
             Some(InlineNode::EmbeddedMath { .. }) | None => false,
         };
         if !already_space {
+            collector.count_pointer_text(" ");
             collector.push_run(" ", style, ctx);
         }
         return;
     }
+    collector.count_pointer_text(chunk);
     collector.push_run(chunk, style, ctx);
 }
 
@@ -1896,7 +2087,36 @@ fn apply_xaml_style_attrs(node: Node<'_, '_>, style: &mut TextRunStyle) {
         if lower.contains("strikethrough") || lower.contains("strike") {
             style.strikethrough = true;
         }
-        if lower.trim() == "none" {
+        if lower.trim().is_empty() || lower.trim() == "none" {
+            style.underline = false;
+            style.strikethrough = false;
+        }
+    }
+    // WPF also stores decorations as a property element:
+    // `<Run.TextDecorations><TextDecoration Location="Underline" /></Run.TextDecorations>`.
+    for child in node.children().filter(Node::is_element) {
+        let name = local_name(child);
+        if name != "TextDecorations" && !name.ends_with(".TextDecorations") {
+            continue;
+        }
+        let mut decorated = false;
+        for decoration in child
+            .descendants()
+            .filter(|node| node.is_element() && local_name(*node) == "TextDecoration")
+        {
+            let location = attr_ci(decoration, "Location")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if location.contains("underline") {
+                style.underline = true;
+                decorated = true;
+            }
+            if location.contains("strikethrough") || location.contains("strike") {
+                style.strikethrough = true;
+                decorated = true;
+            }
+        }
+        if !decorated {
             style.underline = false;
             style.strikethrough = false;
         }
@@ -4736,7 +4956,41 @@ fn parse_id(node: Node<'_, '_>) -> Result<String, McdxError> {
     if name.is_empty() {
         return Err(McdxError::Invalid("empty <id>".to_string()));
     }
-    Ok(with_literal_subscript(name))
+    let name = encode_literal_underscores(node, name);
+    Ok(with_literal_subscript(&name))
+}
+
+/// Prime 12 wraps formatted identifiers in `xml:space="preserve"`. Plain
+/// underscores in those identifiers (for example `trace_thickness`) are
+/// literal characters, not `<pw:Subscript>` subscripts. Escape those that the
+/// renderer would otherwise read as a subscript; an underscore before an
+/// uppercase letter is already kept literal by
+/// [`mathcrab_core::literal_subscript`], preserving the AST spelling of names
+/// such as `Experimental_Data`.
+fn encode_literal_underscores(node: Node<'_, '_>, name: &str) -> String {
+    if !name.contains('_') {
+        return name.to_string();
+    }
+    let preserved = node.ancestors().any(|ancestor| {
+        ancestor.attributes().any(|attribute| {
+            attribute.name() == "space"
+                && attribute.namespace() == Some("http://www.w3.org/XML/1998/namespace")
+                && attribute.value().trim().eq_ignore_ascii_case("preserve")
+        })
+    });
+    if !preserved {
+        return name.to_string();
+    }
+    let mut out = String::with_capacity(name.len());
+    let mut chars = name.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '_' && !chars.peek().copied().is_some_and(char::is_uppercase) {
+            out.push_str("__");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Text of an `<ml:id>` with XAML subscript runs marked between `₊`.
@@ -6747,6 +7001,18 @@ fn handle_region_area<R: Read + Seek>(
     warnings: &mut Vec<McdxWarning>,
     depth: usize,
 ) -> Result<Vec<ParsedRegion>, McdxError> {
+    // Old Prime files collapse the wrapper region to a single DIP while
+    // leaving `IsCollapsed="true"` on an area whose `AreaHeight` still holds
+    // the expanded body. Prime shows those files expanded; keep them open.
+    let legacy_open_minimized_area = parse_bool_ci(child, "IsCollapsed").unwrap_or(false)
+        && ["height", "actualHeight"].into_iter().any(|attribute| {
+            attr_local(region, attribute)
+                .and_then(|raw| raw.trim().parse::<f32>().ok())
+                .is_some_and(|height| height.is_finite() && height > 0.0 && height <= 1.01)
+        })
+        && attr_ci(child, "AreaHeight")
+            .and_then(|raw| raw.trim().parse::<f32>().ok())
+            .is_some_and(|height| height.is_finite() && height > 1.0);
     let area = parse_area_content(
         child,
         worksheet,
@@ -6755,6 +7021,7 @@ fn handle_region_area<R: Read + Seek>(
         depth + 1,
         position,
         region_id,
+        legacy_open_minimized_area,
     )?;
     let mut flags = base_region_flags(region);
     flags.show_border = parse_bool_ci(child, "IsBorderVisible").unwrap_or(true);
@@ -7122,47 +7389,77 @@ fn parse_text_content<R: Read + Seek>(
             }
         }
         let careted_count = embedded.iter().filter(|item| item.offset.is_some()).count();
-        if careted_count > 0
+        // Prime stores WPF `TextPointer` symbol offsets in `text-caret-position`
+        // and leaves bare `<Run> </Run>` placeholders in the FlowDocument.
+        // Match each caret to the placeholder with the same WPF pointer offset
+        // so styled single-space runs elsewhere in the text cannot shift it.
+        let mut used_placeholder = vec![false; placeholders.len()];
+        let mut inserts: Vec<(usize, usize, u64, Statement, bool)> = Vec::new();
+        let mut exact_matches = 0usize;
+        for item in &mut embedded {
+            let Some(offset) = item.offset else {
+                continue;
+            };
+            let Some(placeholder_index) =
+                placeholders
+                    .iter()
+                    .enumerate()
+                    .position(|(placeholder_index, placeholder)| {
+                        !used_placeholder[placeholder_index] && placeholder.pointer_offset == offset
+                    })
+            else {
+                continue;
+            };
+            used_placeholder[placeholder_index] = true;
+            exact_matches += 1;
+            item.consumed = true;
+            let placeholder = placeholders[placeholder_index];
+            inserts.push((
+                placeholder.paragraph,
+                placeholder.char_offset,
+                item.id,
+                item.statement.clone(),
+                item.display_only,
+            ));
+        }
+        // Older fixtures sometimes record a plain character index rather than
+        // a WPF symbol offset; when every caret and placeholder is accounted
+        // for, pair them in document order as a fallback.
+        if exact_matches == 0
+            && careted_count > 0
             && careted_count == embedded.len()
             && placeholders.len() == careted_count
         {
-            // Prime stores WPF `TextPointer` symbol offsets in
-            // `text-caret-position` and leaves one-space `<Run>` placeholders
-            // in the FlowDocument; pair carets in document order with those
-            // placeholder runs and replace each space with the math object.
             let mut carets: Vec<(usize, usize)> = embedded
                 .iter()
                 .enumerate()
                 .filter_map(|(index, item)| item.offset.map(|offset| (offset, index)))
                 .collect();
             carets.sort_by_key(|(offset, _)| *offset);
-            let mut inserts: Vec<(usize, usize, u64, Statement, bool)> = Vec::new();
-            let mut ordered_placeholders = placeholders.clone();
-            ordered_placeholders.sort_by_key(|&(paragraph, offset)| (paragraph, offset));
-            for ((_, index), (paragraph, char_offset)) in
-                carets.into_iter().zip(ordered_placeholders)
-            {
+            let mut ordered: Vec<XamlPlaceholder> = placeholders.to_vec();
+            ordered.sort_by_key(|placeholder| (placeholder.paragraph, placeholder.char_offset));
+            for ((_, index), placeholder) in carets.into_iter().zip(ordered) {
                 let item = &mut embedded[index];
                 item.consumed = true;
                 inserts.push((
-                    paragraph,
-                    char_offset,
+                    placeholder.paragraph,
+                    placeholder.char_offset,
                     item.id,
                     item.statement.clone(),
                     item.display_only,
                 ));
             }
-            inserts.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
-            for (paragraph, char_offset, id, statement, display_only) in inserts {
-                insert_embedded_math_replacing_placeholder(
-                    &mut document,
-                    paragraph,
-                    char_offset,
-                    id,
-                    statement,
-                    display_only,
-                );
-            }
+        }
+        inserts.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
+        for (paragraph, char_offset, id, statement, display_only) in inserts {
+            insert_embedded_math_replacing_placeholder(
+                &mut document,
+                paragraph,
+                char_offset,
+                id,
+                statement,
+                display_only,
+            );
         }
         for item in embedded {
             if !item.consumed {
@@ -7600,6 +7897,7 @@ const AREA_BOTTOM_PADDING_PT: f32 = 8.0;
 /// Height of a closed area in Mathcrab: its title bar.
 const CLOSED_AREA_PT: f32 = 22.0;
 
+#[allow(clippy::too_many_arguments)]
 fn parse_area_content<R: Read + Seek>(
     area_node: Node<'_, '_>,
     worksheet: &mut Worksheet,
@@ -7608,11 +7906,13 @@ fn parse_area_content<R: Read + Seek>(
     depth: usize,
     parent_position: Position,
     _region_id: Option<&str>,
+    legacy_open_minimized_area: bool,
 ) -> Result<Area, McdxError> {
     if depth > MAX_REGION_DEPTH {
         return Err(McdxError::Invalid("region nesting is too deep".to_string()));
     }
-    let collapsed = parse_bool_ci(area_node, "IsCollapsed").unwrap_or(false);
+    let collapsed =
+        !legacy_open_minimized_area && parse_bool_ci(area_node, "IsCollapsed").unwrap_or(false);
     let show_border = parse_bool_ci(area_node, "IsBorderVisible").unwrap_or(true);
     let height = attr_ci(area_node, "AreaHeight")
         .and_then(|raw| raw.trim().parse::<f32>().ok())

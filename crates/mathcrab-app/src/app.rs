@@ -11455,11 +11455,17 @@ impl MathcrabApp {
         let look = region.math_look();
         let style = look.layout_style();
         let shaper = &look.shaper(shaper);
+        let display_only = self
+            .document
+            .worksheet
+            .region(region.id)
+            .is_some_and(|region| region.disable_calc);
         if let Some((active_id, se)) = &self.struct_editor
             && *active_id == region.id
             && self.editor.active_region() == Some(region.id)
         {
-            let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
+            let unit_pred =
+                |name: &str| !display_only && is_unit_symbol_in_scope(name, defined_names);
             if se.stmt().is_chain()
                 && let RegionDisplayKind::Math {
                     outcome,
@@ -11533,7 +11539,7 @@ impl MathcrabApp {
         else {
             return None;
         };
-        let unit_pred = |name: &str| is_unit_symbol_in_scope(name, defined_names);
+        let unit_pred = |name: &str| !display_only && is_unit_symbol_in_scope(name, defined_names);
         let synthetic_source = self
             .editor
             .region_source_is_synthetic(region.id)
@@ -11869,7 +11875,14 @@ impl MathcrabApp {
                 let Some(live) = live_math else {
                     return;
                 };
-                let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &live.defined_names);
+                let display_only = self
+                    .document
+                    .worksheet
+                    .region(region.id)
+                    .is_some_and(|region| region.disable_calc);
+                let unit_pred = |name: &str| {
+                    !display_only && is_unit_symbol_in_scope(name, &live.defined_names)
+                };
                 let redefines = self.marked_redefinition(region).is_some();
                 let (expr_width, expr_baseline, slot_map, eval_embedded) =
                     if let Some((layout_box, slot_map, eval_embedded)) = &live.layout {
@@ -12148,7 +12161,13 @@ impl MathcrabApp {
                     color32(palette.document.link)
                 };
                 let defined_names = self.defined_names_up_to(region.id);
-                let unit_pred = |name: &str| is_unit_symbol_in_scope(name, &defined_names);
+                let display_only = self
+                    .document
+                    .worksheet
+                    .region(region.id)
+                    .is_some_and(|region| region.disable_calc);
+                let unit_pred =
+                    |name: &str| !display_only && is_unit_symbol_in_scope(name, &defined_names);
                 for line in &layout.lines {
                     let baseline_screen = doc_point_to_screen(
                         &self.model.view,

@@ -73,6 +73,8 @@ fn sample(style: &TextStyle, text: &str) -> RichTextEditor {
             list_kind: style.list_kind,
             indent_level: style.indent_level,
             style_name: NamedTextStyle::Normal,
+            left_indent_pt: 0.0,
+            text_indent_pt: 0.0,
         },
         inlines: vec![InlineNode::Run {
             text: text.to_owned(),

@@ -1203,6 +1203,17 @@ fn write_paragraph(
             alignment_token(paragraph.style.alignment),
         );
     }
+    if paragraph.style.left_indent_pt != 0.0 {
+        let margin = format!("{},0,0,0", points_to_dips(paragraph.style.left_indent_pt));
+        push_attr(out, "Margin", &margin);
+    }
+    if paragraph.style.text_indent_pt != 0.0 {
+        push_attr(
+            out,
+            "TextIndent",
+            &points_to_dips(paragraph.style.text_indent_pt),
+        );
+    }
     let style_name = paragraph_style_name(paragraph.style.style_name, worksheet);
     if paragraph.style.style_name != NamedTextStyle::Normal {
         push_attr(out, "Style", &style_name);
@@ -1381,7 +1392,7 @@ fn write_table_content(out: &mut String, table: &TableData) {
     let rows = table.rows.len();
     for (column_index, column) in table.columns.iter().enumerate() {
         out.push_str("<math><ml:define><ml:id>");
-        out.push_str(&escape_text(&column.name));
+        out.push_str(&escape_identifier(&column.name));
         out.push_str("</ml:id><ml:matrix");
         let matrix_rows = rows.max(1);
         push_attr(out, "rows", &matrix_rows.to_string());
@@ -1435,6 +1446,12 @@ fn write_plot_content(out: &mut String, plot: &PlotRegion) {
 // Math XML serialization
 // ---------------------------------------------------------------------------
 
+/// Escape an identifier for an `<ml:id>` element, restoring literal
+/// underscores escaped internally as `__`.
+fn escape_identifier(name: &str) -> String {
+    escape_text(&mathcrab_core::literal_identifier_text(name))
+}
+
 fn write_statement_xml(out: &mut String, statement: &Statement, evaluate_unit: Option<&str>) {
     write_statement_body(out, statement, evaluate_unit);
 }
@@ -1461,13 +1478,13 @@ fn write_statement_body(out: &mut String, statement: &Statement, evaluate_unit: 
         }
         Statement::DefineFunction { name, params, body } => {
             out.push_str("<ml:define><ml:function><ml:id>");
-            out.push_str(&escape_text(name));
+            out.push_str(&escape_identifier(name));
             out.push_str("</ml:id><ml:boundVars>");
             for param in params {
                 if param == PLACEHOLDER_TOKEN {
                     out.push_str("<ml:placeholder/>");
                 } else {
-                    let _ = write!(out, "<ml:id>{}</ml:id>", escape_text(param));
+                    let _ = write!(out, "<ml:id>{}</ml:id>", escape_identifier(param));
                 }
             }
             out.push_str("</ml:boundVars></ml:function>");
@@ -1532,13 +1549,13 @@ fn write_statement_with_tail(
         }
         Statement::DefineFunction { name, params, body } => {
             out.push_str("<ml:define><ml:function><ml:id>");
-            out.push_str(&escape_text(name));
+            out.push_str(&escape_identifier(name));
             out.push_str("</ml:id><ml:boundVars>");
             for param in params {
                 if param == PLACEHOLDER_TOKEN {
                     out.push_str("<ml:placeholder/>");
                 } else {
-                    let _ = write!(out, "<ml:id>{}</ml:id>", escape_text(param));
+                    let _ = write!(out, "<ml:id>{}</ml:id>", escape_identifier(param));
                 }
             }
             out.push_str("</ml:boundVars></ml:function>");
@@ -1570,7 +1587,7 @@ fn write_define_like(
         if name == PLACEHOLDER_TOKEN {
             out.push_str("<ml:placeholder/>");
         } else {
-            let _ = write!(out, "<ml:id>{}</ml:id>", escape_text(name));
+            let _ = write!(out, "<ml:id>{}</ml:id>", escape_identifier(name));
         }
     } else {
         out.push_str("<ml:id></ml:id>");
@@ -1760,7 +1777,7 @@ fn write_expr_xml(out: &mut String, expr: &Expr) {
             if name == PLACEHOLDER_TOKEN {
                 out.push_str("<ml:placeholder/>");
             } else {
-                let _ = write!(out, "<ml:id>{}</ml:id>", escape_text(name));
+                let _ = write!(out, "<ml:id>{}</ml:id>", escape_identifier(name));
             }
         }
         Expr::Neg(inner) => {
@@ -1898,7 +1915,7 @@ fn write_expr_xml(out: &mut String, expr: &Expr) {
         Expr::Gradient { vars, body } => {
             out.push_str("<ml:apply><ml:gradient/><ml:sequence>");
             for var in vars {
-                let _ = write!(out, "<ml:id>{}</ml:id>", escape_text(var));
+                let _ = write!(out, "<ml:id>{}</ml:id>", escape_identifier(var));
             }
             out.push_str("</ml:sequence>");
             write_expr_xml(out, body);
@@ -1969,7 +1986,7 @@ fn write_call_xml(out: &mut String, name: &str, args: &[Expr]) {
         return;
     }
     out.push_str("<ml:apply><ml:id>");
-    out.push_str(&escape_text(name));
+    out.push_str(&escape_identifier(name));
     out.push_str("</ml:id>");
     for arg in args {
         write_expr_xml(out, arg);
@@ -1993,7 +2010,7 @@ fn write_lambda(out: &mut String, var: &str, body: &Expr) {
     if var == PLACEHOLDER_TOKEN {
         out.push_str("<ml:placeholder/>");
     } else {
-        let _ = write!(out, "<ml:id>{}</ml:id>", escape_text(var));
+        let _ = write!(out, "<ml:id>{}</ml:id>", escape_identifier(var));
     }
     out.push_str("</ml:boundVars>");
     write_expr_xml(out, body);
@@ -2064,7 +2081,7 @@ fn write_program_step(out: &mut String, step: &ProgramStep) {
             iterable,
             body,
         } => {
-            let _ = write!(out, "<ml:for><ml:id>{}</ml:id>", escape_text(var));
+            let _ = write!(out, "<ml:for><ml:id>{}</ml:id>", escape_identifier(var));
             write_expr_xml(out, iterable);
             write_program_container(out, body);
             out.push_str("</ml:for>");

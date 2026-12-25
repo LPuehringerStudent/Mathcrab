@@ -804,6 +804,8 @@ mod tests {
                 list_kind: ListKind::None,
                 indent_level: 0,
                 style_name: NamedTextStyle::Normal,
+                left_indent_pt: 0.0,
+                text_indent_pt: 0.0,
             },
             vec![
                 InlineNode::run(

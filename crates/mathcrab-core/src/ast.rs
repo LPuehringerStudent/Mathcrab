@@ -447,9 +447,48 @@ pub fn is_valid_identifier(name: &str) -> bool {
 
 /// The two parts of a name that is drawn with a literal subscript: `F_max` and
 /// `J0.sc` have the subscripts `max` and `sc`.
+///
+/// A doubled underscore (`__`) is an escaped literal underscore, so
+/// `Experimental__Data` is not a subscript.
 pub fn literal_subscript(name: &str) -> Option<(&str, &str)> {
-    let (base, subscript) = name.split_once(['_', '.'])?;
-    (!base.is_empty() && !subscript.is_empty()).then_some((base, subscript))
+    let bytes = name.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'_' {
+            let start = index;
+            while index < bytes.len() && bytes[index] == b'_' {
+                index += 1;
+            }
+            if index - start == 1 {
+                let base = &name[..start];
+                let subscript = &name[index..];
+                // A capital letter after an underscore is a literal underscore
+                // in a word-like name (`Experimental_Data`), not a subscript.
+                if !subscript.chars().next().is_some_and(char::is_uppercase)
+                    && !base.is_empty()
+                    && !subscript.is_empty()
+                {
+                    return Some((base, subscript));
+                }
+            }
+        } else if bytes[index] == b'.' {
+            let base = &name[..index];
+            let subscript = &name[index + 1..];
+            return (!base.is_empty() && !subscript.is_empty()).then_some((base, subscript));
+        } else {
+            index += 1;
+        }
+    }
+    None
+}
+
+/// Visible text of a name that may contain escaped literal underscores.
+pub fn literal_identifier_text(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.contains("__") {
+        std::borrow::Cow::Owned(name.replace("__", "_"))
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
 }
 
 /// True for language keywords and operator spellings that cannot be used as

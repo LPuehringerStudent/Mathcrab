@@ -3500,6 +3500,9 @@ struct TextPiece {
 
 enum Piece {
     Text(TextPiece),
+    LineBreak {
+        flat_start: usize,
+    },
     Embedded {
         inline: usize,
         flat_start: usize,
@@ -3508,6 +3511,41 @@ enum Piece {
         result_text: Option<String>,
         metrics: EmbeddedMathMetrics,
     },
+}
+
+fn push_text_pieces(
+    pieces: &mut Vec<Piece>,
+    inline: usize,
+    run: Option<usize>,
+    text: &str,
+    style: TextRunStyle,
+    url: Option<String>,
+    flat_start: usize,
+) {
+    let mut cursor = 0usize;
+    loop {
+        let newline = text[cursor..].find('\n').map(|offset| cursor + offset);
+        let end = newline.unwrap_or(text.len());
+        if end > cursor {
+            pieces.push(Piece::Text(TextPiece {
+                inline,
+                run,
+                flat_start: flat_start + cursor,
+                text: text[cursor..end].to_string(),
+                style: style.clone(),
+                url: url.clone(),
+            }));
+        }
+        match newline {
+            Some(at) => {
+                pieces.push(Piece::LineBreak {
+                    flat_start: flat_start + at,
+                });
+                cursor = at + 1;
+            }
+            None => break,
+        }
+    }
 }
 
 struct RawSegment {
@@ -3730,7 +3768,8 @@ pub fn layout_rich_text(
                 None
             }
         };
-        let paragraph_left = paragraph.style.indent_level as f32 * INDENT_STEP_PT;
+        let paragraph_left = paragraph.style.left_indent_pt.max(0.0)
+            + paragraph.style.indent_level as f32 * INDENT_STEP_PT;
         let text_left = if marker_text.is_some() {
             paragraph_left + LIST_INDENT_PT
         } else {
@@ -3755,28 +3794,30 @@ pub fn layout_rich_text(
             match inline {
                 InlineNode::Run { text, style } => {
                     if !text.is_empty() {
-                        pieces.push(Piece::Text(TextPiece {
-                            inline: inline_index,
-                            run: None,
-                            flat_start: running,
-                            text: text.clone(),
-                            style: resolve(style),
-                            url: None,
-                        }));
+                        push_text_pieces(
+                            &mut pieces,
+                            inline_index,
+                            None,
+                            text,
+                            resolve(style),
+                            None,
+                            running,
+                        );
                     }
                     running += text.len();
                 }
                 InlineNode::Hyperlink { url, runs } => {
                     for (run_index, run) in runs.iter().enumerate() {
                         if !run.text.is_empty() {
-                            pieces.push(Piece::Text(TextPiece {
-                                inline: inline_index,
-                                run: Some(run_index),
-                                flat_start: running,
-                                text: run.text.clone(),
-                                style: resolve(&run.style),
-                                url: Some(url.clone()),
-                            }));
+                            push_text_pieces(
+                                &mut pieces,
+                                inline_index,
+                                Some(run_index),
+                                &run.text,
+                                resolve(&run.style),
+                                Some(url.clone()),
+                                running,
+                            );
                         }
                         running += run.text.len();
                     }
@@ -3939,6 +3980,19 @@ pub fn layout_rich_text(
                         current_has_content = true;
                     }
                 }
+                Piece::LineBreak { flat_start } => {
+                    if current.segments.is_empty() {
+                        current.flat_start = *flat_start;
+                        current.flat_end = *flat_start;
+                        current.width = 0.0;
+                    }
+                    flush_line(
+                        &mut current,
+                        &mut current_x,
+                        &mut current_has_content,
+                        &mut raw_lines,
+                    );
+                }
                 Piece::Embedded {
                     inline,
                     flat_start,
@@ -4018,23 +4072,28 @@ pub fn layout_rich_text(
         for (line_index, mut raw) in raw_lines.into_iter().enumerate() {
             let is_last = line_index + 1 == line_count;
             let line_width = raw.width;
+            let line_left = if line_index == 0 {
+                text_left + paragraph.style.text_indent_pt
+            } else {
+                text_left
+            };
             let (align_x, extra_space) = match paragraph.style.alignment {
-                TextAlignment::Left => (text_left, 0.0),
+                TextAlignment::Left => (line_left, 0.0),
                 TextAlignment::Center => {
-                    (text_left + ((available - line_width).max(0.0) / 2.0), 0.0)
+                    (line_left + ((available - line_width).max(0.0) / 2.0), 0.0)
                 }
-                TextAlignment::Right => (text_left + (available - line_width).max(0.0), 0.0),
+                TextAlignment::Right => (line_left + (available - line_width).max(0.0), 0.0),
                 TextAlignment::Justify => {
                     if !is_last && raw.spaces_total > 0 && available > line_width {
                         let extra = (available - line_width) / raw.spaces_total as f32;
                         for segment in &mut raw.segments {
-                            segment.x += text_left;
+                            segment.x += line_left;
                             // Extra spacing is carried in the segment's
                             // `extra_space` field below.
                             let _ = segment;
                         }
                         // Rebuild x offsets with extra spacing applied below.
-                        let mut x = text_left;
+                        let mut x = line_left;
                         for segment in &mut raw.segments {
                             segment.x = x;
                             let extra_total = match &segment.kind {
@@ -4046,9 +4105,9 @@ pub fn layout_rich_text(
                             };
                             x += segment.width + extra_total;
                         }
-                        (text_left, extra)
+                        (line_left, extra)
                     } else {
-                        (text_left, 0.0)
+                        (line_left, 0.0)
                     }
                 }
             };
@@ -4081,7 +4140,7 @@ pub fn layout_rich_text(
             };
             max_width = max_width.max(
                 final_width
-                    + (align_x - text_left)
+                    + (align_x - line_left)
                     + if marker.is_some() {
                         LIST_INDENT_PT
                     } else {
@@ -4395,6 +4454,8 @@ static EMPTY_PARAGRAPH: Paragraph = Paragraph {
         list_kind: ListKind::None,
         indent_level: 0,
         style_name: NamedTextStyle::Normal,
+        left_indent_pt: 0.0,
+        text_indent_pt: 0.0,
     },
     inlines: Vec::new(),
 };
@@ -5037,6 +5098,8 @@ mod tests {
                     list_kind: ListKind::Bullet,
                     indent_level: 0,
                     style_name: NamedTextStyle::Heading1,
+                    left_indent_pt: 0.0,
+                    text_indent_pt: 0.0,
                 },
                 vec![InlineNode::run(
                     "Title text that wraps across lines",
@@ -5053,6 +5116,8 @@ mod tests {
                     list_kind: ListKind::Numbered,
                     indent_level: 0,
                     style_name: NamedTextStyle::Normal,
+                    left_indent_pt: 0.0,
+                    text_indent_pt: 0.0,
                 },
                 vec![InlineNode::plain_run(
                     "one two three four five six seven eight nine ten",
@@ -5068,6 +5133,8 @@ mod tests {
                     list_kind: ListKind::None,
                     indent_level: 0,
                     style_name: NamedTextStyle::Normal,
+                    left_indent_pt: 0.0,
+                    text_indent_pt: 0.0,
                 },
                 vec![
                     InlineNode::plain_run("value "),
@@ -5404,5 +5471,27 @@ mod tests {
         editor.select_all_embedded_edit();
         assert!(editor.apply_embedded_math_text("a/b="));
         assert_eq!(editor.embedded_edit().unwrap().source(), "a / b =");
+    }
+
+    #[test]
+    fn rich_text_layout_breaks_on_newlines_and_honours_left_indent() {
+        let document = RichTextDocument::new(vec![Paragraph::new(
+            ParagraphStyle {
+                left_indent_pt: 36.0,
+                ..ParagraphStyle::default()
+            },
+            vec![InlineNode::plain_run("(1) first line\n(2) second line")],
+        )]);
+        let layout = layout_rich_text(
+            &document,
+            400.0,
+            12.0,
+            &MockMeasurer,
+            &RichTextLayoutOptions::default(),
+        );
+        assert_eq!(layout.lines.len(), 2);
+        assert!((layout.lines[0].segments[0].x - 36.0).abs() < 1e-4);
+        assert!((layout.lines[1].segments[0].x - 36.0).abs() < 1e-4);
+        assert!(layout.lines[0].height > 0.0 && layout.lines[1].height > 0.0);
     }
 }

@@ -47,7 +47,7 @@ pub use tree::{
 
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranchKind, Expr, IterationBounds, LimitDirection, LogicalOp,
-    NumericEval, ProgramStep, Statement, SymbolicKeyword,
+    NumericEval, ProgramStep, Statement, SymbolicKeyword, literal_identifier_text,
 };
 
 /// Linear text representation for AST nodes rendered by [`to_text`].
@@ -75,8 +75,12 @@ impl RenderText for Expr {
 impl RenderText for Statement {
     fn render_text(&self) -> String {
         match self {
-            Statement::Define { name, expr } => format!("{name} := {}", render_expr(expr)),
-            Statement::GlobalDefine { name, expr } => format!("{name} ≡ {}", render_expr(expr)),
+            Statement::Define { name, expr } => {
+                format!("{} := {}", literal_identifier_text(name), render_expr(expr))
+            }
+            Statement::GlobalDefine { name, expr } => {
+                format!("{} ≡ {}", literal_identifier_text(name), render_expr(expr))
+            }
             Statement::DefineElements { target, expr }
             | Statement::DefineDestructure { target, expr } => {
                 format!("{} := {}", render_expr(target), render_expr(expr))
@@ -85,7 +89,16 @@ impl RenderText for Statement {
                 format!("{} ≡ {}", render_expr(target), render_expr(expr))
             }
             Statement::DefineFunction { name, params, body } => {
-                format!("{name}({}) := {}", params.join(", "), render_expr(body))
+                format!(
+                    "{}({}) := {}",
+                    literal_identifier_text(name),
+                    params
+                        .iter()
+                        .map(|param| literal_identifier_text(param).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    render_expr(body)
+                )
             }
             Statement::SymbolicEval {
                 expr,
@@ -171,7 +184,7 @@ fn render_expr(expr: &Expr) -> String {
         Expr::Bool(flag) => if *flag { "true" } else { "false" }.to_string(),
         Expr::String(text) => format!("{text:?}"),
         Expr::AffineQuantity { value, unit } => format!("{} {unit}", format_number(*value)),
-        Expr::Ident(s) => s.clone(),
+        Expr::Ident(s) => literal_identifier_text(s).into_owned(),
         Expr::Neg(e) => render_unary_expr("-", e),
         Expr::Not(e) => render_unary_expr("!", e),
         Expr::Call { name, args } => render_call_expr(name, args),

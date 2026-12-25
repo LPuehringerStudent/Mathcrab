@@ -488,6 +488,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Mathcad `.mcdx` rich text and layout import fidelity: WPF XAML property-element
+  text (`Run.FontFamily`, `Run.TextDecorations`) no longer leaks into paragraphs,
+  underline decorations, paragraph margins/leading whitespace/newlines and tabs
+  are kept, inline math uses WPF `TextPointer` symbol offsets instead of raw
+  character indices, legacy collapsed-wrapper areas stay expanded with room for
+  following titles, and literal underscores, display-only variables and variable
+  labels keep their look without turning into subscripts or unit colors (#282).
 - Solve blocks now evaluate in the CLI and desktop worksheets with
   case-insensitive solver keywords (`Find`/`find`, `Minerr`, `Minimize`,
   `Maximize`, `Odesolve`), top-level guess values, parameterized solve-block

@@ -5128,6 +5128,20 @@ fn validate_rich_text_document(
                 ),
             ));
         }
+        for (key, value, non_negative) in [
+            ("left_indent_pt", paragraph.style.left_indent_pt, true),
+            ("text_indent_pt", paragraph.style.text_indent_pt, false),
+        ] {
+            if !value.is_finite()
+                || value.abs() > MAX_PAGE_DIMENSION_PT
+                || (non_negative && value < 0.0)
+            {
+                return Err(validation(
+                    child_path(&child_path(&paragraph_path, "style"), key),
+                    "invalid paragraph indentation",
+                ));
+            }
+        }
         let inlines_path = child_path(&paragraph_path, "inlines");
         if paragraph.inlines.len() > MAX_RICH_TEXT_INLINES_PER_PARAGRAPH {
             return Err(validation(
@@ -5283,7 +5297,14 @@ fn parse_paragraph_style(
     let object = expect_object(value, path)?;
     check_unknown_fields(
         object,
-        &["alignment", "list_kind", "indent_level", "style_name"],
+        &[
+            "alignment",
+            "list_kind",
+            "indent_level",
+            "style_name",
+            "left_indent_pt",
+            "text_indent_pt",
+        ],
         path,
     )?;
     let alignment = match object.get("alignment") {
@@ -5348,11 +5369,31 @@ fn parse_paragraph_style(
             ));
         }
     };
+    let indent_field = |key: &str, non_negative: bool| -> Result<f32, McrabError> {
+        let field_path = child_path(path, key);
+        let Some(value) = optional_f64(object, key, path)? else {
+            return Ok(0.0);
+        };
+        if value < 0.0 && non_negative {
+            return Err(validation(field_path, "expected a non-negative number"));
+        }
+        if value.abs() > f64::from(MAX_PAGE_DIMENSION_PT) {
+            return Err(validation(
+                field_path,
+                format!("value exceeds maximum {MAX_PAGE_DIMENSION_PT}"),
+            ));
+        }
+        Ok(value as f32)
+    };
+    let left_indent_pt = indent_field("left_indent_pt", true)?;
+    let text_indent_pt = indent_field("text_indent_pt", false)?;
     Ok(ParagraphStyle {
         alignment,
         list_kind,
         indent_level,
         style_name,
+        left_indent_pt,
+        text_indent_pt,
     })
 }
 
@@ -7563,6 +7604,8 @@ impl CanonicalWriter {
                 list_kind: style.list_kind,
                 indent_level: style.indent_level,
                 style_name: style.id,
+                left_indent_pt: 0.0,
+                text_indent_pt: 0.0,
             };
             if !paragraph.is_default() {
                 self.out.push_str(",\n");
@@ -8316,6 +8359,16 @@ impl CanonicalWriter {
             self.separate_field(&mut first, field_indent);
             self.out.push_str("\"style_name\": ");
             self.push_json_string(&style.style_name.token(), &child_path(path, "style_name"))?;
+        }
+        if style.left_indent_pt != 0.0 {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"left_indent_pt\": ");
+            self.push_f32(style.left_indent_pt, &child_path(path, "left_indent_pt"))?;
+        }
+        if style.text_indent_pt != 0.0 {
+            self.separate_field(&mut first, field_indent);
+            self.out.push_str("\"text_indent_pt\": ");
+            self.push_f32(style.text_indent_pt, &child_path(path, "text_indent_pt"))?;
         }
         self.out.push('\n');
         self.push_indent(indent);

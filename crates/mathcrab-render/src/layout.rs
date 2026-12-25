@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use mathcrab_core::{
     BinOp, CompareOp, ConditionalBranch, ConditionalBranchKind, Expr, IterationBounds,
     LimitDirection, LogicalOp, NameLabel, NumericEval, ProgramStep, Statement, SymbolicKeyword,
-    literal_subscript,
+    literal_identifier_text, literal_subscript,
 };
 
 use crate::geometry::{Baseline, Height, Metrics, Width};
@@ -641,7 +641,8 @@ fn layout_identifier(
         None => TextStyle::for_role(TextRole::Variable, style.italic_identifiers),
     };
     let part = |text: &str, font_size: f32| {
-        let mut run = text_run(text.into(), font_size, text_style, shaper, None);
+        let visible = literal_identifier_text(text).into_owned();
+        let mut run = text_run(visible.into(), font_size, text_style, shaper, None);
         run.label = label;
         LayoutBox::Text(run)
     };

@@ -223,7 +223,7 @@ impl TextScript {
 }
 
 /// Paragraph-level formatting and list metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ParagraphStyle {
     /// Horizontal alignment, default [`TextAlignment::Left`].
     pub alignment: TextAlignment,
@@ -233,6 +233,10 @@ pub struct ParagraphStyle {
     pub indent_level: u8,
     /// Named Mathcad text style, default [`NamedTextStyle::Normal`].
     pub style_name: NamedTextStyle,
+    /// Left paragraph indentation in points (`FlowDocument` `Margin` left).
+    pub left_indent_pt: f32,
+    /// First-line indentation in points (`FlowDocument` `TextIndent`).
+    pub text_indent_pt: f32,
 }
 
 impl ParagraphStyle {
