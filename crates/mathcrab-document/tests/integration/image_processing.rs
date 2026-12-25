@@ -66,7 +66,7 @@ fn check_drawing(line: &str, expected: &[&str]) {
 #[test]
 fn values_agree_with_mathcad() {
     let mut count = 0;
-    for line in include_str!("image_processing.txt").lines() {
+    for line in include_str!("../image_processing.txt").lines() {
         let (call, expected) = line.split_once(" = ").unwrap();
         let (found, expected) = (numbers(call), numbers(expected));
         assert_eq!(found.len(), expected.len(), "{call}");

@@ -2,9 +2,7 @@
 //! transforms. Exact answers are compared as canonical expressions; larger
 //! ones are checked numerically against their definition.
 
-mod common;
-
-use common::{eval_at, parse};
+use crate::common::{eval_at, parse};
 use mathcrab_symbolic::{
     CommandResult, LimitResult, NoCancel, SolveResult, Symbol, SymbolicContext, SymbolicError,
     SymbolicExpr, evaluate_f64, parse_command,

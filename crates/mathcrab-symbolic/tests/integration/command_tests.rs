@@ -1,8 +1,6 @@
 //! WP-30 command parsing, rendering and execution round-trips.
 
-mod common;
-
-use common::{parse, render};
+use crate::common::{parse, render};
 use mathcrab_symbolic::{
     CommandResult, LimitResult, NoCancel, SeriesResult, SolveResult, SolveSystemResult,
     SymbolicContext, parse_command, parse_symbolic, render_canonical, render_command,

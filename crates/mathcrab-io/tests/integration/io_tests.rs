@@ -1,8 +1,6 @@
-mod common;
-
 use std::fs;
 
-use common::TempDir;
+use crate::common::TempDir;
 use mathcrab_io::{
     CellValue, GrayImage, IoError, IoPolicy, Matrix, PrnWriteOptions, RgbImage, append_prn,
     read_csv, read_prn, read_text, write_csv, write_gray, write_prn, write_rgb, write_text,
