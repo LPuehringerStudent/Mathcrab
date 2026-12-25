@@ -57,4 +57,5 @@ mod wp40_structural_math_tabs;
 mod wp41_document_calculation_ui;
 mod wp42_functions_io_controls;
 mod wp43_mcdx_open_export;
+mod wp93_mcdx_direct_save;
 mod writing_area;

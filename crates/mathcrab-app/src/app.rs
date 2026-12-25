@@ -68,9 +68,10 @@ use crate::document_regions::{
     self, AREA_HEADER_HEIGHT_PT, DocumentRegionDisplay, DocumentRegionKind,
 };
 use crate::domain::{
-    Document, EvalOutcome, REGION_PADDING, RESULT_GAP_EM, RegionDisplay, RegionDisplayKind,
-    ResultPlacement, SOURCE_FONT_SIZE, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT, display_result_layout,
-    is_mathcad_file, is_worksheet_file, load_document, math_lines_for, symbolic_chain_layout,
+    Document, DocumentFormat, EvalOutcome, REGION_PADDING, RESULT_GAP_EM, RegionDisplay,
+    RegionDisplayKind, ResultPlacement, SOURCE_FONT_SIZE, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT,
+    display_result_layout, is_mathcad_file, is_mcdx_path, is_worksheet_file, load_document,
+    math_lines_for, save_document_to_path, symbolic_chain_layout,
 };
 use crate::editor::Template;
 use crate::error_tracing::{ErrorNavigation, ErrorTrace};
@@ -162,6 +163,7 @@ mod header_footer_tab;
 mod keyword_list;
 mod links;
 mod math_format;
+mod mcdx_save;
 mod menus;
 mod page_setup_dialog;
 mod plot_fields;
@@ -1246,6 +1248,7 @@ pub struct MathcrabApp {
     excel_import: Option<excel_import::ExcelImport>,
     new_from_template: Option<templates::NewFromTemplate>,
     save_as_template: Option<templates::SaveAsTemplate>,
+    mcdx_save_dialog: Option<mcdx_save::McdxSaveDialog>,
     tag_dialog: Option<links::TagDialog>,
     /// Address of the link the right-click menu was opened on.
     menu_link: Option<String>,
@@ -1405,6 +1408,7 @@ impl MathcrabApp {
             excel_import: None,
             new_from_template: None,
             save_as_template: None,
+            mcdx_save_dialog: None,
             tag_dialog: None,
             menu_link: None,
             text_style_dialog: None,
@@ -1566,6 +1570,7 @@ impl MathcrabApp {
         self.status_notice = None;
         self.control_edit_before = None;
         self.control_panel = None;
+        self.mcdx_save_dialog = None;
         self.keep_fitted_margins();
     }
 
@@ -2199,6 +2204,7 @@ impl MathcrabApp {
         self.excel_import = None;
         self.new_from_template = None;
         self.save_as_template = None;
+        self.mcdx_save_dialog = None;
         self.tag_dialog = None;
         self.text_style_dialog = None;
     }
@@ -2229,6 +2235,7 @@ impl MathcrabApp {
             || self.excel_import.is_some()
             || self.new_from_template.is_some()
             || self.save_as_template.is_some()
+            || self.mcdx_save_dialog.is_some()
             || self.tag_dialog.is_some()
             || self.text_style_dialog.is_some()
             || self.table_editor.is_some()
@@ -2434,6 +2441,7 @@ impl MathcrabApp {
         self.excel_import = None;
         self.new_from_template = None;
         self.save_as_template = None;
+        self.mcdx_save_dialog = None;
         self.tag_dialog = None;
         self.text_style_dialog = None;
     }
@@ -2454,7 +2462,8 @@ impl MathcrabApp {
         }
         match load_document(path) {
             Ok(document) => {
-                let is_mcdx = is_mathcad_file(path);
+                let is_mcdx = is_mcdx_path(path);
+                let is_mathcad = is_mathcad_file(path);
                 let warnings = document.warnings.clone();
                 let region_count = document.worksheet.regions().len();
                 if self.document_is_pristine_blank() {
@@ -2464,6 +2473,29 @@ impl MathcrabApp {
                 }
                 self.status_error = None;
                 self.status_notice = if is_mcdx {
+                    let mut notice = format!(
+                        "Opened {} with {}",
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string()),
+                        document_regions::counted(region_count, "block")
+                    );
+                    if !warnings.is_empty() {
+                        let _ = write!(
+                            notice,
+                            " and {}: {}",
+                            document_regions::counted(warnings.len(), "conversion warning"),
+                            warnings[0]
+                        );
+                        if warnings.len() > 1 {
+                            notice.push_str("; …");
+                        }
+                        notice.push_str(" — Ctrl+S saves back to .mcdx; use File → Save as .mcrab… for a native copy.");
+                    } else {
+                        notice.push_str(" — edits save back to the same .mcdx file.");
+                    }
+                    Some(notice)
+                } else if is_mathcad {
                     let mut notice = format!(
                         "Imported {} as an unsaved worksheet with {}",
                         path.file_name()
@@ -2539,22 +2571,108 @@ impl MathcrabApp {
     }
 
     /// Save the current document, prompting for a path when untitled.
+    ///
+    /// `.mcdx` documents save directly back to their file when no conversion
+    /// warnings or Mathcrab-only content require confirmation; otherwise a
+    /// one-time confirmation dialog offers saving to `.mcdx`, saving a native
+    /// `.mcrab` copy, or cancelling.
     pub fn save(&mut self) -> bool {
         self.flush_editor_journal();
+        if let Some(reason) = self.document.needs_mcdx_save_warning() {
+            self.mcdx_save_dialog = Some(mcdx_save::McdxSaveDialog { reason });
+            return false;
+        }
         match self.document.path.clone() {
             Some(path) => self.save_to_path(path),
             None => self.save_as_with_dialog(),
         }
     }
 
+    /// Whether the `.mcdx` save-confirmation modal is open.
+    pub fn mcdx_save_dialog_open(&self) -> bool {
+        self.mcdx_save_dialog.is_some()
+    }
+
+    /// Reason shown in the `.mcdx` save-confirmation modal, if open.
+    pub fn mcdx_save_dialog_reason(&self) -> Option<&str> {
+        self.mcdx_save_dialog
+            .as_ref()
+            .map(|dialog| dialog.reason.as_str())
+    }
+
+    /// Save to `.mcdx` anyway after confirming the one-time warning.
+    pub fn confirm_mcdx_save_anyway(&mut self) -> bool {
+        self.mcdx_save_dialog = None;
+        if self.document.format != DocumentFormat::Mcdx {
+            return false;
+        }
+        let saved = match self.document.path.clone() {
+            Some(path) => self.save_to_path(path),
+            None => self.save_as_with_dialog(),
+        };
+        if saved && self.document.format == DocumentFormat::Mcdx {
+            self.document.mcdx_save_confirmed = true;
+        }
+        saved
+    }
+
+    /// Cancel the `.mcdx` save-confirmation modal without saving.
+    pub fn cancel_mcdx_save_warning(&mut self) -> bool {
+        self.mcdx_save_dialog.take().is_some()
+    }
+
+    /// Default file name used by the Save As dialogs.
+    fn save_as_default_file_name(&self, extension: &str) -> String {
+        let name = self.document.display_name();
+        let stem = Path::new(&name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("Untitled");
+        format!("{stem}.{extension}")
+    }
+
+    fn save_as_dialog_parent(&self) -> Option<PathBuf> {
+        self.document
+            .path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(Path::to_path_buf)
+    }
+
     /// Show the native Save As dialog and save when a path is chosen.
+    ///
+    /// Both native `.mcrab` and Mathcad `.mcdx` targets are offered; the
+    /// chosen extension decides the saved format.
     pub fn save_as_with_dialog(&mut self) -> bool {
+        let default_extension = if self.document.format == DocumentFormat::Mcdx {
+            "mcdx"
+        } else {
+            "mcrab"
+        };
         let mut dialog = rfd::FileDialog::new()
-            .add_filter("Mathcrab worksheet", &["mcrab"])
-            .set_file_name(format!("{}.mcrab", self.document.display_name()));
-        if let Some(path) = &self.document.path
-            && let Some(parent) = path.parent()
-        {
+            .add_filter("Mathcrab worksheet (*.mcrab)", &["mcrab"])
+            .add_filter("Mathcad worksheet (*.mcdx)", &["mcdx"])
+            .set_file_name(self.save_as_default_file_name(default_extension));
+        if let Some(parent) = self.save_as_dialog_parent() {
+            dialog = dialog.set_directory(parent);
+        }
+        let Some(mut path) = dialog.save_file() else {
+            return false;
+        };
+        if path.extension().is_none() {
+            path.set_extension(default_extension);
+        }
+        self.save_to_path(path)
+    }
+
+    /// Show the native Save As dialog targeting a native `.mcrab` file.
+    pub fn save_as_mcrab_with_dialog(&mut self) -> bool {
+        self.mcdx_save_dialog = None;
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("Mathcrab worksheet (*.mcrab)", &["mcrab"])
+            .set_file_name(self.save_as_default_file_name("mcrab"));
+        if let Some(parent) = self.save_as_dialog_parent() {
             dialog = dialog.set_directory(parent);
         }
         let Some(mut path) = dialog.save_file() else {
@@ -2591,7 +2709,7 @@ impl MathcrabApp {
         let path = path.as_ref();
         let previous_path = self.document.path.clone();
         let (materialized, removed_solve_children, written) = self.worksheets_for_saving();
-        match save_worksheet_atomic(path, &written) {
+        match save_document_to_path(&mut self.document, path, &written) {
             Ok(()) => {
                 self.document.worksheet = materialized;
                 for removed in &removed_solve_children {
@@ -2606,7 +2724,6 @@ impl MathcrabApp {
                     self.struct_select_all = false;
                     self.active_slot_map = None;
                 }
-                self.document.path = Some(path.to_path_buf());
                 self.document.dirty = false;
                 self.editor.mark_clean();
                 self.history.break_coalescing();
@@ -7101,6 +7218,7 @@ impl MathcrabApp {
                     (can_undo, can_redo),
                     &recent_files,
                     &mut open_recent,
+                    self.document.is_mcdx(),
                     &mut ribbon_output.actions,
                 );
                 if let Some(tab) = clicked_tab {
@@ -7290,6 +7408,9 @@ impl MathcrabApp {
             }
             RibbonAction::SaveAs => {
                 self.save_as_with_dialog();
+            }
+            RibbonAction::SaveAsMcrab => {
+                self.save_as_mcrab_with_dialog();
             }
             RibbonAction::ExportPdfAll => {
                 self.export_pdf_with_dialog(PageSelection::AllPages);
@@ -9054,6 +9175,7 @@ impl MathcrabApp {
         self.show_shortcuts_dialog(ctx);
         self.show_about_dialog(ctx);
         self.show_table_editor_dialog(ctx);
+        self.show_mcdx_save_dialog(ctx);
         self.show_close_tab_dialog(ctx);
     }
 
@@ -13227,6 +13349,7 @@ const COMMAND_BAR_FULL_WIDTH: f32 = 1180.0;
 
 /// Paint the command bar: File menu, history, Ribbon tabs, Shortcuts and
 /// Calculate. Returns the Ribbon tab that was clicked, if any.
+#[allow(clippy::too_many_arguments)]
 fn show_command_bar(
     ui: &mut egui::Ui,
     view: &RibbonView,
@@ -13234,6 +13357,7 @@ fn show_command_bar(
     (can_undo, can_redo): (bool, bool),
     recent_files: &[PathBuf],
     open_recent: &mut Option<PathBuf>,
+    show_save_as_mcrab: bool,
     actions: &mut Vec<RibbonAction>,
 ) -> Option<RibbonTab> {
     let mut clicked_tab = None;
@@ -13248,7 +13372,7 @@ fn show_command_bar(
     let ui = &mut ui;
     ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
     chrome::tool_menu(ui, Tool::text("File").bar(), "", |ui| {
-        file_menu(ui, recent_files, open_recent, actions);
+        file_menu(ui, recent_files, open_recent, show_save_as_mcrab, actions);
     });
     chrome::tool_menu(ui, Tool::text("Edit").bar(), "", |ui| {
         edit_menu(ui, view, actions);
@@ -13406,6 +13530,7 @@ fn file_menu(
     ui: &mut egui::Ui,
     recent_files: &[PathBuf],
     open_recent: &mut Option<PathBuf>,
+    show_save_as_mcrab: bool,
     actions: &mut Vec<RibbonAction>,
 ) {
     ui.set_min_width(236.0);
@@ -13476,9 +13601,18 @@ fn file_menu(
         ui,
         Icon::SaveAs,
         "Save as…",
-        "Save to a new .mcrab file",
+        "Save to a new .mcrab or .mcdx file",
         RibbonAction::SaveAs,
     );
+    if show_save_as_mcrab {
+        row(
+            ui,
+            Icon::SaveAs,
+            "Save as .mcrab...",
+            "Save a native Mathcrab copy and keep editing it",
+            RibbonAction::SaveAsMcrab,
+        );
+    }
     row(
         ui,
         Icon::SaveAs,

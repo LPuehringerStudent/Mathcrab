@@ -186,16 +186,21 @@ fn opens_mcdx_evaluates_warns_saves_and_exports_html_rtf_and_pdf() {
         "error: {:?}",
         app.status_error()
     );
-    // Imported worksheets stay unsaved until Save As to `.mcrab`.
-    assert!(app.document().path.is_none());
+    // `.mcdx` worksheets keep their path and format so Ctrl+S saves back.
+    assert_eq!(app.document().path.as_deref(), Some(mcdx_path.as_path()));
+    assert_eq!(
+        app.document().format,
+        mathcrab_app::domain::DocumentFormat::Mcdx
+    );
+    assert!(app.document().original_mcdx_bytes.is_some());
     assert_eq!(app.document().worksheet.regions().len(), 3);
     assert_eq!(app.document().warnings().len(), 1);
     assert_eq!(app.document().warnings()[0].element, "excelComponent");
-    let notice = app.status_notice().expect("import notice");
-    assert!(notice.contains("Imported sample.mcdx"), "notice: {notice}");
+    let notice = app.status_notice().expect("open notice");
+    assert!(notice.contains("Opened sample.mcdx"), "notice: {notice}");
     assert!(notice.contains("conversion warning"), "notice: {notice}");
     assert!(notice.contains("excelComponent"), "notice: {notice}");
-    assert!(notice.contains("save as .mcrab"), "notice: {notice}");
+    assert!(notice.contains(".mcdx"), "notice: {notice}");
 
     let mut harness = build_harness(app);
     // Evaluated math result is visible in the live worksheet.
@@ -203,7 +208,7 @@ fn opens_mcdx_evaluates_warns_saves_and_exports_html_rtf_and_pdf() {
     let label = math.accesskit_node().label().unwrap().to_string();
     assert!(label.contains("= 42"), "math label: {label}");
     // Warning banner is exposed through AccessKit without blocking editing.
-    let banner = harness.get_by_label_contains("Imported sample.mcdx");
+    let banner = harness.get_by_label_contains("Opened sample.mcdx");
     let value = banner.accesskit_node().value().unwrap().to_string();
     assert!(value.contains("conversion warning"), "banner: {value}");
 
@@ -250,6 +255,10 @@ fn opens_mcdx_evaluates_warns_saves_and_exports_html_rtf_and_pdf() {
         harness.state().document().path.as_deref(),
         Some(mcrab_path.as_path())
     );
+    assert_eq!(
+        harness.state().document().format,
+        mathcrab_app::domain::DocumentFormat::Mcrab
+    );
     assert!(!harness.state().document().dirty);
     let saved = fs::read_to_string(&mcrab_path).unwrap();
     assert!(
@@ -281,11 +290,7 @@ fn drag_and_drop_accepts_mcdx_and_rejects_other_extensions() {
         app.status_error()
     );
     assert_eq!(app.document().worksheet.regions().len(), 3);
-    assert!(
-        app.status_notice()
-            .unwrap()
-            .contains("Imported dropped.MCDX")
-    );
+    assert!(app.status_notice().unwrap().contains("Opened dropped.MCDX"));
 
     let other = dir.join("notes.txt");
     fs::write(&other, "hello").unwrap();

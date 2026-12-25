@@ -1311,6 +1311,7 @@ impl MathcrabApp {
             | A::Open
             | A::Save
             | A::SaveAs
+            | A::SaveAsMcrab
             | A::NewFromTemplate
             | A::SaveAsTemplate
             | A::ExportPdfAll

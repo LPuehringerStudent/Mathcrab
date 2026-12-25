@@ -14,7 +14,8 @@ use mathcrab_core::{
 use mathcrab_document::{
     McdxError, McdxWarning, McrabError, Page, PageViewMode, PlotRegion, Position, Region,
     RegionKind, ResultFormat, RichTextDocument, Size as DocSize, SolveBlock, SolveBlockRole,
-    TextAlignment, Worksheet, read_mcdx_path_with_report, read_mcrab_path,
+    TextAlignment, Worksheet, read_mcdx_path_with_report, read_mcrab_path, to_mcrab_bytes,
+    write_mcdx_path_preserving,
 };
 use mathcrab_plot::PlotKind;
 use mathcrab_render::{
@@ -120,10 +121,69 @@ impl std::error::Error for DocumentError {
     }
 }
 
+/// Native file format a [`Document`] is being edited in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DocumentFormat {
+    /// Mathcrab's native JSON worksheet (`.mcrab`).
+    #[default]
+    Mcrab,
+    /// Mathcad Prime Open Packaging Conventions worksheet (`.mcdx`).
+    Mcdx,
+}
+
+/// Error saving a document to disk.
+#[derive(Debug)]
+pub enum SaveDocumentError {
+    /// Canonical `.mcrab` serialization failed.
+    Mcrab(McrabError),
+    /// `.mcdx` archive generation failed.
+    Mcdx(McdxError),
+    /// Filesystem operation failed.
+    Io(std::io::Error),
+}
+
+impl fmt::Display for SaveDocumentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mcrab(error) => write!(f, "invalid worksheet: {error}"),
+            Self::Mcdx(error) => write!(f, "could not write .mcdx: {error}"),
+            Self::Io(error) => write!(f, "I/O error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for SaveDocumentError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Mcrab(error) => Some(error),
+            Self::Mcdx(error) => Some(error),
+            Self::Io(error) => Some(error),
+        }
+    }
+}
+
+impl From<McrabError> for SaveDocumentError {
+    fn from(error: McrabError) -> Self {
+        Self::Mcrab(error)
+    }
+}
+
+impl From<McdxError> for SaveDocumentError {
+    fn from(error: McdxError) -> Self {
+        Self::Mcdx(error)
+    }
+}
+
+impl From<std::io::Error> for SaveDocumentError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 /// An open worksheet document and its transient edit metadata.
 #[derive(Debug, Clone)]
 pub struct Document {
-    /// Source path, or `None` for a new unsaved document or imported `.mcdx`.
+    /// Source path, or `None` for a new unsaved document or a template.
     pub path: Option<PathBuf>,
     /// Persistent worksheet model.
     pub worksheet: Worksheet,
@@ -131,8 +191,15 @@ pub struct Document {
     pub dirty: bool,
     /// Non-fatal conversion warnings produced while importing `.mcdx`.
     pub warnings: Vec<McdxWarning>,
-    /// The `.mcdx` file the worksheet was imported from.
+    /// The `.mcdx` or template file the worksheet was imported from.
     pub imported_from: Option<PathBuf>,
+    /// Native format this document was opened or last saved as.
+    pub format: DocumentFormat,
+    /// Original `.mcdx` archive bytes kept to preserve untouched package parts.
+    pub original_mcdx_bytes: Option<Vec<u8>>,
+    /// Whether the user already confirmed saving back to `.mcdx` despite
+    /// conversion warnings or Mathcrab-only content.
+    pub mcdx_save_confirmed: bool,
 }
 
 impl Document {
@@ -144,6 +211,9 @@ impl Document {
             dirty: false,
             warnings: Vec::new(),
             imported_from: None,
+            format: DocumentFormat::Mcrab,
+            original_mcdx_bytes: None,
+            mcdx_save_confirmed: false,
         }
     }
 
@@ -155,6 +225,9 @@ impl Document {
             dirty: false,
             warnings: Vec::new(),
             imported_from: None,
+            format: DocumentFormat::Mcrab,
+            original_mcdx_bytes: None,
+            mcdx_save_confirmed: false,
         }
     }
 
@@ -166,6 +239,45 @@ impl Document {
     /// Non-fatal conversion warnings from the source `.mcdx`, if any.
     pub fn warnings(&self) -> &[McdxWarning] {
         &self.warnings
+    }
+
+    /// Whether this document is currently a native `.mcdx` document.
+    pub fn is_mcdx(&self) -> bool {
+        self.format == DocumentFormat::Mcdx
+    }
+
+    /// One-time save warning for `.mcdx` documents, if saving directly back
+    /// could drop or approximate content.
+    ///
+    /// Returns `None` for non-`.mcdx` documents, once the user confirmed the
+    /// warning, or when the import produced no warnings and the model has no
+    /// Mathcrab-only state that `.mcdx` cannot store. Otherwise returns the
+    /// reason to show in the confirmation dialog.
+    pub fn needs_mcdx_save_warning(&self) -> Option<String> {
+        if self.format != DocumentFormat::Mcdx || self.mcdx_save_confirmed {
+            return None;
+        }
+        let mut reasons = Vec::new();
+        if !self.warnings.is_empty() {
+            let summary = if self.warnings.len() == 1 {
+                format!("1 conversion warning: {}", self.warnings[0])
+            } else {
+                format!(
+                    "{} conversion warnings: {}; …",
+                    self.warnings.len(),
+                    self.warnings[0]
+                )
+            };
+            reasons.push(summary);
+        }
+        if let Some(lossy) = mathcrab_only_mcdx_loss(&self.worksheet) {
+            reasons.push(lossy);
+        }
+        if reasons.is_empty() {
+            None
+        } else {
+            Some(reasons.join(" Also, "))
+        }
     }
 
     /// Display name for the document: file name, title, or `Untitled`.
@@ -217,9 +329,11 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 
 /// Load and validate a `.mcrab` or `.mcdx` file into a clean [`Document`].
 ///
-/// `.mcdx` files are imported as unsaved documents (`path = None`) carrying any
-/// non-fatal conversion warnings. Missing, unreadable and malformed files
-/// return a [`DocumentError`] with no partially populated document.
+/// `.mcdx` worksheets keep their path and format so saving edits writes back
+/// directly to the same package; `.mctx` templates still open as unsaved
+/// documents (`path = None`) so templates are never overwritten. Missing,
+/// unreadable and malformed files return a [`DocumentError`] with no
+/// partially populated document.
 pub fn load_document(path: impl AsRef<Path>) -> Result<Document, DocumentError> {
     let path = path.as_ref();
     if is_mathcad_file(path) {
@@ -232,12 +346,44 @@ pub fn load_document(path: impl AsRef<Path>) -> Result<Document, DocumentError> 
                 {
                     worksheet.title = stem.to_string();
                 }
+                let is_mcdx = has_extension(path, &["mcdx"]);
+                let original_mcdx_bytes = if is_mcdx {
+                    match std::fs::read(path) {
+                        Ok(bytes) => Some(bytes),
+                        Err(error) => {
+                            return Err(DocumentError {
+                                path: path.to_path_buf(),
+                                source: McrabError::InvalidJson(format!(
+                                    "could not read .mcdx source: {error}"
+                                )),
+                                import: None,
+                            });
+                        }
+                    }
+                } else {
+                    None
+                };
                 Ok(Document {
-                    path: None,
+                    path: if is_mcdx {
+                        Some(path.to_path_buf())
+                    } else {
+                        None
+                    },
                     worksheet,
                     dirty: false,
                     warnings: report.warnings,
-                    imported_from: Some(path.to_path_buf()),
+                    imported_from: if is_mcdx {
+                        None
+                    } else {
+                        Some(path.to_path_buf())
+                    },
+                    format: if is_mcdx {
+                        DocumentFormat::Mcdx
+                    } else {
+                        DocumentFormat::Mcrab
+                    },
+                    original_mcdx_bytes,
+                    mcdx_save_confirmed: false,
                 })
             }
             Err(error) => Err(DocumentError {
@@ -254,6 +400,9 @@ pub fn load_document(path: impl AsRef<Path>) -> Result<Document, DocumentError> 
             dirty: false,
             warnings: Vec::new(),
             imported_from: None,
+            format: DocumentFormat::Mcrab,
+            original_mcdx_bytes: None,
+            mcdx_save_confirmed: false,
         }),
         Err(source) => Err(DocumentError {
             path: path.to_path_buf(),
@@ -261,6 +410,85 @@ pub fn load_document(path: impl AsRef<Path>) -> Result<Document, DocumentError> 
             import: None,
         }),
     }
+}
+
+/// Whether `path` is a Mathcad worksheet or template, going by its extension.
+pub fn is_mcdx_path(path: &Path) -> bool {
+    has_extension(path, &["mcdx"])
+}
+
+/// Save a document's materialized worksheet to `path`.
+///
+/// Saving a `.mcdx` document back to its `.mcdx` path writes directly to the
+/// same archive, preserving untouched package entries from the original bytes.
+/// Saving as `.mcrab` switches the document to the native format. The document
+/// path, format and retained `.mcdx` bytes are updated only after the write
+/// succeeds.
+pub fn save_document_to_path(
+    document: &mut Document,
+    path: impl AsRef<Path>,
+    worksheet: &Worksheet,
+) -> Result<(), SaveDocumentError> {
+    let path = path.as_ref();
+    if is_mcdx_path(path) {
+        let original = if document.format == DocumentFormat::Mcdx {
+            document.original_mcdx_bytes.as_deref()
+        } else {
+            None
+        };
+        let bytes = write_mcdx_path_preserving(path, worksheet, original)?;
+        document.path = Some(path.to_path_buf());
+        document.format = DocumentFormat::Mcdx;
+        document.original_mcdx_bytes = Some(bytes);
+        document.imported_from = None;
+        Ok(())
+    } else {
+        let bytes = to_mcrab_bytes(worksheet)?;
+        crate::document_io::write_bytes_atomic(path, &bytes)?;
+        document.path = Some(path.to_path_buf());
+        document.format = DocumentFormat::Mcrab;
+        document.original_mcdx_bytes = None;
+        document.mcdx_save_confirmed = false;
+        document.imported_from = None;
+        Ok(())
+    }
+}
+
+/// Mathcrab-only model state `.mcdx` cannot represent, described for the
+/// save confirmation dialog.
+fn mathcrab_only_mcdx_loss(worksheet: &Worksheet) -> Option<String> {
+    fn region_loss(region: &Region) -> Option<String> {
+        match &region.kind {
+            RegionKind::Control(_) => {
+                Some("the worksheet has an interactive input control, which .mcdx cannot store".to_string())
+            }
+            RegionKind::Image(image)
+                if matches!(image.source, mathcrab_document::ImageSource::Path(_)) =>
+            {
+                Some("the worksheet references an image by path, which .mcdx cannot store directly".to_string())
+            }
+            RegionKind::Include(include) if include.copy.is_some() => {
+                Some("the worksheet includes a saved copy of another worksheet, which .mcdx cannot store".to_string())
+            }
+            RegionKind::Area(area) => area.children.iter().find_map(region_loss),
+            RegionKind::SolveBlock(block) => {
+                block.children.iter().find_map(|child| region_loss(&child.region))
+            }
+            _ => None,
+        }
+    }
+    for region in worksheet.regions() {
+        if let Some(reason) = region_loss(region) {
+            return Some(reason);
+        }
+    }
+    if worksheet.metadata.keys().any(|key| key != "source_mcdx") {
+        return Some(
+            "the worksheet has Mathcrab-only metadata that saving to .mcdx will not keep"
+                .to_string(),
+        );
+    }
+    None
 }
 
 /// Marker drawn after an equation in running text that failed to evaluate.

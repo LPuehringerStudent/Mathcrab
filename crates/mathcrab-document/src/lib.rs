@@ -16,6 +16,7 @@ mod json_value;
 mod links;
 mod math_format;
 pub mod mcdx;
+pub mod mcdx_save;
 pub mod mcrab;
 pub mod richtext;
 pub mod settings;
@@ -34,6 +35,7 @@ pub use mcdx::{
     read_mcdx_bytes, read_mcdx_bytes_with_report, read_mcdx_path, read_mcdx_path_with_report,
     read_mcdx_reader, read_mcdx_reader_with_report,
 };
+pub use mcdx_save::{write_mcdx_path_preserving, write_mcdx_preserving_archive};
 pub use mcrab::{
     FORMAT_NAME, FORMAT_VERSION, MAX_AST_DEPTH, MAX_CONTAINER_CHILDREN, MAX_CONTAINER_DEPTH,
     MAX_FILE_BYTES, MAX_HEADER_FOOTER_ITEMS, MAX_HEADER_FOOTER_TEXT_BYTES, MAX_IMAGE_BYTES,

@@ -9,6 +9,7 @@ mod math_format;
 mod mcdx;
 mod mcdx_conformance;
 mod mcdx_mathcad_fixes;
+mod mcdx_save;
 mod mcdx_wp43;
 mod mcrab;
 mod mcrab_conformance;

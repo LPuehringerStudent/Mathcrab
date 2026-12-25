@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Open and edit Mathcad `.mcdx` files directly: Save writes back to the same `.mcdx` archive and preserves untouched media, Excel and document-property entries, with a one-time confirmation when conversion warnings or Mathcrab-only content would be lost and an optional "Save as .mcrab..." (#278).
 - Destructuring vector and matrix definitions: `[a; b] := [1; 2]` and
   `[a, b] := [1, 2]` define all targets at once, and `[x[i+1]; y[i+1]] := ...`
   repeats over range variables. Indexed targets can update existing arrays.
