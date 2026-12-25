@@ -597,6 +597,127 @@ fn imported_body_height(worksheet: &Worksheet) -> f32 {
     page.height - margins.top - margins.bottom
 }
 
+/// Conservative fallback height in points when a legacy `.mcdx` region omits
+/// `actualHeight` and `height`. Keeps expanded areas and cross-page reflows
+/// from treating tall equations or multi-line paragraphs as zero-height.
+fn estimate_region_height(region: &Region, size: Option<Size>) -> f32 {
+    match &region.kind {
+        RegionKind::Math(statement) => estimate_statement_height(statement),
+        RegionKind::RichText(document) => {
+            let width = size
+                .map(|s| s.width)
+                .filter(|w| w.is_finite() && *w > 24.0)
+                .unwrap_or(468.0);
+            let mut total = 0.0_f32;
+            for (idx, paragraph) in document.paragraphs.iter().enumerate() {
+                let mut font_size = 11.0_f32;
+                let mut text = String::new();
+                for inline in &paragraph.inlines {
+                    match inline {
+                        InlineNode::Run {
+                            text: run_text,
+                            style,
+                        } => {
+                            if let Some(size) = style.font_size
+                                && size.is_finite()
+                                && size > 0.0
+                            {
+                                font_size = font_size.max(size);
+                            }
+                            text.push_str(run_text);
+                        }
+                        InlineNode::Hyperlink { runs, .. } => {
+                            for run in runs {
+                                if let Some(size) = run.style.font_size
+                                    && size.is_finite()
+                                    && size > 0.0
+                                {
+                                    font_size = font_size.max(size);
+                                }
+                                text.push_str(&run.text);
+                            }
+                        }
+                        InlineNode::EmbeddedMath { .. } => text.push_str("xxxx"),
+                    }
+                }
+                let indent = paragraph.style.left_indent_pt.max(0.0);
+                let usable = (width - indent).max(48.0);
+                let chars_per_line = (usable / (font_size * 0.58)).max(10.0);
+                let lines: f32 = text
+                    .split('\n')
+                    .map(|segment| {
+                        let count = segment.chars().count() as f32;
+                        (count / chars_per_line).ceil().max(1.0)
+                    })
+                    .sum();
+                total += lines * (font_size * 1.42);
+                if idx + 1 < document.paragraphs.len() {
+                    total += font_size * 0.45;
+                }
+            }
+            total.max(16.0)
+        }
+        RegionKind::Text(text) => {
+            let lines = text.lines().count().max(1) as f32;
+            lines * 15.0
+        }
+        RegionKind::Area(area) => {
+            if area.collapsed {
+                CLOSED_AREA_PT
+            } else {
+                area.height
+            }
+        }
+        RegionKind::Image(image) => image.display_height.max(0.0),
+        RegionKind::Plot(_) => 220.0,
+        _ => 18.0,
+    }
+}
+
+fn estimate_statement_height(statement: &Statement) -> f32 {
+    let base_height = estimate_expr_height(statement.expr());
+    if matches!(
+        statement.base(),
+        Statement::DefineDestructure { .. } | Statement::GlobalDefineDestructure { .. }
+    ) {
+        base_height.max(34.0)
+    } else {
+        base_height
+    }
+}
+
+/// Returns a fallback height only when an expression contains multi-line
+/// constructs (fractions, roots, matrices, vectors, programs). Simple single-
+/// line expressions return `0.0` so Prime's explicit `AreaHeight` stays exact.
+fn estimate_expr_height(expr: &Expr) -> f32 {
+    match expr {
+        Expr::Binary {
+            op: BinOp::Div,
+            lhs,
+            rhs,
+        } => estimate_expr_height(lhs).max(18.0) + estimate_expr_height(rhs).max(18.0) + 6.0,
+        Expr::Binary { lhs, rhs, .. } | Expr::Compare { lhs, rhs, .. } => {
+            estimate_expr_height(lhs).max(estimate_expr_height(rhs))
+        }
+        Expr::Neg(inner) | Expr::Not(inner) => estimate_expr_height(inner),
+        Expr::Call { name, args } => {
+            let inner = args
+                .iter()
+                .map(estimate_expr_height)
+                .fold(0.0_f32, f32::max);
+            if matches!(name.as_str(), "sqrt" | "nthroot") {
+                inner.max(18.0) + 8.0
+            } else {
+                inner
+            }
+        }
+        Expr::Matrix { rows, .. } if *rows > 1 => (*rows as f32) * 16.0 + 6.0,
+        Expr::Vector(items) if items.len() > 1 => (items.len() as f32) * 16.0 + 6.0,
+        Expr::Program(steps) if steps.len() > 1 => (steps.len() as f32) * 18.0,
+        _ => 0.0,
+    }
+}
+
 /// Move what follows an area down where the area needs more room than in Prime.
 ///
 /// Our title bar is higher. Prime itself moves the blocks below by whole grid
@@ -642,7 +763,7 @@ fn make_room_for_areas(worksheet: &mut Worksheet, heights: &HashMap<u64, f32>) {
         };
         if page_of(top) > last_page {
             last_page = page_of(top);
-            shift = shift.min(whole_lines(bottom - top));
+            shift = shift.min(whole_lines(bottom + GAP_PT - top));
         }
         if let Some((old, new)) = area
             && top >= old
@@ -6557,7 +6678,11 @@ fn parse_region_node<R: Read + Seek>(
         .map_or(0.0, |height| height * POINTS_PER_DIP);
     for item in &mut items {
         if item.shown_height == 0.0 {
-            item.shown_height = shown_height;
+            item.shown_height = if shown_height > 0.0 {
+                shown_height
+            } else {
+                estimate_region_height(&item.region, item.size)
+            };
         }
     }
     if !saw_content {
