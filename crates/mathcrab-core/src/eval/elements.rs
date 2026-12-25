@@ -83,10 +83,18 @@ impl Environment {
             )));
         }
         let previous = self.vars.get(name).cloned();
-        // A name without an array starts a new one.
+        let index_exprs = match indices {
+            ElementIndices::One(index) | ElementIndices::Column(index) => vec![index],
+            ElementIndices::Two(row, col) => vec![row, col],
+        };
+        let ranges = self.ranges_in(index_exprs.iter().copied());
+        // A name without an array starts a new one. A range-indexed definition
+        // replaces an earlier scalar/range definition, as Mathcad redefinitions
+        // such as `R := 1000 Ω` followed by `R_i := ...` do.
         let array = match &previous {
             None | Some(Value::Undefined | Value::Function(_)) => None,
             Some(array @ (Value::Vector(_) | Value::Matrix(_))) => Some(array.clone()),
+            Some(_) if !ranges.is_empty() => None,
             Some(other) => {
                 return Err(ValueError::TypeMismatch {
                     expected: "a vector or matrix",
@@ -94,11 +102,6 @@ impl Environment {
                 });
             }
         };
-        let index_exprs = match indices {
-            ElementIndices::One(index) | ElementIndices::Column(index) => vec![index],
-            ElementIndices::Two(row, col) => vec![row, col],
-        };
-        let ranges = self.ranges_in(index_exprs.iter().copied());
         let result = if expr.mentioned_names().contains(&name) {
             self.define_step_by_step(name, array, (indices, &index_exprs), expr, ranges)
         } else {

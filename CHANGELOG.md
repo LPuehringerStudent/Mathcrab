@@ -475,6 +475,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deletes it. Filled bounds are no longer dropped silently.
 
 ### Fixed
+- Fractional and rational powers on physical quantities work like Mathcad,
+  including rational dimension exponents such as `(m^2)^0.5` or
+  `(Pa·m^2)^0.5`, and `sqrt`/`cbrt` keep fractional units (#273).
+- `.mcdx` temperature literals written with the `scale` or `mult` operator
+  (`25 °C`, `60 °F`) keep their affine conversion to Kelvin and display in
+  Celsius or Fahrenheit (#273).
+- Stepped ranges with units and contextual unit labels evaluate without
+  creating runaway nested arrays; Mathcad's Ohm's Law worksheet finishes
+  immediately, and range-indexed definitions can replace an earlier scalar
+  definition (#273).
 - Areas from Mathcad worksheets: their content starts below the title bar, and
   blocks below an open or closed area no longer overlap it.
 - Messages about files say what is wrong in plain words, without system error

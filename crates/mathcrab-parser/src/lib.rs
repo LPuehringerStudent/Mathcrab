@@ -1804,7 +1804,16 @@ mod tests {
             .unwrap();
         assert_eq!(len.value, 3.0);
         assert_eq!(len.dim.to_string(), "m");
-        assert!(env.exec(&parse_statement("sqrt(1 m) =").unwrap()).is_err());
+        let fractional = env
+            .eval(&match parse_statement("sqrt(1 m)").unwrap() {
+                Statement::Evaluate(expr) => expr,
+                _ => panic!("expected evaluation"),
+            })
+            .unwrap();
+        let Value::Quantity(fractional) = fractional else {
+            panic!("expected fractional quantity");
+        };
+        assert_eq!(fractional.dim.to_string(), "m^0.5");
     }
 
     #[test]

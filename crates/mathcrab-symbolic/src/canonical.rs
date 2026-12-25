@@ -557,7 +557,7 @@ fn normalize_add(
             budget.max_terms,
         ));
     }
-    let mut dimension_groups: BTreeMap<[i8; 7], Vec<SymbolicExpr>> = BTreeMap::new();
+    let mut dimension_groups: BTreeMap<Dimension, Vec<SymbolicExpr>> = BTreeMap::new();
     let mut terms: Vec<(Option<SymbolicExpr>, Num)> = Vec::with_capacity(flat.len());
     for term in flat {
         checkpoint(cancel)?;
@@ -567,7 +567,7 @@ fn normalize_add(
                 dimension,
             } => {
                 dimension_groups
-                    .entry(dimension.0)
+                    .entry(dimension)
                     .or_default()
                     .push(*magnitude);
             }
@@ -613,21 +613,20 @@ fn normalize_add(
     }
     if dimension_groups.len() > 1 {
         let mut iter = dimension_groups.keys();
-        let first = iter.next().copied().unwrap_or([0; 7]);
-        let second = iter.next().copied().unwrap_or([0; 7]);
+        let first = iter.next().copied().unwrap_or(Dimension::DIMENSIONLESS);
+        let second = iter.next().copied().unwrap_or(Dimension::DIMENSIONLESS);
         return Err(SymbolicError::Domain(DomainError::DimensionMismatch {
-            expected: Dimension(first),
-            found: Dimension(second),
+            expected: first,
+            found: second,
         }));
     }
-    let (dimension_array, magnitudes) =
+    let (dimension, magnitudes) =
         dimension_groups
             .into_iter()
             .next()
             .ok_or_else(|| SymbolicError::InvalidInput {
                 message: "missing dimension group".into(),
             })?;
-    let dimension = Dimension(dimension_array);
     if !dimensionless_sum.is_zero() {
         return Err(SymbolicError::Domain(DomainError::DimensionMismatch {
             expected: dimension,
@@ -968,22 +967,12 @@ fn normalize_pow(
                 .checked_powi(exponent_i8)
                 .ok_or(SymbolicError::Domain(DomainError::DimensionOverflow))?
         } else {
-            let num = exponent_value.numerator_i128();
-            let den = exponent_value.denominator_i128();
-            let num_i8 = i8::try_from(num)
-                .map_err(|_| SymbolicError::Domain(DomainError::DimensionOverflow))?;
-            let den_i8 = i8::try_from(den)
-                .map_err(|_| SymbolicError::Domain(DomainError::DimensionOverflow))?;
-            let mut out = [0i8; 7];
-            for (slot, exponent_part) in out.iter_mut().zip(dimension.0) {
-                let scaled = i32::from(exponent_part) * i32::from(num_i8);
-                if scaled % i32::from(den_i8) != 0 {
-                    return Err(SymbolicError::Domain(DomainError::NonScalarExponent));
-                }
-                *slot = i8::try_from(scaled / i32::from(den_i8))
-                    .map_err(|_| SymbolicError::Domain(DomainError::DimensionOverflow))?;
-            }
-            Dimension(out)
+            dimension
+                .checked_pow_ratio(
+                    exponent_value.numerator_i128(),
+                    exponent_value.denominator_i128(),
+                )
+                .ok_or(SymbolicError::Domain(DomainError::DimensionOverflow))?
         };
         let magnitude_expr =
             normalize_pow((**magnitude).clone(), exponent, budget, cancel, depth + 1)?;
@@ -1071,13 +1060,9 @@ fn normalize_call(
                 } else {
                     3
                 };
-                let mut out = [0i8; 7];
-                for (slot, exponent) in out.iter_mut().zip(dimension.0) {
-                    if i32::from(exponent) % root != 0 {
-                        return Err(SymbolicError::Domain(DomainError::NonScalarExponent));
-                    }
-                    *slot = (i32::from(exponent) / root) as i8;
-                }
+                let dimension = dimension
+                    .checked_pow_ratio(1, root)
+                    .ok_or(SymbolicError::Domain(DomainError::DimensionOverflow))?;
                 let root_magnitude = normalize_call(
                     &SymbolicFunction::Builtin(*builtin),
                     vec![(**magnitude).clone()],
@@ -1085,7 +1070,7 @@ fn normalize_call(
                     cancel,
                     depth + 1,
                 )?;
-                return normalize_quantity(root_magnitude, Dimension(out), budget, cancel, depth);
+                return normalize_quantity(root_magnitude, dimension, budget, cancel, depth);
             }
         }
         _ if builtin.requires_dimensionless() && has_quantity => {

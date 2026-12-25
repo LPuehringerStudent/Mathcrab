@@ -642,8 +642,9 @@ impl Value {
     }
 
     /// Checked exponentiation. Dimensionless bases accept real and complex
-    /// exponents; dimensioned bases require an `i8` integer real exponent;
-    /// square matrices accept a non-negative integer exponent.
+    /// exponents; dimensioned bases accept real exponents (whole powers in
+    /// `i8` range, and fractional powers on Mathcad's rational dimension
+    /// grid); square matrices accept a non-negative integer exponent.
     pub fn checked_pow(&self, rhs: &Value) -> Result<Value, ValueError> {
         if let Some(sentinel) = sentinel_pair(self, rhs) {
             return Ok(sentinel);
@@ -657,11 +658,21 @@ impl Value {
                 let Number::Real(exp) = *exponent else {
                     return Err(ValueError::NonScalarExponent);
                 };
-                if exp.fract() != 0.0 || !(-128.0..=127.0).contains(&exp) {
+                if !exp.is_finite() {
                     return Err(ValueError::NonScalarExponent);
                 }
-                let n = exp as i8;
-                let dim = q.dim.checked_powi(n).ok_or(ValueError::DimensionOverflow)?;
+                let dim = if exp.fract() == 0.0 {
+                    if !(-128.0..=127.0).contains(&exp) {
+                        return Err(ValueError::NonScalarExponent);
+                    }
+                    q.dim
+                        .checked_powi(exp as i8)
+                        .ok_or(ValueError::DimensionOverflow)?
+                } else {
+                    q.dim
+                        .checked_powf(exp)
+                        .ok_or(ValueError::DimensionOverflow)?
+                };
                 let value = q.value.checked_pow(Number::Real(exp))?;
                 Ok(Value::linear_quantity(value, dim, None))
             }

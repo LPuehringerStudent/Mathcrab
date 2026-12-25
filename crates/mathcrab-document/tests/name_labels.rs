@@ -115,9 +115,10 @@ fn prime_files_keep_the_labels_that_matter() {
     // `m` is also a variable here, so the unit has to say so.
     assert_eq!(used(define(variable) + &square(unit)), METRE);
     assert_eq!(used(define(variable) + &square(r#"label="Unit""#)), METRE);
-    // What Prime found out itself follows from the worksheet.
+    // Contextual labels still record Prime's resolved meaning, including at
+    // ambiguous occurrences such as `V_i := ... V`.
     let contextual = r#"labels="UNIT" label-is-contextual="true""#;
-    assert_eq!(used(define(variable) + &square(contextual)), "m");
+    assert_eq!(used(define(variable) + &square(contextual)), METRE);
     // Nothing else is called `m`, or nothing but variables is.
     assert_eq!(used(square(unit)), "m");
     assert_eq!(used(define(variable) + &square(variable)), "m");

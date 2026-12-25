@@ -124,9 +124,10 @@ impl UnitSystemSetting {
     /// Mathcad Prime's built-in tables.
     pub fn canonical_unit(self, dim: Dimension) -> Option<&'static str> {
         let lookup = |table: &[(&[i8; 7], &'static str)]| {
+            let exponents = dim.integral_exponents()?;
             table
                 .iter()
-                .find(|(exponents, _)| **exponents == dim.0)
+                .find(|(expected, _)| **expected == exponents)
                 .map(|(_, symbol)| *symbol)
         };
         match self {
@@ -148,16 +149,18 @@ impl UnitSystemSetting {
         let mut factor = 1.0;
         let mut parts = Vec::new();
         let symbols = [length, mass, "s", "A", temperature, "mol", "cd"];
-        for (symbol, exponent) in symbols.into_iter().zip(dim.0) {
-            if exponent == 0 {
+        for (symbol, scaled) in symbols.into_iter().zip(dim.scaled_exponents()) {
+            if scaled == 0 {
                 continue;
             }
-            factor *= mathcrab_core::lookup_unit(symbol)?
-                .value
-                .powi(exponent.into());
-            parts.push(match exponent {
-                1 => symbol.to_owned(),
-                _ => format!("{symbol}^{exponent}"),
+            let exponent = f64::from(scaled) / 60_000.0;
+            factor *= mathcrab_core::lookup_unit(symbol)?.value.powf(exponent);
+            parts.push(if scaled == 60_000 {
+                symbol.to_owned()
+            } else if scaled % 60_000 == 0 {
+                format!("{symbol}^{}", scaled / 60_000)
+            } else {
+                format!("{symbol}^{exponent}")
             });
         }
         Some((factor, parts.join("·")))
