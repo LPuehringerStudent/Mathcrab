@@ -2828,46 +2828,57 @@ impl Environment {
                 .map(|value| StepFlow::Return(Box::new(value))),
             ProgramStep::Expr(expr) => {
                 if let Expr::Program(steps) = expr {
-                    // A nested program used as a statement is a command list
-                    // from the same program: element assignments update the
-                    // enclosing arrays in place, while plain local variables
-                    // that the inner block assigns stay local to that block.
-                    let mut plain_names = Vec::new();
-                    plain_program_targets(steps, &mut plain_names);
-                    let saved: Vec<(&str, Option<(Value, bool)>)> = plain_names
-                        .into_iter()
-                        .map(|name| {
-                            let previous = scope.position(name).map(|slot| {
-                                (
-                                    scope.vars[slot].value.clone(),
-                                    scope.vars[slot].scalar_elements,
-                                )
-                            });
-                            (name, previous)
-                        })
-                        .collect();
-                    let result = self.exec_program_steps(steps, scope, ctx, wanted);
-                    for (name, previous) in saved {
-                        match previous {
-                            Some((value, scalar_elements)) => {
-                                if let Some(slot) = scope.position(name) {
-                                    scope.vars[slot].value = value;
-                                    scope.vars[slot].scalar_elements = scalar_elements;
-                                }
-                            }
-                            None => {
-                                if let Some(slot) = scope.position(name) {
-                                    scope.vars.remove(slot);
-                                }
-                            }
-                        }
-                    }
-                    return result;
+                    return self.exec_nested_program_expr(steps, scope, ctx, wanted);
                 }
                 self.eval_program_expr(expr, scope, ctx)
                     .map(|value| StepFlow::Normal(wanted.then(|| Box::new(value))))
             }
         }
+    }
+
+    #[inline(never)]
+    fn exec_nested_program_expr<'p>(
+        &self,
+        steps: &'p [ProgramStep],
+        scope: &mut ProgramScope<'p>,
+        ctx: &EvalContext<'_>,
+        wanted: bool,
+    ) -> ProgramResult<StepFlow> {
+        // A nested program used as a statement is a command list
+        // from the same program: element assignments update the
+        // enclosing arrays in place, while plain local variables
+        // that the inner block assigns stay local to that block.
+        let mut plain_names = Vec::new();
+        plain_program_targets(steps, &mut plain_names);
+        let saved: Vec<(&str, Option<(Value, bool)>)> = plain_names
+            .into_iter()
+            .map(|name| {
+                let previous = scope.position(name).map(|slot| {
+                    (
+                        scope.vars[slot].value.clone(),
+                        scope.vars[slot].scalar_elements,
+                    )
+                });
+                (name, previous)
+            })
+            .collect();
+        let result = self.exec_program_steps(steps, scope, ctx, wanted);
+        for (name, previous) in saved {
+            match previous {
+                Some((value, scalar_elements)) => {
+                    if let Some(slot) = scope.position(name) {
+                        scope.vars[slot].value = value;
+                        scope.vars[slot].scalar_elements = scalar_elements;
+                    }
+                }
+                None => {
+                    if let Some(slot) = scope.position(name) {
+                        scope.vars.remove(slot);
+                    }
+                }
+            }
+        }
+        result
     }
 
     /// Evaluate an expression inside `scope`, raising inert error values.

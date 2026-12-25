@@ -338,8 +338,8 @@ pub(crate) fn evaluate_worksheet(worksheet: &Worksheet, path: &Path) -> EvalRepo
         environment_for_settings(&worksheet.calculation).with_io_policy(worksheet_io_policy(path));
     let disabled = worksheet.disabled_region_ids();
     let solve_children = solve_block_descendant_ids(worksheet);
-    let symbolic = worksheet
-        .evaluation_order_math()
+    let math_items = worksheet.evaluation_order_math();
+    let symbolic = math_items
         .iter()
         .any(|item| !disabled.contains(&item.region().id) && item.statement().symbolic().is_some());
     let mut session = Session::new(env, symbolic);
@@ -348,12 +348,54 @@ pub(crate) fn evaluate_worksheet(worksheet: &Worksheet, path: &Path) -> EvalRepo
         ..EvalReport::default()
     };
     let options = worksheet_format_options(worksheet);
+
+    // Pre-collect table column statements by region id and hoist global
+    // definitions (`≡`) ahead of regular regions, matching Mathcad Prime.
+    let mut table_columns: std::collections::BTreeMap<u64, Vec<&Statement>> =
+        std::collections::BTreeMap::new();
+    let mut hoisted_globals = std::collections::BTreeSet::new();
+    for item in &math_items {
+        let region = item.region();
+        if disabled.contains(&region.id) || solve_children.contains(&region.id) {
+            continue;
+        }
+        if matches!(region.kind, RegionKind::Table(_)) {
+            table_columns
+                .entry(region.id)
+                .or_default()
+                .push(item.statement());
+        }
+        if matches!(
+            item.statement().base(),
+            Statement::GlobalDefine { .. } | Statement::GlobalDefineDestructure { .. }
+        ) {
+            hoisted_globals.insert(item.id());
+            let location = Location::Region {
+                id: item.id(),
+                x: region.pos.x,
+                y: region.pos.y,
+            };
+            report.checked += 1;
+            match session.exec(item.statement()) {
+                Ok((value, display)) => report.successes.push(Success {
+                    location,
+                    value,
+                    display,
+                }),
+                Err(message) => report.failures.push(Failure { location, message }),
+            }
+        }
+    }
+
     for region in worksheet.evaluation_order() {
         if disabled.contains(&region.id) || solve_children.contains(&region.id) {
             continue;
         }
         match &region.kind {
             RegionKind::Math(statement) => {
+                if hoisted_globals.contains(&region.id) {
+                    continue;
+                }
                 let location = Location::Region {
                     id: region.id,
                     x: region.pos.x,
@@ -371,7 +413,7 @@ pub(crate) fn evaluate_worksheet(worksheet: &Worksheet, path: &Path) -> EvalRepo
             }
             RegionKind::RichText(document) => {
                 for embedded in document.embedded_math() {
-                    if embedded.display_only {
+                    if embedded.display_only || hoisted_globals.contains(&embedded.id) {
                         continue;
                     }
                     let location = Location::Region {
@@ -387,6 +429,26 @@ pub(crate) fn evaluate_worksheet(worksheet: &Worksheet, path: &Path) -> EvalRepo
                             display,
                         }),
                         Err(message) => report.failures.push(Failure { location, message }),
+                    }
+                }
+            }
+            RegionKind::Table(_) => {
+                if let Some(statements) = table_columns.get(&region.id) {
+                    for statement in statements {
+                        let location = Location::Region {
+                            id: region.id,
+                            x: region.pos.x,
+                            y: region.pos.y,
+                        };
+                        report.checked += 1;
+                        match session.exec(statement) {
+                            Ok((value, display)) => report.successes.push(Success {
+                                location,
+                                value,
+                                display,
+                            }),
+                            Err(message) => report.failures.push(Failure { location, message }),
+                        }
                     }
                 }
             }
