@@ -1,9 +1,7 @@
-mod common;
-
 use std::fs;
 use std::io::{Cursor, Write};
 
-use common::TempDir;
+use crate::common::TempDir;
 use mathcrab_io::{
     A1Range, CellValue, ExcelSheet, IoError, IoPolicy, Matrix, list_excel_sheets, read_excel,
     write_excel,

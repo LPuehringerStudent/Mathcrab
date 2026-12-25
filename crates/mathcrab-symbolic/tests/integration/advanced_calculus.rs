@@ -2,9 +2,7 @@
 //! assumptions, and transforms with step and impulse functions. Results are
 //! checked against their definition rather than against a fixed spelling.
 
-mod common;
-
-use common::{Complex, eval_at, eval_complex, parse};
+use crate::common::{Complex, eval_at, eval_complex, parse};
 use mathcrab_symbolic::{
     CommandResult, LimitResult, NoCancel, SolveResult, SymbolicContext, SymbolicError,
     SymbolicExpr, parse_command,

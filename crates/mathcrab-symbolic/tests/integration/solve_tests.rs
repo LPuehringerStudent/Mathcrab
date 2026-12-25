@@ -1,8 +1,6 @@
 //! WP-30 symbolic solving tests.
 
-mod common;
-
-use common::{eval_at, eval_complex, parse, render};
+use crate::common::{eval_at, eval_complex, parse, render};
 use mathcrab_symbolic::{
     AtomicCancel, Condition, Equation, NoCancel, SolveModifier, SolveResult, SolveSystemResult,
     Symbol, SymbolicBudget, SymbolicContext, SymbolicError, SymbolicExpr, parse_command,

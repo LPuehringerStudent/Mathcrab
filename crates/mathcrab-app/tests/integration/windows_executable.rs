@@ -1,5 +1,4 @@
 //! Checks on the linked Windows executable itself.
-#![cfg(windows)]
 
 /// Offset of `SizeOfStackReserve` in the PE32+ optional header.
 const STACK_RESERVE: usize = 72;

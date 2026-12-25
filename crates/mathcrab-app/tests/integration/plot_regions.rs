@@ -1385,7 +1385,7 @@ fn plot_tab_cycle_ctrl_g_addtrace_focus_and_legend_toggle_headless() {
 
 #[test]
 fn committed_plots_fixture_is_canonical_and_renders_without_errors() {
-    let fixture = include_str!("fixtures/plots.mcrab");
+    let fixture = include_str!("../fixtures/plots.mcrab");
     let worksheet = from_mcrab_str(fixture).expect("fixture parses strictly");
     assert_eq!(
         to_mcrab_string(&worksheet).expect("re-serialize fixture"),

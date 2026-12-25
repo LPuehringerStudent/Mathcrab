@@ -1,8 +1,6 @@
 //! WP-30 rewrite, continued-fraction and integral-transform tests.
 
-mod common;
-
-use common::{
+use crate::common::{
     Complex, assert_canonical, assert_complex_close, eval_at, eval_complex, parse, render,
 };
 use mathcrab_symbolic::{

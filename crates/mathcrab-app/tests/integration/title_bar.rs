@@ -4,7 +4,7 @@
 /// while this crate and `eframe` use the same `winit`.
 #[test]
 fn the_title_bar_feature_reaches_the_window() {
-    let lock = include_str!("../../../Cargo.lock").replace("\r\n", "\n");
+    let lock = include_str!("../../../../Cargo.lock").replace("\r\n", "\n");
     let package = |name: &str| {
         let head = format!("[[package]]\nname = \"{name}\"\n");
         lock.split(&head)

@@ -1,8 +1,6 @@
 //! WP-30 calculus tests: differentiation, integration, series and limits.
 
-mod common;
-
-use common::{assert_canonical, assert_derivative_numeric, eval_at, parse, render, simpson};
+use crate::common::{assert_canonical, assert_derivative_numeric, eval_at, parse, render, simpson};
 use mathcrab_symbolic::{
     AtomicCancel, Condition, DomainError, LimitDirection, LimitResult, NoCancel, SymbolicBudget,
     SymbolicContext, SymbolicError, SymbolicExpr, parse_command,
