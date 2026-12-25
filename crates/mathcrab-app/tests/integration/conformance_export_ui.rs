@@ -1084,7 +1084,14 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
             ..
         } => {
             let style = LayoutStyle::new(MATH_FONT_SIZE);
-            for op in math_layout_to_draw_ops(layout, &style, content_origin) {
+            // Math regions are baseline-anchored: the math axis sits on the
+            // region's top Y coordinate like Mathcad Prime's
+            // `VerticalAlignmentOffset = -TextBaselineOffset`.
+            let math_origin = Point {
+                x: content_origin.x,
+                y: region.pos.y + offset.1 - layout.body.metrics().baseline.0,
+            };
+            for op in math_layout_to_draw_ops(layout, &style, math_origin) {
                 match op {
                     DrawOp::TextRun {
                         origin,
@@ -1118,8 +1125,8 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
                         let result_layout = formatted_result_layout(clean, &style, &MathFontShaper);
                         let combined = layout_equals_result(result_layout, &style, &MathFontShaper);
                         let result_origin = Point {
-                            x: content_origin.x + origin.x,
-                            y: content_origin.y + baseline - combined.baseline().0,
+                            x: math_origin.x + origin.x,
+                            y: math_origin.y + baseline - combined.baseline().0,
                         };
                         for op in layout_to_draw_ops(&combined, result_origin) {
                             if let DrawOp::TextRun {
@@ -1152,11 +1159,13 @@ fn expected_ink(region: &RegionDisplay, offset: (f32, f32)) -> ExpectedInk {
                 if line.start >= line.end {
                     continue;
                 }
-                // The screen draws each line with its top at `line_top`; the
-                // PDF baseline sits 0.8 em lower, like every other text run.
+                // Text regions are baseline-anchored: line 0's baseline sits
+                // on the region's top Y coordinate.
                 ink.runs.push((
                     content_origin.x,
-                    content_origin.y + geometry.line_top(index) + TEXT_FONT_SIZE * 0.8,
+                    region.pos.y + offset.1 - TEXT_FONT_SIZE * 0.8
+                        + geometry.line_top(index)
+                        + TEXT_FONT_SIZE * 0.8,
                     text[line.start..line.end].to_string(),
                 ));
             }
@@ -1189,9 +1198,11 @@ fn assert_ink_matches(content: &pdf::Content, regions: &[RegionDisplay], offset:
                 "region {} run {text:?} x={x} outside screen box",
                 region.id
             );
+            // Baseline-anchored math and text may extend above the region's
+            // stored top coordinate by their ascent/height.
             assert!(
-                *y >= top - 1e-3 && *y <= top + region.bounds.height + 1e-3,
-                "region {} run {text:?} baseline={y} outside screen box",
+                *y >= top - region.bounds.height - 32.0 && *y <= top + region.bounds.height + 1e-3,
+                "region {} run {text:?} baseline={y} outside baseline-anchored extent",
                 region.id
             );
         }

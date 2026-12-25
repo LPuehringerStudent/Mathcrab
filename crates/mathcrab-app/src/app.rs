@@ -13161,7 +13161,6 @@ fn paint_document_region(
                     text_color,
                 );
             }
-            painter.rect_stroke(screen, 2.0, Stroke::new(0.8, border), StrokeKind::Inside);
         }
         DocumentRegionKind::Table { table } => {
             let columns = table.columns.len().max(1);

@@ -827,6 +827,12 @@ fn evaluate(
                 }
                 resolved_x.push(axis);
             }
+            // Mathcad's radial axis uses 5 default ticks (4 intervals), unlike
+            // the 11-tick (10-interval) Cartesian linear axes.
+            let radial_limits = PlotLimits {
+                target_ticks: limits.target_ticks.min(5),
+                ..limits.clone()
+            };
             for (index, spec) in plot.y_axes.iter().enumerate() {
                 let dim = y_dims[index].unwrap_or(Dimension::DIMENSIONLESS);
                 resolved_y.push(resolve_axis(
@@ -834,7 +840,7 @@ fn evaluate(
                     spec,
                     dim,
                     &y_values[index],
-                    limits,
+                    &radial_limits,
                     Some((0.0, 1.0)),
                     AutoLimits::FromZero,
                 )?);

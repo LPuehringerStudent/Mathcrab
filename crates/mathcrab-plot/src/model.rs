@@ -374,6 +374,8 @@ impl Color {
     pub const WHITE: Self = Self::rgb(255, 255, 255);
     /// Light gray suitable for gridlines.
     pub const LIGHT_GRAY: Self = Self::rgb(208, 208, 208);
+    /// Mathcad Prime's default plot gridline colour (`#A1A3A6`).
+    pub const MATHCAD_GRID: Self = Self::rgb(161, 163, 166);
     /// Medium gray.
     pub const GRAY: Self = Self::rgb(128, 128, 128);
     /// Dark gray.
@@ -783,7 +785,9 @@ impl Default for GridSpec {
         Self {
             x: true,
             y: true,
-            color: Color::LIGHT_GRAY,
+            // PlotCommonConstants.GridlinesDefaultColorHex = #FFA1A3A6,
+            // drawn with a 0.5 pt pen in PlotGraphControl.DrawXYGridlines.
+            color: Color::MATHCAD_GRID,
             thickness: 0.5,
             line_style: LineStyle::Solid,
         }
@@ -808,11 +812,14 @@ pub struct BackgroundSpec {
     pub color: Option<Color>,
 }
 
-/// Corner used to place the legend.
+/// Where the plot legend is placed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LegendPosition {
-    /// Inside the plot area at the top right.
+    /// In a dedicated margin below the X axis and its tick labels, matching
+    /// Mathcad Prime's default `PlotLegendPosition.Below`.
     #[default]
+    Below,
+    /// Inside the plot area at the top right.
     TopRight,
     /// Inside the plot area at the top left.
     TopLeft,
@@ -843,9 +850,9 @@ impl Default for LegendSpec {
     fn default() -> Self {
         Self {
             // Mathcad Prime leaves the plot legend hidden on new plots until
-            // the user toggles Legend on.
+            // the user toggles Legend on, and places it below the plot when on.
             visible: false,
-            position: LegendPosition::TopRight,
+            position: LegendPosition::Below,
             text_color: Color::BLACK,
             background: Some(Color::WHITE),
             border_color: Color::GRAY,
@@ -914,7 +921,8 @@ impl Default for PlotLimits {
             max_eval_calls: 4_000_000,
             max_refinement_depth: 16,
             max_ticks_per_axis: 256,
-            target_ticks: 8,
+            // Mathcad Prime's linear axes default to 11 major ticks (10 intervals).
+            target_ticks: 10,
             auto_range_padding: 0.05,
             sampling: SamplingConfig::default(),
         }

@@ -4476,6 +4476,7 @@ fn parse_plot_legend(value: &JsonValue, path: &JsonPath<'_>) -> Result<LegendSpe
     let position = match object.get("position") {
         None | Some(JsonValue::Null) => defaults.position,
         Some(JsonValue::String(token)) => match *token {
+            "below" => LegendPosition::Below,
             "top_right" => LegendPosition::TopRight,
             "top_left" => LegendPosition::TopLeft,
             "bottom_right" => LegendPosition::BottomRight,
@@ -9087,6 +9088,7 @@ impl CanonicalWriter {
             legend_indent,
             "position",
             match region.plot.legend.position {
+                LegendPosition::Below => "below",
                 LegendPosition::TopRight => "top_right",
                 LegendPosition::TopLeft => "top_left",
                 LegendPosition::BottomRight => "bottom_right",

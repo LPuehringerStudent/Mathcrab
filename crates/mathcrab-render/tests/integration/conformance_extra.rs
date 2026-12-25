@@ -397,7 +397,7 @@ fn layout_style_defaults_and_with_font_size_preserve_contract() {
     assert_eq!(style.radical_sign_width, 0.7);
     assert_eq!(style.radical_rule_thickness, 0.06);
     assert_eq!(style.matrix_column_gap, 0.8);
-    assert_eq!(style.matrix_row_gap, 0.4);
+    assert_eq!(style.matrix_row_gap, 0.0625);
     assert!(style.italic_identifiers);
 
     assert_eq!(LayoutStyle::new(12.0), style);
@@ -1818,7 +1818,7 @@ fn radical_geometry_all_four_index_size_quadrants_and_nesting() {
 #[test]
 fn matrix_geometry_single_cell_vectors_growing_jagged_empty_middle_and_mixed_baselines() {
     let style = LayoutStyle::new(10.0);
-    // At fs = 10: column_gap = 8.0, row_gap = 4.0.
+    // At fs = 10: column_gap = 8.0, row_gap = 0.625.
 
     // 1x1 matrix: no column or row gaps added; keeps the cell baseline.
     let one = layout_matrix(&[vec![make_box(5.0, 10.0, 7.0)]], &style);
@@ -1848,7 +1848,7 @@ fn matrix_geometry_single_cell_vectors_growing_jagged_empty_middle_and_mixed_bas
     );
     assert_invariants(&col_vec);
     // Row baselines sit 3, 1 and 2 below their row centres: 16 + mean 2.
-    assert_metrics(&col_vec, 9.0, 10.0 + 6.0 + 8.0 + 8.0, 18.0);
+    assert_metrics(&col_vec, 9.0, 10.0 + 6.0 + 8.0 + 2.0 * 0.625, 12.625 + 2.0);
 
     // Jagged matrix where later row is wider AND middle row is empty.
     // Row 0: [w=4, h=10, b=8]
@@ -1856,8 +1856,8 @@ fn matrix_geometry_single_cell_vectors_growing_jagged_empty_middle_and_mixed_bas
     // Row 2: [w=2, h=12, b=12 (desc 0)], [w=7, h=9, b=2 (desc 7)], [w=3, h=6, b=3 (desc 3)]
     //   Row 2 ascent = max(12, 2, 3) = 12, descent = max(0, 7, 3) = 7 => row_height = 19, baseline = 12.
     // Column widths: [4, 7, 3]; total_width = 14 + 2 * 8 = 30.
-    // Row heights: [10, 0, 19]; total_height = 29 + 2 * 4 = 37;
-    // baseline = 18.5 + mean(3, 0, 2.5).
+    // Row heights: [10, 0, 19]; total_height = 29 + 2 * 0.625 = 30.25;
+    // baseline = 15.125 + mean(3, 0, 2.5).
     let jagged = layout_matrix(
         &[
             vec![make_box(4.0, 10.0, 8.0)],
@@ -1882,7 +1882,7 @@ fn matrix_geometry_single_cell_vectors_growing_jagged_empty_middle_and_mixed_bas
         }
         other => panic!("expected Matrix, got {other:?}"),
     }
-    assert_metrics(&jagged, 30.0, 37.0, 18.5 + 5.5 / 3.0);
+    assert_metrics(&jagged, 30.0, 30.25, 15.125 + 5.5 / 3.0);
 
     // Empty matrix keeps normalized gap metadata while reporting zero metrics and empty vectors.
     let empty = layout_matrix(&[], &style);
@@ -1893,7 +1893,7 @@ fn matrix_geometry_single_cell_vectors_growing_jagged_empty_middle_and_mixed_bas
             assert!(m.row_heights.is_empty());
             assert!(m.row_baselines.is_empty());
             assert_close(m.column_gap.0, 8.0, 1e-5);
-            assert_close(m.row_gap.0, 4.0, 1e-5);
+            assert_close(m.row_gap.0, 0.625, 1e-5);
         }
         other => panic!("expected Matrix, got {other:?}"),
     }

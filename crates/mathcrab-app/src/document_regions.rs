@@ -636,15 +636,18 @@ pub fn stored_layout(
                     layout.solve_blocks.insert(region.id, visual);
                 }
                 RegionKind::Image(content) => {
+                    // Imported pictures may be thin rules or banners smaller than
+                    // the interactive 16 pt minimum.  Keep their exact imported
+                    // bounding box so they land on the same row as in Mathcad.
                     let bounds = worksheet
                         .region_size(region.id)
                         .map(|size| DisplaySize {
-                            width: size.width.max(MIN_IMAGE_SIZE_PT),
-                            height: size.height.max(MIN_IMAGE_SIZE_PT),
+                            width: size.width.max(0.1),
+                            height: size.height.max(0.1),
                         })
                         .unwrap_or_else(|| DisplaySize {
-                            width: content.display_width.max(MIN_IMAGE_SIZE_PT),
-                            height: content.display_height.max(MIN_IMAGE_SIZE_PT),
+                            width: content.display_width.max(0.1),
+                            height: content.display_height.max(0.1),
                         });
                     let bounds = scaled_into(bounds, room);
                     layout.placements.insert(
@@ -853,8 +856,8 @@ fn layout_area_children(
             }
             RegionKind::Image(content) => {
                 let bounds = DisplaySize {
-                    width: content.display_width.max(MIN_IMAGE_SIZE_PT),
-                    height: content.display_height.max(MIN_IMAGE_SIZE_PT),
+                    width: content.display_width.max(0.1),
+                    height: content.display_height.max(0.1),
                 };
                 let bounds = scaled_into(bounds, room);
                 placements.push(RegionPlacement {

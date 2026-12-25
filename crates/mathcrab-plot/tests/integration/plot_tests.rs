@@ -2018,3 +2018,58 @@ fn long_data_is_read_completely_and_drawn_with_the_points_that_are_seen() {
     let usual = line.iter().filter(|point| point.y < top + 50.0).count();
     assert!((1..=2).contains(&usual), "{usual}");
 }
+
+#[test]
+fn legend_below_reserves_a_margin_clear_of_the_x_axis_and_tick_labels() {
+    let mut plot = Plot::xy()
+        .with_x_axis(AxisSpec::new().with_range(0.0, 10.0).with_label("x"))
+        .with_y_axis(AxisSpec::new().with_range(0.0, 1.0));
+    plot.add_trace(
+        TraceSpec::function("x / 10")
+            .with_name("first trace")
+            .with_color(Color::BLUE),
+    );
+    plot.add_trace(
+        TraceSpec::function("x / 20")
+            .with_name("second trace")
+            .with_color(Color::RED),
+    );
+    plot.legend.visible = true;
+    assert_eq!(plot.legend.position, LegendPosition::Below);
+    let scene = render_plot_default(&plot).unwrap();
+    let legend_rect = scene
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            PlotDrawOp::Rect {
+                rect,
+                stroke: Some(_),
+                ..
+            } if rect.y > scene.plot_area.bottom() => Some(*rect),
+            _ => None,
+        })
+        .expect("legend box below the x axis");
+    assert!(
+        legend_rect.top() >= scene.plot_area.bottom() + 10.0,
+        "legend {legend_rect:?} must clear the x-axis/tick labels below {:?}",
+        scene.plot_area
+    );
+    for text in scene.ops.iter().filter_map(|op| match op {
+        PlotDrawOp::Text { position, text, .. }
+            if text != "first trace" && text != "second trace" =>
+        {
+            Some((position.y, text))
+        }
+        _ => None,
+    }) {
+        assert!(
+            text.0 < legend_rect.top(),
+            "axis text {text:?} overlaps the below legend"
+        );
+    }
+    assert!(scene.ops.iter().any(|op| matches!(
+        op,
+        PlotDrawOp::Text { position, text, .. }
+            if text == "first trace" && position.y > legend_rect.top()
+    )));
+}

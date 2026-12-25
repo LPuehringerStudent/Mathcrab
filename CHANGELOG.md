@@ -495,6 +495,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   character indices, legacy collapsed-wrapper areas stay expanded with room for
   following titles, and literal underscores, display-only variables and variable
   labels keep their look without turning into subscripts or unit colors (#282).
+- Mathcad layout fidelity for imported worksheets: math, text and rich-text
+  regions are anchored on their baseline as in Prime, matrix rows use Prime's
+  tighter row spacing, thin imported images keep their exact bounding box,
+  XY plot legends sit in a dedicated margin below the X axis with faint
+  Mathcad gridlines and cleaner tick spacing, and `%` unit overrides render as
+  percentages such as `83.102 %` (#283).
 - Solve blocks now evaluate in the CLI and desktop worksheets with
   case-insensitive solver keywords (`Find`/`find`, `Minerr`, `Minimize`,
   `Maximize`, `Odesolve`), top-level guess values, parameterized solve-block

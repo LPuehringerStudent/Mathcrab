@@ -700,6 +700,13 @@ pub fn unit_text(unit: &Expr) -> Option<String> {
     };
     match unit {
         Expr::Ident(name) => Some(NameLabel::base(name).to_string()),
+        Expr::Call { name, args }
+            if name == operator_names::PERCENT
+                && args.len() == 1
+                && matches!(args[0], Expr::Number(value) if value == 1.0) =>
+        {
+            Some("%".to_string())
+        }
         Expr::Binary { op, lhs, rhs } => match op {
             BinOp::Mul => {
                 let lhs = if is_product(lhs) {
