@@ -1049,6 +1049,18 @@ pub(crate) fn compare_values(
                     CompareOp::Ge => a.encode_utf16().ge(b.encode_utf16()),
                     CompareOp::Eq | CompareOp::Ne => false,
                 },
+                // Boolean results act as 0/1 when compared again, so
+                // nested comparisons such as `(a <= b) < c` work.
+                (Value::Bool(a), Value::Bool(b)) => {
+                    let (a, b) = (f64::from(u8::from(*a)), f64::from(u8::from(*b)));
+                    compare_reals(op, a, b, exact)
+                }
+                (Value::Bool(a), Value::Number(Number::Real(b))) => {
+                    compare_reals(op, f64::from(u8::from(*a)), *b, exact)
+                }
+                (Value::Number(Number::Real(a)), Value::Bool(b)) => {
+                    compare_reals(op, *a, f64::from(u8::from(*b)), exact)
+                }
                 (a, b) if is_numeric(a) && is_numeric(b) => {
                     return Err(ValueError::DimensionMismatch);
                 }

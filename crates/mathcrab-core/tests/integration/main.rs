@@ -14,3 +14,4 @@ mod stdlib_part1;
 mod stdlib_part2;
 mod value_model;
 mod value_model_fixes;
+mod wp95_parity;
